@@ -12,6 +12,11 @@ import {
   type ArenaRoundSnapshot,
 } from '../api/arena-client.ts';
 import {
+  ArenaStreamClient,
+  applyArenaStreamDelta,
+} from '../api/arena-ws.ts';
+import { resolveRealtimeBaseUrl } from '../api/runtime-config.ts';
+import {
   SettingsModal,
   type SettingsTab,
 } from './SettingsModal.tsx';
@@ -168,6 +173,7 @@ export function PerpetualArena({
   const [agentTriggers, setAgentTriggers] = useState<ArenaConditionalTriggers | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [lastSettingsTab, setLastSettingsTab] = useState<SettingsTab>('account');
+  const [wsStreamLive, setWsStreamLive] = useState(false);
   const [smcConfig, setSmcConfig] = useState<SmcConfig>(() => readStoredSmcConfig());
   const [chartTimeframe, setChartTimeframe] = useState<'1s' | '1m'>('1s');
   const [minuteCandles, setMinuteCandles] = useState<readonly ArenaCandle[]>([]);
@@ -345,9 +351,107 @@ export function PerpetualArena({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, isAuthenticated, accessToken]);
 
-  // 250ms live market, PnL & external S1/S2 Agent spectator sync loop
+  const detectRemoteFx = useCallback(
+    (prev: ArenaRoundSnapshot | null, next: ArenaRoundSnapshot) => {
+      if (!prev) return;
+      if (
+        prev.round_id === next.round_id &&
+        next.trade_count > prev.trade_count &&
+        busyActionRef.current === null &&
+        (next.position_side === 'LONG' || next.position_side === 'SHORT')
+      ) {
+        const sideNow = next.position_side;
+        const flipped = prev.position_side !== 'FLAT' && prev.position_side !== sideNow;
+        arenaSfx.playLaserFire(sideNow, next.position_stacks ?? 1);
+        triggerLaserFx(flipped ? 'FLIP' : sideNow);
+        pushCallout(
+          `AGENT ${sideNow} @ $${fmtPrice(next.mark_price)}`,
+          `REMOTE MCP · ${next.effective_leverage}x`,
+          flipped ? 'flip' : sideNow === 'LONG' ? 'long' : 'short',
+          next.mark_price,
+        );
+      } else if (
+        prev.round_id === next.round_id &&
+        prev.position_side !== 'FLAT' &&
+        next.position_side === 'FLAT' &&
+        next.status === 'RUNNING' &&
+        busyActionRef.current === null
+      ) {
+        const pnlDelta =
+          (next.stats.cumulative_pnl - prev.stats.cumulative_pnl) ||
+          (next.balance - prev.balance);
+        arenaSfx.playClose(pnlDelta >= 0);
+      }
+    },
+    [pushCallout, triggerLaserFx],
+  );
+
+  // Preferred transport: high-frequency incremental WebSocket stream.
+  // Once the first snapshot frame lands, the 250ms HTTP poll below pauses; if
+  // the socket closes/errors (legacy Python backend or offline unit test), it
+  // silently falls back to HTTP polling with zero user-visible interruption.
+  useEffect(() => {
+    if (!accessToken || !round?.round_id) {
+      setWsStreamLive(false);
+      return;
+    }
+    if (typeof WebSocket === 'undefined') {
+      setWsStreamLive(false);
+      return;
+    }
+    let connection: { disconnect(): void } | null = null;
+    try {
+      const streamClient = new ArenaStreamClient({
+        realtimeBaseUrl: resolveRealtimeBaseUrl(client.baseUrl),
+        accessToken,
+        symbol,
+        roundId: round.round_id,
+      });
+      connection = streamClient.connect({
+        onConnectionState: (state) => {
+          if (state !== 'CONNECTED') {
+            setWsStreamLive(false);
+          }
+        },
+        onSnapshot: (snapshot) => {
+          const prev = roundRef.current;
+          if (prev && prev.round_id === snapshot.round_id) {
+            detectRemoteFx(prev, snapshot);
+          }
+          roundRef.current = snapshot;
+          setRound(snapshot);
+          setArenaError(null);
+          setWsStreamLive(true);
+        },
+        onDelta: (delta) => {
+          const prev = roundRef.current;
+          if (!prev || prev.round_id !== delta.round_id) return;
+          const next = applyArenaStreamDelta(prev, delta);
+          detectRemoteFx(prev, next);
+          roundRef.current = next;
+          setRound(next);
+          setArenaError(null);
+        },
+        onError: () => {
+          // Stream churn is non-fatal: HTTP polling remains the fallback path.
+        },
+      });
+    } catch {
+      setWsStreamLive(false);
+      return;
+    }
+    return () => {
+      connection?.disconnect();
+      setWsStreamLive(false);
+    };
+  }, [accessToken, client.baseUrl, detectRemoteFx, round?.round_id, symbol]);
+
+  // 250ms HTTP fallback polling (automatically paused while WS stream is live).
   useEffect(() => {
     if (!accessToken || !round) {
+      return;
+    }
+    if (wsStreamLive) {
       return;
     }
     const hasActiveEndpoint = typeof client.getActiveRound === 'function';
@@ -364,38 +468,10 @@ export function PerpetualArena({
             if (cancelled) return;
             setArenaError(null);
             setAgentPolicy(res.policy);
-          if (res.triggers) setAgentTriggers(res.triggers);
+            if (res.triggers) setAgentTriggers(res.triggers);
             const next = res.round;
             if (!next) return;
-            const prev = roundRef.current;
-            if (
-              prev &&
-              prev.round_id === next.round_id &&
-              next.trade_count > prev.trade_count &&
-              busyActionRef.current === null &&
-              (next.position_side === 'LONG' || next.position_side === 'SHORT')
-            ) {
-              const sideNow = next.position_side;
-              const flipped = prev.position_side !== 'FLAT' && prev.position_side !== sideNow;
-              arenaSfx.playLaserFire(sideNow, next.position_stacks ?? 1);
-              triggerLaserFx(flipped ? 'FLIP' : sideNow);
-              pushCallout(
-                `AGENT ${sideNow} @ $${fmtPrice(next.mark_price)}`,
-                `REMOTE MCP · ${next.effective_leverage}x`,
-                flipped ? 'flip' : sideNow === 'LONG' ? 'long' : 'short',
-                next.mark_price,
-              );
-            } else if (
-              prev &&
-              prev.round_id === next.round_id &&
-              prev.position_side !== 'FLAT' &&
-              next.position_side === 'FLAT' &&
-              next.status === 'RUNNING' &&
-              busyActionRef.current === null
-            ) {
-              const pnlDelta = (next.stats.cumulative_pnl - prev.stats.cumulative_pnl) || (next.balance - prev.balance);
-              arenaSfx.playClose(pnlDelta >= 0);
-            }
+            detectRemoteFx(roundRef.current, next);
             setRound(next);
           })
           .catch((err: unknown) => {
@@ -423,7 +499,7 @@ export function PerpetualArena({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [accessToken, client, handleApiError, pushCallout, round?.round_id, round?.status, triggerLaserFx]);
+  }, [accessToken, client, detectRemoteFx, handleApiError, round?.round_id, round?.status, wsStreamLive]);
 
   const sendAction = useCallback(
     async (action: ArenaActionType) => {

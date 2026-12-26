@@ -61,6 +61,20 @@
   color: #060911;
 }
 
+.om-chart-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.om-chart-canvas.om-cvd-canvas {
+  z-index: 0;
+}
+
 .om-chart-svg {
   position: absolute;
   inset: 0;

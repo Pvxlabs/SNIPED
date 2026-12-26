@@ -17,8 +17,17 @@ import {
   readStoredSmcConfig,
   type SmcCombatEvent,
   type SmcConfig,
-  type SmcLineStyle,
 } from './smart-money-concepts.ts';
+import {
+  buildIndicatorSegments,
+  computePriceAxisRange,
+  drawChartCanvas,
+  drawCvdCanvas,
+  prepareCanvasContext,
+  type ChartCanvasCvdScene,
+  type ChartCanvasLineSeries,
+  type ChartCanvasScene,
+} from './chart-canvas.ts';
 import {
   CUSTOM_INDICATOR_COLORS,
   DEFAULT_CUSTOM_INDICATORS,
@@ -254,12 +263,6 @@ function readStoredIndicators(): ChartIndicatorsState {
   }
 }
 
-function dashForSmcStyle(style: SmcLineStyle): string | undefined {
-  if (style === 'Dashed') return '5 3';
-  if (style === 'Dotted') return '2 3';
-  return undefined;
-}
-
 export interface HitCalloutItem {
   readonly id: number;
   readonly text: string;
@@ -287,22 +290,6 @@ function fmtCompactDelta(value: number): string {
   if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(2)}K`;
   if (abs >= 100) return `${sign}${abs.toFixed(0)}`;
   return `${sign}${abs.toFixed(1)}`;
-}
-
-function buildSmoothPath(pts: readonly { x: number; y: number }[]): string {
-  if (pts.length === 0) return '';
-  if (pts.length === 1) return `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
-  let d = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
-  for (let i = 1; i < pts.length; i++) {
-    const prev = pts[i - 1];
-    const curr = pts[i];
-    const mx = ((prev.x + curr.x) / 2).toFixed(1);
-    const my = ((prev.y + curr.y) / 2).toFixed(1);
-    d += ` Q${prev.x.toFixed(1)},${prev.y.toFixed(1)} ${mx},${my}`;
-  }
-  const last = pts[pts.length - 1];
-  d += ` L${last.x.toFixed(1)},${last.y.toFixed(1)}`;
-  return d;
 }
 
 export function OpenMarketChart({
@@ -355,6 +342,10 @@ export function OpenMarketChart({
   const combatTimersRef = useRef<number[]>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<HTMLDivElement | null>(null);
+  const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cvdCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawRafRef = useRef<number | null>(null);
+  const [canvasSizeNonce, setCanvasSizeNonce] = useState(0);
   const entryTagRef = useRef<HTMLSpanElement | null>(null);
   const breakevenTagRef = useRef<HTMLSpanElement | null>(null);
   const snipeTpTagRef = useRef<HTMLSpanElement | null>(null);
@@ -689,20 +680,11 @@ export function OpenMarketChart({
   // Auto-fit Y-axis strictly from visible candles so firing a shot or showing
   // QUICK / HEADSHOT TP & SL never compresses price action; off-screen levels
   // remain hidden until price or manual Y-axis zoom brings them into view.
-  const scaleValues = candles.flatMap((c) => [c.high, c.low]);
-  if (scaleValues.length === 0) scaleValues.push(lastPrice);
-  const sMin = Math.min(...scaleValues);
-  const sMax = Math.max(...scaleValues);
-  const spread = sMax - sMin;
-  const padPrice = spread > 0 ? spread * 0.24 : Math.max(0.1, lastPrice * 0.0008);
-  const autoMinP = sMin - padPrice;
-  const autoMaxP = sMax + padPrice;
+  const priceRange = computePriceAxisRange(candles, lastPrice, yAxisZoom);
+  const minP = priceRange.minP;
+  const maxP = priceRange.maxP;
+  const rangeP = priceRange.rangeP;
   const effectiveYAxisZoom = clampYAxisZoom(yAxisZoom);
-  const autoCenterP = (autoMinP + autoMaxP) / 2;
-  const autoHalfP = Math.max(1e-9, (autoMaxP - autoMinP) / 2);
-  const minP = autoCenterP - autoHalfP / effectiveYAxisZoom;
-  const maxP = autoCenterP + autoHalfP / effectiveYAxisZoom;
-  const rangeP = Math.max(1e-9, maxP - minP);
 
   const yForPrice = (p: number) => padTop + (1 - (p - minP) / rangeP) * innerH;
   const yPct = (y: number) => `${Math.max(3, Math.min(97, (y / plotH) * 100)).toFixed(2)}%`;
@@ -729,9 +711,6 @@ export function OpenMarketChart({
     const y = volBaseY - Math.max(2, (avg / maxVol) * volMaxH);
     return { x: cx, y, avg };
   });
-  const volMaPath = volMaPoints
-    .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-    .join(' ');
   const latestVolMa = volMaPoints[volMaPoints.length - 1]?.avg ?? latestCandle.volume;
 
   const xForGlobalIdx = (gIdx: number) => startOffset + (gIdx - visibleStart + 0.5) * slotW;
@@ -752,9 +731,6 @@ export function OpenMarketChart({
     const cx = startOffset + (idx + 0.5) * slotW;
     return { x: cx, y: yForPrice(vwap), vwap };
   });
-  const vwapPath = vwapPoints
-    .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-    .join(' ');
   const latestVwap = vwapPoints[vwapPoints.length - 1]?.vwap ?? lastPrice;
   const vwapDiffBps = latestVwap > 0 ? ((lastPrice - latestVwap) / latestVwap) * 10000 : 0;
 
@@ -763,31 +739,63 @@ export function OpenMarketChart({
     [allCandles, customIndicators, visibleStart],
   );
   const activeCustomCount = customIndicators.filter((c) => c.enabled).length;
-  const buildSeriesPath = (series: readonly (number | null)[] | undefined): string => {
-    if (!series) return '';
-    let d = '';
-    let penDown = false;
-    for (let idx = 0; idx < candles.length; idx++) {
-      const v = series[idx];
-      if (v === null || v === undefined || !Number.isFinite(v)) {
-        penDown = false;
-        continue;
-      }
-      const x = startOffset + (idx + 0.5) * slotW;
-      const y = yForPrice(v);
-      d += `${penDown ? ' L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`;
-      penDown = true;
-    }
-    return d.trim();
-  };
-  const customIndicatorOverlays = evaluatedCustomIndicators
+  const customOverlaySeries: ChartCanvasLineSeries[] = evaluatedCustomIndicators
     .filter((ev) => ev.spec.enabled && ev.isPriceScale && !ev.error)
-    .map((ev) => ({
-      ev,
-      midPath: buildSeriesPath(ev.mid),
-      upperPath: buildSeriesPath(ev.upper),
-      lowerPath: buildSeriesPath(ev.lower),
-    }));
+    .flatMap((ev) => {
+      const seriesList: ChartCanvasLineSeries[] = [];
+      if (ev.upper) {
+        const segments = buildIndicatorSegments(
+          ev.upper,
+          candles.length,
+          startOffset,
+          slotW,
+          yForPrice,
+        );
+        if (segments.length > 0) {
+          seriesList.push({
+            color: ev.spec.color,
+            width: 1.1,
+            alpha: 0.56,
+            dash: [3, 3],
+            segments,
+          });
+        }
+      }
+      if (ev.lower) {
+        const segments = buildIndicatorSegments(
+          ev.lower,
+          candles.length,
+          startOffset,
+          slotW,
+          yForPrice,
+        );
+        if (segments.length > 0) {
+          seriesList.push({
+            color: ev.spec.color,
+            width: 1.1,
+            alpha: 0.56,
+            dash: [3, 3],
+            segments,
+          });
+        }
+      }
+      const midSegments = buildIndicatorSegments(
+        ev.mid,
+        candles.length,
+        startOffset,
+        slotW,
+        yForPrice,
+      );
+      if (midSegments.length > 0) {
+        seriesList.push({
+          color: ev.spec.color,
+          width: ev.spec.kind === 'BBANDS' || ev.spec.kind === 'DONCHIAN' ? 1.2 : 1.45,
+          alpha: 0.9,
+          segments: midSegments,
+        });
+      }
+      return seriesList;
+    });
   const customOscillatorReadouts = evaluatedCustomIndicators.filter(
     (ev) => ev.spec.enabled && !ev.isPriceScale && ev.latestMid !== null && !ev.error,
   );
@@ -798,10 +806,10 @@ export function OpenMarketChart({
   for (let i = 0; i < candles.length; i++) {
     candleTsIndexMap.set(candles[i].timestamp, i);
   }
-  const agentOverlayPaths = showAgentIndicators
+  const agentOverlaySeries: ChartCanvasLineSeries[] = showAgentIndicators
     ? agentIndicatorSeries
         .filter((s) => s.overlay && s.points.length > 0)
-        .map((s) => {
+        .flatMap((s) => {
           const pts: { x: number; y: number }[] = [];
           let matchedAny = false;
           for (const pt of s.points) {
@@ -820,13 +828,18 @@ export function OpenMarketChart({
               pts.push({ x: startOffset + (offset + i + 0.5) * slotW, y: yForPrice(v) });
             }
           }
-          const d = pts
-            .map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-            .join(' ');
-          const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
-          return { series: s, path: d, lastPt };
+          if (pts.length === 0) return [];
+          return [
+            {
+              color: s.color,
+              width: 1.65,
+              alpha: 0.95,
+              dash: [6, 2],
+              segments: [pts],
+              dots: [pts[pts.length - 1]],
+            },
+          ];
         })
-        .filter((item) => item.path.length > 0)
     : [];
 
   // Cumulative Volume Delta (CVD) + 14-bar EMA Baseline for OpenMarket-style sub-pane
@@ -859,33 +872,6 @@ export function OpenMarketChart({
 
   const cvdPts = cvdRaw.map((d) => ({ x: d.x, y: yForCvd(d.cvd) }));
   const emaPts = cvdRaw.map((d) => ({ x: d.x, y: yForCvd(d.ema) }));
-  const cvdLinePath = buildSmoothPath(cvdPts);
-  const emaLinePath = buildSmoothPath(emaPts);
-  const cvdAreaPath =
-    cvdPts.length > 1
-      ? `${cvdLinePath} ${emaPts
-          .slice()
-          .reverse()
-          .map((pt) => `L${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-          .join(' ')} Z`
-      : '';
-  const emaClipAbove =
-    emaPts.length > 0
-      ? `M0,0 L${plotW},0 L${plotW},${emaPts[emaPts.length - 1].y.toFixed(1)} ${emaPts
-          .slice()
-          .reverse()
-          .map((pt) => `L${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-          .join(' ')} L0,${emaPts[0].y.toFixed(1)} Z`
-      : '';
-  const emaClipBelow =
-    emaPts.length > 0
-      ? `M0,${cvdH} L${plotW},${cvdH} L${plotW},${emaPts[emaPts.length - 1].y.toFixed(1)} ${emaPts
-          .slice()
-          .reverse()
-          .map((pt) => `L${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-          .join(' ')} L0,${emaPts[0].y.toFixed(1)} Z`
-      : '';
-
   const cvdZeroY = yForCvd(0);
   const latestCvdItem = cvdRaw[cvdRaw.length - 1] ?? { cvd: 0, ema: 0 };
   const latestCvdBull = latestCvdItem.cvd >= latestCvdItem.ema;
@@ -1251,6 +1237,136 @@ export function OpenMarketChart({
     setIsYAxisDragging(false);
   };
 
+  useEffect(() => {
+    const plotEl = plotRef.current;
+    const bump = () => setCanvasSizeNonce((n) => n + 1);
+    let observer: ResizeObserver | null = null;
+    if (plotEl && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(bump);
+      observer.observe(plotEl);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', bump);
+    }
+    return () => {
+      observer?.disconnect();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', bump);
+      }
+    };
+  }, []);
+
+  // DPR-aware Canvas hot path: all high-frequency geometry is drawn here and
+  // coalesced through requestAnimationFrame (SVG keeps only tactical overlays).
+  useEffect(() => {
+    if (drawRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(drawRafRef.current);
+      drawRafRef.current = null;
+    }
+    const drawAll = () => {
+      drawRafRef.current = null;
+      const dpr =
+        typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1;
+      const plotCanvas = mainCanvasRef.current;
+      if (plotCanvas) {
+        const rect = plotRef.current?.getBoundingClientRect();
+        const cssWidth = rect && rect.width > 0 ? rect.width : plotW;
+        const cssHeight = rect && rect.height > 0 ? rect.height : plotH;
+        const prepared = prepareCanvasContext(plotCanvas, cssWidth, cssHeight, dpr);
+        if (prepared) {
+          const scene: ChartCanvasScene = {
+            width: plotW,
+            height: plotH,
+            cssWidth: prepared.cssWidth,
+            cssHeight: prepared.cssHeight,
+            dpr: prepared.dpr,
+            visibleStart,
+            minP,
+            maxP,
+            rangeP,
+            startOffset,
+            slotW,
+            candleW,
+            yForPrice,
+            priceTicks: priceTicks.map((tick) => ({ y: tick.y })),
+            candles,
+            heatmap: indicators.heatmap ? heatmapBands : null,
+            showVolume: indicators.volume,
+            showVwap: indicators.vwap,
+            maxVol,
+            volBaseY,
+            volMaxH,
+            volMaPoints: volMaPoints.map((pt) => ({ x: pt.x, y: pt.y })),
+            vwapPoints: vwapPoints.map((pt) => ({ x: pt.x, y: pt.y })),
+            smc:
+              indicators.smc && smcResult
+                ? { result: smcResult, combatFxEnabled }
+                : null,
+            candleColors:
+              indicators.smc && smcConfig.showTrend && smcResult
+                ? smcResult.candleColors
+                : null,
+            overlays: [...customOverlaySeries, ...agentOverlaySeries],
+            latestX,
+          };
+          drawChartCanvas(prepared.ctx, scene);
+        }
+      }
+      const cvdCanvas = cvdCanvasRef.current;
+      if (cvdCanvas && indicators.cvd) {
+        const rect = cvdCanvas.parentElement?.getBoundingClientRect();
+        const cssWidth = rect && rect.width > 0 ? rect.width : plotW;
+        const cssHeight = rect && rect.height > 0 ? rect.height : cvdH;
+        const prepared = prepareCanvasContext(cvdCanvas, cssWidth, cssHeight, dpr);
+        if (prepared) {
+          const cvdScene: ChartCanvasCvdScene = {
+            width: plotW,
+            height: cvdH,
+            cssWidth: prepared.cssWidth,
+            cssHeight: prepared.cssHeight,
+            dpr: prepared.dpr,
+            zeroY: cvdZeroY,
+            cvdPoints: cvdPts,
+            emaPoints: emaPts,
+          };
+          drawCvdCanvas(prepared.ctx, cvdScene);
+        }
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      drawRafRef.current = requestAnimationFrame(drawAll);
+    } else {
+      drawAll();
+    }
+    return () => {
+      if (drawRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(drawRafRef.current);
+        drawRafRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    allCandles,
+    chartViewport.leftEdge,
+    chartViewport.visibleCount,
+    yAxisZoom,
+    indicators,
+    smcConfig,
+    smcResult,
+    evaluatedCustomIndicators,
+    showAgentIndicators,
+    round.agent_indicators,
+    canvasSizeNonce,
+    visibleStart,
+    minP,
+    maxP,
+    rangeP,
+    startOffset,
+    slotW,
+    candleW,
+    latestX,
+  ]);
+
   return (
     <div className={`om-chart-grid${indicators.cvd ? '' : ' is-no-cvd'}`} data-testid="arena-price-chart">
       {/* Main Plot Area (SVG graphics + crisp HTML overlays) */}
@@ -1266,6 +1382,13 @@ export function OpenMarketChart({
         onMouseLeave={handlePlotMouseLeave}
         onDoubleClick={handlePlotDoubleClick}
       >
+        <canvas
+          ref={mainCanvasRef}
+          className="om-chart-canvas"
+          data-testid="arena-chart-canvas"
+          data-rendered-candles={candles.length}
+          aria-hidden="true"
+        />
         <div className="om-chart-legend" aria-hidden="true">
           {round.position_side !== 'FLAT' && (
             <div className="om-legend-title">
@@ -2092,231 +2215,8 @@ export function OpenMarketChart({
           role="img"
           aria-label={`${round.symbol} perpetual ${timeframe === '1m' ? '1m' : '1s'} live candlestick chart`}
         >
-          {priceTicks.map((t, idx) => (
-            <line
-              key={`pt-${idx}`}
-              x1={0}
-              y1={t.y}
-              x2={plotW}
-              y2={t.y}
-              stroke="rgba(50, 59, 63, 0.38)"
-              strokeWidth="1"
-              vectorEffect="non-scaling-stroke"
-            />
-          ))}
-
-          {indicators.heatmap && heatmapBands.map((band, bIdx) => (
-            <g key={`hm-${bIdx}`}>
-              {band.cells.map((cell, cIdx) => (
-                <rect
-                  key={`hmc-${bIdx}-${cIdx}`}
-                  x={cell.x.toFixed(1)}
-                  y={(band.y - 2.2).toFixed(1)}
-                  width={Math.max(3.5, (plotW / 72) * 0.62).toFixed(1)}
-                  height="4.4"
-                  rx="2"
-                  fill={cell.fill}
-                  fillOpacity={cell.opacity}
-                />
-              ))}
-            </g>
-          ))}
-
-          {indicators.smc && smcResult && (
+          {combatFxEnabled && smcResult && shatterGhosts.length > 0 && (
             <g className="om-smc-svg-layer" data-testid="smc-svg-layer">
-              {smcResult.premiumDiscountZones.map((zone) => {
-                if (zone.top < minP || zone.bottom > maxP) return null;
-                const x1 = Math.max(0, xForGlobalIdx(zone.startIndex) - candleW * 0.5);
-                const x2 = Math.min(plotW - 4, Math.max(x1 + 8, latestX + slotW * 2));
-                const yTop = Math.max(0, Math.min(plotH, yForPrice(zone.top)));
-                const yBot = Math.max(0, Math.min(plotH, yForPrice(zone.bottom)));
-                const h = Math.max(1.5, Math.abs(yBot - yTop));
-                return (
-                  <g key={`smcz-${zone.kind}`}>
-                    <rect
-                      x={x1.toFixed(1)}
-                      y={Math.min(yTop, yBot).toFixed(1)}
-                      width={Math.max(4, x2 - x1).toFixed(1)}
-                      height={h.toFixed(1)}
-                      fill={zone.color}
-                      fillOpacity="0.14"
-                    />
-                    {zone.kind === 'Equilibrium' && (
-                      <line
-                        x1={x1.toFixed(1)}
-                        y1={((yTop + yBot) * 0.5).toFixed(1)}
-                        x2={x2.toFixed(1)}
-                        y2={((yTop + yBot) * 0.5).toFixed(1)}
-                        stroke={zone.color}
-                        strokeOpacity="0.5"
-                        strokeWidth="1"
-                        strokeDasharray="3 3"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    )}
-                  </g>
-                );
-              })}
-              {[...smcResult.swingOrderBlocks, ...smcResult.internalOrderBlocks].map((ob) => {
-                if (ob.startIndex < visibleStart - 2 || ob.top < minP || ob.bottom > maxP) return null;
-                const x1 = Math.max(0, xForGlobalIdx(ob.startIndex) - candleW * 0.5);
-                const x2 = Math.min(plotW - 4, Math.max(x1 + slotW, latestX + slotW * 1.25));
-                if (x2 <= x1) return null;
-                const yTop = Math.max(0, Math.min(plotH, yForPrice(ob.top)));
-                const yBot = Math.max(0, Math.min(plotH, yForPrice(ob.bottom)));
-                if (Math.abs(yBot - yTop) < 4) return null;
-                const w = x2 - x1;
-                if (combatFxEnabled && ob.fillPct > 0.03) {
-                  const yCut = Math.max(0, Math.min(plotH, yForPrice(ob.eatenEdge)));
-                  const intactY = ob.bias === 'bearish' ? Math.min(yTop, yCut) : Math.min(yCut, yBot);
-                  const intactH = ob.bias === 'bearish' ? Math.abs(yCut - yTop) : Math.abs(yBot - yCut);
-                  const eatenY = ob.bias === 'bearish' ? Math.min(yCut, yBot) : Math.min(yTop, yCut);
-                  const eatenH = ob.bias === 'bearish' ? Math.abs(yBot - yCut) : Math.abs(yCut - yTop);
-                  const cutColor = ob.bias === 'bearish' ? '#c8ff3d' : '#ff5d45';
-                  return (
-                    <g key={ob.id}>
-                      <rect
-                        x={x1.toFixed(1)}
-                        y={eatenY.toFixed(1)}
-                        width={w.toFixed(1)}
-                        height={Math.max(1, eatenH).toFixed(1)}
-                        fill="none"
-                        stroke={ob.color}
-                        strokeOpacity="0.16"
-                        strokeWidth="0.6"
-                        strokeDasharray="2 2"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      <rect
-                        x={x1.toFixed(1)}
-                        y={intactY.toFixed(1)}
-                        width={w.toFixed(1)}
-                        height={Math.max(1.5, intactH).toFixed(1)}
-                        fill={ob.color}
-                        fillOpacity={ob.bordered ? '0.09' : '0.07'}
-                        stroke={ob.bordered ? ob.color : 'none'}
-                        strokeOpacity={ob.bordered ? '0.38' : undefined}
-                        strokeWidth={ob.bordered ? '1' : undefined}
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      <line
-                        x1={x1.toFixed(1)}
-                        y1={yCut.toFixed(1)}
-                        x2={x2.toFixed(1)}
-                        y2={yCut.toFixed(1)}
-                        stroke={cutColor}
-                        strokeWidth="1"
-                        strokeOpacity="0.58"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    </g>
-                  );
-                }
-                return (
-                  <rect
-                    key={ob.id}
-                    x={x1.toFixed(1)}
-                    y={Math.min(yTop, yBot).toFixed(1)}
-                    width={w.toFixed(1)}
-                    height={Math.max(2.2, Math.abs(yBot - yTop)).toFixed(1)}
-                    fill={ob.color}
-                    fillOpacity={ob.bordered ? '0.09' : '0.06'}
-                    stroke={ob.color}
-                    strokeOpacity={ob.bordered ? '0.46' : '0.28'}
-                    strokeWidth={ob.bordered ? '1' : '0.75'}
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-              {smcResult.fairValueGaps.map((fvg) => {
-                if (fvg.startIndex < visibleStart - 2 || fvg.top < minP || fvg.bottom > maxP) return null;
-                const rawX1 = xForGlobalIdx(fvg.startIndex) - candleW * 0.5;
-                const rawX2 = combatFxEnabled
-                  ? latestX + slotW * 1.25
-                  : xForGlobalIdx(fvg.endIndex) + candleW * 0.5;
-                if (rawX2 < 0 || rawX1 > plotW) return null;
-                const x1 = Math.max(0, rawX1);
-                const x2 = Math.min(plotW - 4, Math.max(x1 + slotW, rawX2));
-                const yTop = Math.max(0, Math.min(plotH, yForPrice(fvg.top)));
-                const yMid = Math.max(0, Math.min(plotH, yForPrice(fvg.mid)));
-                const yBot = Math.max(0, Math.min(plotH, yForPrice(fvg.bottom)));
-                if (Math.abs(yBot - yTop) < 4) return null;
-                const w = Math.max(4, x2 - x1);
-                if (combatFxEnabled && fvg.fillPct > 0.03) {
-                  const yCut = Math.max(0, Math.min(plotH, yForPrice(fvg.eatenEdge)));
-                  const intactY = fvg.bias === 'bearish' ? Math.min(yTop, yCut) : Math.min(yCut, yBot);
-                  const intactH = fvg.bias === 'bearish' ? Math.abs(yCut - yTop) : Math.abs(yBot - yCut);
-                  const eatenY = fvg.bias === 'bearish' ? Math.min(yCut, yBot) : Math.min(yTop, yCut);
-                  const eatenH = fvg.bias === 'bearish' ? Math.abs(yBot - yCut) : Math.abs(yCut - yTop);
-                  const cutColor = fvg.bias === 'bearish' ? '#c8ff3d' : '#ff5d45';
-                  return (
-                    <g key={fvg.id}>
-                      <rect
-                        x={x1.toFixed(1)}
-                        y={eatenY.toFixed(1)}
-                        width={w.toFixed(1)}
-                        height={Math.max(1, eatenH).toFixed(1)}
-                        fill="none"
-                        stroke={fvg.color}
-                        strokeOpacity="0.16"
-                        strokeWidth="0.6"
-                        strokeDasharray="2 2"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      <rect
-                        x={x1.toFixed(1)}
-                        y={intactY.toFixed(1)}
-                        width={w.toFixed(1)}
-                        height={Math.max(1.5, intactH).toFixed(1)}
-                        fill={fvg.color}
-                        fillOpacity="0.09"
-                        stroke={fvg.color}
-                        strokeOpacity="0.36"
-                        strokeWidth="0.8"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      <line
-                        x1={x1.toFixed(1)}
-                        y1={yCut.toFixed(1)}
-                        x2={x2.toFixed(1)}
-                        y2={yCut.toFixed(1)}
-                        stroke={cutColor}
-                        strokeWidth="1"
-                        strokeOpacity="0.62"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    </g>
-                  );
-                }
-                return (
-                  <g key={fvg.id}>
-                    <rect
-                      x={x1.toFixed(1)}
-                      y={Math.min(yTop, yMid).toFixed(1)}
-                      width={w.toFixed(1)}
-                      height={Math.max(1, Math.abs(yMid - yTop)).toFixed(1)}
-                      fill={fvg.color}
-                      fillOpacity="0.08"
-                      stroke={fvg.color}
-                      strokeOpacity="0.32"
-                      strokeWidth="0.8"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <rect
-                      x={x1.toFixed(1)}
-                      y={Math.min(yMid, yBot).toFixed(1)}
-                      width={w.toFixed(1)}
-                      height={Math.max(1, Math.abs(yBot - yMid)).toFixed(1)}
-                      fill={fvg.color}
-                      fillOpacity="0.08"
-                      stroke={fvg.color}
-                      strokeOpacity="0.32"
-                      strokeWidth="0.8"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  </g>
-                );
-              })}
               {combatFxEnabled &&
                 shatterGhosts.map((ghost) => {
                   if (ghost.top < minP || ghost.bottom > maxP) return null;
@@ -2376,193 +2276,6 @@ export function OpenMarketChart({
                     </g>
                   );
                 })}
-              {smcResult.mtfLevels.map((lvl) => {
-                if (lvl.price < minP || lvl.price > maxP) return null;
-                const x1 = Math.max(0, xForGlobalIdx(lvl.startIndex));
-                const y = yForPrice(lvl.price);
-                return (
-                  <line
-                    key={lvl.id}
-                    x1={x1.toFixed(1)}
-                    y1={y.toFixed(1)}
-                    x2={(plotW - 4).toFixed(1)}
-                    y2={y.toFixed(1)}
-                    stroke={lvl.color}
-                    strokeWidth="1.15"
-                    strokeOpacity="0.78"
-                    strokeDasharray={dashForSmcStyle(lvl.style)}
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-              {smcResult.trailingSwings.map((sw) => {
-                if (sw.price < minP || sw.price > maxP) return null;
-                const x1 = Math.max(0, xForGlobalIdx(sw.startIndex));
-                const y = yForPrice(sw.price);
-                return (
-                  <line
-                    key={`trail-${sw.kind}`}
-                    x1={x1.toFixed(1)}
-                    y1={y.toFixed(1)}
-                    x2={(plotW - 4).toFixed(1)}
-                    y2={y.toFixed(1)}
-                    stroke={sw.color}
-                    strokeWidth="1.2"
-                    strokeOpacity="0.82"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-              {smcResult.structures.map((st) => {
-                if (st.x2Index < visibleStart || st.price < minP || st.price > maxP) return null;
-                const x1 = Math.max(0, xForGlobalIdx(st.x1Index));
-                const x2 = Math.min(plotW, xForGlobalIdx(st.x2Index));
-                if (x2 <= x1) return null;
-                const y = yForPrice(st.price);
-                return (
-                  <line
-                    key={st.id}
-                    x1={x1.toFixed(1)}
-                    y1={y.toFixed(1)}
-                    x2={x2.toFixed(1)}
-                    y2={y.toFixed(1)}
-                    stroke={st.color}
-                    strokeWidth={st.internal ? '1.1' : '1.45'}
-                    strokeOpacity={st.internal ? '0.84' : '0.95'}
-                    strokeDasharray={dashForSmcStyle(st.lineStyle)}
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-              {smcResult.equalHighsLows.map((eq) => {
-                if (eq.x2Index < visibleStart) return null;
-                if ((eq.y1 < minP && eq.y2 < minP) || (eq.y1 > maxP && eq.y2 > maxP)) return null;
-                const x1 = Math.max(0, xForGlobalIdx(eq.x1Index));
-                const x2 = Math.min(plotW, xForGlobalIdx(eq.x2Index));
-                if (x2 <= x1) return null;
-                return (
-                  <line
-                    key={eq.id}
-                    x1={x1.toFixed(1)}
-                    y1={yForPrice(eq.y1).toFixed(1)}
-                    x2={x2.toFixed(1)}
-                    y2={yForPrice(eq.y2).toFixed(1)}
-                    stroke={eq.color}
-                    strokeWidth="1.2"
-                    strokeDasharray="2 3"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-            </g>
-          )}
-
-          {indicators.volume && candles.map((c, idx) => {
-            if (c.volume <= 0) return null;
-            const cx = startOffset + (idx + 0.5) * slotW;
-            const vh = Math.max(2, (c.volume / maxVol) * volMaxH);
-            const color = c.isBull ? 'rgba(200, 255, 61, 0.26)' : 'rgba(255, 93, 69, 0.28)';
-            return (
-              <rect
-                key={`v-${idx}`}
-                x={(cx - candleW / 2).toFixed(1)}
-                y={(volBaseY - vh).toFixed(1)}
-                width={candleW.toFixed(1)}
-                height={vh.toFixed(1)}
-                fill={color}
-              />
-            );
-          })}
-
-          {indicators.volume && volMaPath && (
-            <path
-              d={volMaPath}
-              fill="none"
-              stroke="#ffd74a"
-              strokeWidth="1.35"
-              strokeOpacity="0.88"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
-
-          {indicators.vwap && vwapPath && (
-            <path
-              d={vwapPath}
-              fill="none"
-              stroke="#ffd74a"
-              strokeWidth="1.35"
-              strokeOpacity="0.72"
-              strokeDasharray="4 3"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
-
-          {customIndicatorOverlays.length > 0 && (
-            <g className="om-custom-indicators-layer" data-testid="custom-indicators-svg">
-              {customIndicatorOverlays.map(({ ev, midPath, upperPath, lowerPath }) => (
-                <g key={ev.spec.id}>
-                  {upperPath && (
-                    <path
-                      d={upperPath}
-                      fill="none"
-                      stroke={ev.spec.color}
-                      strokeWidth="1.1"
-                      strokeOpacity="0.56"
-                      strokeDasharray="3 3"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  )}
-                  {lowerPath && (
-                    <path
-                      d={lowerPath}
-                      fill="none"
-                      stroke={ev.spec.color}
-                      strokeWidth="1.1"
-                      strokeOpacity="0.56"
-                      strokeDasharray="3 3"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  )}
-                  {midPath && (
-                    <path
-                      d={midPath}
-                      fill="none"
-                      stroke={ev.spec.color}
-                      strokeWidth={ev.spec.kind === 'BBANDS' || ev.spec.kind === 'DONCHIAN' ? '1.2' : '1.45'}
-                      strokeOpacity="0.9"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  )}
-                </g>
-              ))}
-            </g>
-          )}
-
-          {agentOverlayPaths.length > 0 && (
-            <g className="om-agent-indicators-layer" data-testid="agent-indicators-svg">
-              {agentOverlayPaths.map(({ series, path, lastPt }) => (
-                <g key={`ag-svg-${series.name}`}>
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke={series.color}
-                    strokeWidth="1.65"
-                    strokeOpacity="0.95"
-                    strokeDasharray="6 2"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                  {lastPt && (
-                    <circle
-                      cx={lastPt.x.toFixed(1)}
-                      cy={lastPt.y.toFixed(1)}
-                      r="3"
-                      fill={series.color}
-                      stroke="#090d12"
-                      strokeWidth="1"
-                    />
-                  )}
-                </g>
-              ))}
             </g>
           )}
 
@@ -2641,40 +2354,6 @@ export function OpenMarketChart({
             strokeDasharray="2 3"
             vectorEffect="non-scaling-stroke"
           />
-
-          {candles.map((c, idx) => {
-            const cx = startOffset + (idx + 0.5) * slotW;
-            const yHigh = yForPrice(c.high);
-            const yLow = yForPrice(c.low);
-            const yOpen = yForPrice(c.open);
-            const yClose = yForPrice(c.close);
-            const bodyTop = Math.min(yOpen, yClose);
-            const bodyH = Math.max(1.8, Math.abs(yClose - yOpen));
-            const smcCandleColor =
-              indicators.smc && smcConfig.showTrend ? smcResult?.candleColors[visibleStart + idx] ?? null : null;
-            const color = smcCandleColor ?? (c.isBull ? '#c8ff3d' : '#ff5d45');
-            return (
-              <g key={`k-${idx}`} data-candle={c.isBull ? 'bull' : 'bear'}>
-                <line
-                  x1={cx.toFixed(1)}
-                  y1={yHigh.toFixed(1)}
-                  x2={cx.toFixed(1)}
-                  y2={yLow.toFixed(1)}
-                  stroke={color}
-                  strokeWidth="1.2"
-                  vectorEffect="non-scaling-stroke"
-                />
-                <rect
-                  x={(cx - candleW / 2).toFixed(1)}
-                  y={bodyTop.toFixed(1)}
-                  width={candleW.toFixed(1)}
-                  height={bodyH.toFixed(1)}
-                  fill={color}
-                  rx="0.5"
-                />
-              </g>
-            );
-          })}
 
           {hover && (
             <g className="om-crosshair" data-testid="chart-crosshair" aria-hidden="true">
@@ -2828,77 +2507,12 @@ export function OpenMarketChart({
             </em>
           )}
         </div>
-        <svg
-          className="om-chart-svg"
-          viewBox={`0 0 ${plotW} ${cvdH}`}
-          preserveAspectRatio="none"
+        <canvas
+          ref={cvdCanvasRef}
+          className="om-chart-canvas om-cvd-canvas"
+          data-testid="arena-cvd-canvas"
           aria-hidden="true"
-        >
-          <defs>
-            <linearGradient id="cvdGradUp" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#c8ff3d" stopOpacity="0.32" />
-              <stop offset="100%" stopColor="#c8ff3d" stopOpacity="0.03" />
-            </linearGradient>
-            <linearGradient id="cvdGradDown" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#ff5d45" stopOpacity="0.04" />
-              <stop offset="100%" stopColor="#ff5d45" stopOpacity="0.34" />
-            </linearGradient>
-            <clipPath id="cvdClipUp">
-              <path d={emaClipAbove} />
-            </clipPath>
-            <clipPath id="cvdClipDown">
-              <path d={emaClipBelow} />
-            </clipPath>
-          </defs>
-
-          <line
-            x1={0}
-            y1={cvdZeroY}
-            x2={plotW}
-            y2={cvdZeroY}
-            stroke="rgba(137, 145, 148, 0.28)"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-            vectorEffect="non-scaling-stroke"
-          />
-
-          {emaLinePath && (
-            <path
-              d={emaLinePath}
-              fill="none"
-              stroke="rgba(233, 231, 222, 0.28)"
-              strokeWidth="1"
-              strokeDasharray="3 3"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
-
-          {cvdAreaPath && (
-            <g clipPath="url(#cvdClipUp)">
-              <path d={cvdAreaPath} fill="url(#cvdGradUp)" />
-              <path
-                d={cvdLinePath}
-                fill="none"
-                stroke="#c8ff3d"
-                strokeWidth="1.75"
-                vectorEffect="non-scaling-stroke"
-              />
-            </g>
-          )}
-
-          {cvdAreaPath && (
-            <g clipPath="url(#cvdClipDown)">
-              <path d={cvdAreaPath} fill="url(#cvdGradDown)" />
-              <path
-                d={cvdLinePath}
-                fill="none"
-                stroke="#ff5d45"
-                strokeWidth="1.75"
-                vectorEffect="non-scaling-stroke"
-              />
-            </g>
-          )}
-        </svg>
+        />
       </div>
 
       {/* Native HTML Right CVD Axis (Aligned 1:1 with Price Axis) */}

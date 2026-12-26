@@ -106,8 +106,10 @@ describe('SNIPED arena upgrades', () => {
     });
     expect(await screen.findByLabelText(/ETH-USDT perpetual 1m live candlestick chart/i)).toBeTruthy();
     await waitFor(() => {
-      expect(document.querySelectorAll('g[data-candle]').length).toBe(2);
+      const canvas = screen.getByTestId('arena-chart-canvas');
+      expect(canvas.getAttribute('data-rendered-candles')).toBe('2');
     });
+    expect(document.querySelectorAll('g[data-candle]')).toHaveLength(0);
     expect(document.querySelector('.om-legend-ohlc')?.textContent).toContain('2,500.50');
   });
 

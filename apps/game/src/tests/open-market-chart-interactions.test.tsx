@@ -1,10 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ArenaRoundSnapshot } from '../api/arena-client.ts';
 import { OpenMarketChart } from '../arena/OpenMarketChart.tsx';
+import {
+  installRecordingCanvasContext,
+  recordedWickYs,
+  type RecordingCanvasContext,
+} from './canvas-mock.ts';
 
 function makeSnapshot(count = 200): ArenaRoundSnapshot {
   const history = Array.from({ length: count }, (_, idx) => {
@@ -78,8 +83,20 @@ function renderChart(count = 200, timeframe: '1s' | '1m' = '1s') {
 }
 
 describe('OpenMarketChart interactions', () => {
+  let canvasCtx: RecordingCanvasContext;
+
+  beforeEach(() => {
+    canvasCtx = installRecordingCanvasContext();
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', () => undefined);
+  });
+
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -196,11 +213,10 @@ describe('OpenMarketChart interactions', () => {
     expect(document.querySelector('.tag-liq')).toBeNull();
 
     const plot = screen.getByTestId('arena-plot-area');
-    const wickLines = Array.from(plot.querySelectorAll('g[data-candle] line'));
-    const ys = wickLines.flatMap((line) => [
-      Number(line.getAttribute('y1')),
-      Number(line.getAttribute('y2')),
-    ]);
+    expect(screen.getByTestId('arena-chart-canvas')).toBeTruthy();
+    expect(plot.querySelectorAll('g[data-candle]')).toHaveLength(0);
+    const ys = recordedWickYs(canvasCtx);
+    expect(ys.length).toBeGreaterThan(0);
     expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(100);
 
     const tpLiqLines = Array.from(plot.querySelectorAll('svg.om-chart-svg line')).filter((line) => {
@@ -338,23 +354,21 @@ describe('OpenMarketChart interactions', () => {
       <OpenMarketChart round={flatSnap} laserShot={null} hitCallouts={[]} timeframe="1s" />,
     );
     const getWickSpan = () => {
-      const plot = screen.getByTestId('arena-plot-area');
-      const wicks = Array.from(plot.querySelectorAll('g[data-candle] line'));
-      const ys = wicks.flatMap((line) => [
-        Number(line.getAttribute('y1')),
-        Number(line.getAttribute('y2')),
-      ]);
+      const ys = recordedWickYs(canvasCtx);
+      expect(ys.length).toBeGreaterThan(0);
       return Math.max(...ys) - Math.min(...ys);
     };
     const flatSpan = getWickSpan();
 
     const activeSnap = {
       ...flatSnap,
+      history: tightHistory.map((bar) => ({ ...bar })),
       position_side: 'LONG' as const,
       entry_price: 2500,
       liquidation_price: 2475,
       target_price: 2525,
     };
+    canvasCtx.reset();
     rerender(
       <OpenMarketChart
         round={activeSnap}
