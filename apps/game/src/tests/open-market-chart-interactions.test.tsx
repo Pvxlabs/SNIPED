@@ -118,6 +118,50 @@ describe('OpenMarketChart interactions', () => {
     expect(screen.queryByTestId('chart-live-btn')).toBeNull();
   });
 
+  it('pans with trackpad horizontal wheel (deltaX) without changing zoom and snaps back to live', () => {
+    renderChart(300);
+    const plot = screen.getByTestId('arena-plot-area');
+    const liveLeft = Number(plot.getAttribute('data-left-edge'));
+    expect(plot.getAttribute('data-viewport-mode')).toBe('live');
+    expect(plot.getAttribute('data-visible-count')).toBe('60.00');
+
+    // Natural-scroll swipe right produces negative deltaX -> older history.
+    fireEvent.wheel(plot, { deltaX: -120, deltaY: 0, clientX: 450 });
+    expect(plot.getAttribute('data-viewport-mode')).toBe('manual');
+    expect(plot.getAttribute('data-visible-count')).toBe('60.00');
+    expect(Number(plot.getAttribute('data-left-edge'))).toBeLessThan(liveLeft);
+    expect(screen.getByTestId('chart-live-btn')).toBeTruthy();
+
+    // Swipe back past the live edge restores live mode without zoom drift.
+    fireEvent.wheel(plot, { deltaX: 300, deltaY: 0, clientX: 450 });
+    expect(plot.getAttribute('data-viewport-mode')).toBe('live');
+    expect(plot.getAttribute('data-visible-count')).toBe('60.00');
+
+    // Shift + vertical wheel is treated as horizontal panning as well.
+    fireEvent.wheel(plot, { deltaY: -90, shiftKey: true, clientX: 450 });
+    expect(plot.getAttribute('data-viewport-mode')).toBe('manual');
+    expect(plot.getAttribute('data-visible-count')).toBe('60.00');
+    expect(Number(plot.getAttribute('data-left-edge'))).toBeLessThan(liveLeft);
+  });
+
+  it('keeps vertical wheel and pinch zoom isolated from horizontal panning', () => {
+    renderChart(300);
+    const plot = screen.getByTestId('arena-plot-area');
+
+    fireEvent.wheel(plot, { deltaX: 4, deltaY: -100, clientX: 450 });
+    expect(plot.getAttribute('data-viewport-mode')).toBe('manual');
+    expect(Number(plot.getAttribute('data-visible-count'))).toBeLessThan(60);
+
+    fireEvent.doubleClick(plot);
+    expect(plot.getAttribute('data-viewport-mode')).toBe('live');
+    expect(plot.getAttribute('data-visible-count')).toBe('60.00');
+
+    // Pinch gestures carry ctrlKey and must zoom even when deltaX dominates.
+    fireEvent.wheel(plot, { ctrlKey: true, deltaX: -200, deltaY: -100, clientX: 450 });
+    expect(plot.getAttribute('data-viewport-mode')).toBe('manual');
+    expect(Number(plot.getAttribute('data-visible-count'))).toBeLessThan(60);
+  });
+
   it('pans by dragging, keeps manual mode, and double click resets live view', () => {
     renderChart(300);
     const plot = screen.getByTestId('arena-plot-area');

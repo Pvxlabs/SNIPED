@@ -7,6 +7,7 @@ import {
   clampYAxisZoom,
   computeEffectiveViewport,
   createLiveChartViewport,
+  panChartViewportBy,
   panChartViewportTo,
   resetLiveChartViewport,
   zoomChartViewport,
@@ -360,6 +361,7 @@ export function OpenMarketChart({
   const dragPanCleanupRef = useRef<(() => void) | null>(null);
   const dragYCleanupRef = useRef<(() => void) | null>(null);
   const wheelBarCountRef = useRef(0);
+  const wheelVisibleCountRef = useRef(0);
   const [viewport, setViewport] = useState<ChartViewportState>(() => createLiveChartViewport());
   const [yAxisZoom, setYAxisZoom] = useState(1);
   const [isPanning, setIsPanning] = useState(false);
@@ -1105,8 +1107,10 @@ export function OpenMarketChart({
   });
 
   wheelBarCountRef.current = allCandles.length;
+  wheelVisibleCountRef.current = chartViewport.visibleCount;
 
-  // Mouse wheel zoom anchored at the cursor's time position.
+  // Wheel / trackpad: horizontal two-finger swipes pan history, vertical wheel
+  // and pinch zoom stay anchored at the cursor's time position.
   useEffect(() => {
     const el = plotRef.current;
     if (!el) return;
@@ -1117,10 +1121,31 @@ export function OpenMarketChart({
       const rect = el.getBoundingClientRect();
       const rectWidth = rect.width > 0 ? rect.width : plotW;
       const rectLeft = rect.left || 0;
-      const anchorFraction = (e.clientX - rectLeft) / rectWidth;
-      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-      const factor = Math.exp(delta * 0.0015);
+      const modeScale = e.deltaMode === 1 ? 16 : 1;
+      const dx = e.deltaX * modeScale;
+      const dy = e.deltaY * modeScale;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
       const barCount = wheelBarCountRef.current;
+      const isPinch = e.ctrlKey && dy !== 0;
+      const horizontalDelta =
+        !isPinch && e.shiftKey && dy !== 0
+          ? dy
+          : !e.ctrlKey && absDx > absDy && absDx > 0
+            ? dx
+            : 0;
+      if (horizontalDelta !== 0) {
+        const visibleCount = Math.max(1e-6, wheelVisibleCountRef.current);
+        const pixelsPerBar = rectWidth / visibleCount;
+        // Trackpad swipe right yields negative deltaX -> negative bar offset -> older history.
+        const deltaBars = horizontalDelta / Math.max(1e-6, pixelsPerBar);
+        setViewport((prev) => panChartViewportBy(prev, barCount, deltaBars));
+        setHover(null);
+        return;
+      }
+      if (dx === 0 && dy === 0) return;
+      const anchorFraction = (e.clientX - rectLeft) / rectWidth;
+      const factor = Math.exp(dy * 0.0015);
       setViewport((prev) => zoomChartViewport(prev, barCount, anchorFraction, factor));
       setHover(null);
     };

@@ -564,6 +564,22 @@ export function drawChartCanvas(
     }
   }
 
+  // Flat bars inherit the last non-flat bar direction so low-volatility
+  // 1s updates never produce neutral grey streaks; all-flat windows default bull.
+  const candleBull: boolean[] = [];
+  let lastNonFlatBull: boolean | null = null;
+  for (const c of scene.candles) {
+    if (c.close > c.open) {
+      lastNonFlatBull = true;
+      candleBull.push(true);
+    } else if (c.close < c.open) {
+      lastNonFlatBull = false;
+      candleBull.push(false);
+    } else {
+      candleBull.push(lastNonFlatBull ?? true);
+    }
+  }
+
   // 4) Volume bars + MA
   if (scene.showVolume) {
     for (let idx = 0; idx < scene.candles.length; idx++) {
@@ -572,7 +588,7 @@ export function drawChartCanvas(
       const cx = scene.startOffset + (idx + 0.5) * scene.slotW;
       const vh = Math.max(2, (c.volume / scene.maxVol) * scene.volMaxH);
       ctx.save();
-      ctx.fillStyle = c.isBull
+      ctx.fillStyle = candleBull[idx]
         ? 'rgba(200, 255, 61, 0.26)'
         : 'rgba(255, 93, 69, 0.28)';
       fillRectLogical(cx - scene.candleW / 2, scene.volBaseY - vh, scene.candleW, vh);
@@ -625,9 +641,7 @@ export function drawChartCanvas(
     const bodyTop = Math.min(yOpen, yClose);
     const bodyH = Math.max(1.8, Math.abs(yClose - yOpen));
     const smcColor = scene.candleColors?.[scene.visibleStart + idx] ?? null;
-    const color =
-      smcColor ??
-      (c.close === c.open ? '#899194' : c.close > c.open ? '#c8ff3d' : '#ff5d45');
+    const color = smcColor ?? (candleBull[idx] ? '#c8ff3d' : '#ff5d45');
 
     ctx.save();
     ctx.strokeStyle = color;

@@ -179,7 +179,7 @@ describe('drawChartCanvas', () => {
     expect(gridStroke).toBeTruthy();
     expect(gridStroke?.path.filter((op) => op.op === 'M')).toHaveLength(2);
 
-    // Three wicks: bull green, bear red, flat neutral.
+    // Three wicks: bull green, bear red, flat inherits previous non-flat red.
     const wickYs = recordedWickYs(ctx);
     expect(wickYs).toHaveLength(6);
     expect(Math.max(...wickYs) - Math.min(...wickYs)).toBeGreaterThan(100);
@@ -191,7 +191,8 @@ describe('drawChartCanvas', () => {
           stroke.path.length === 2,
       )
       .map((stroke) => stroke.strokeStyle);
-    expect(wickColors).toEqual(['#c8ff3d', '#ff5d45', '#899194']);
+    expect(wickColors).toEqual(['#c8ff3d', '#ff5d45', '#ff5d45']);
+    expect(wickColors).not.toContain('#899194');
 
     // Candle bodies are pixel-aligned fill rects in matching colors.
     const bodies = ctx.fillRects.filter(
@@ -216,6 +217,63 @@ describe('drawChartCanvas', () => {
     expect(overlayStroke).toBeTruthy();
     expect(overlayStroke?.dash).toEqual([3, 3]);
     expect(ctx.strokes.some((stroke) => stroke.path.some((op) => op.op === 'A'))).toBe(true);
+  });
+
+
+  it('inherits last non-flat direction for flat candles and volume bars (default bull)', () => {
+    const flat = (open: number, volume: number): ChartCanvasCandle => ({
+      open,
+      high: open + 0.5,
+      low: open - 0.5,
+      close: open,
+      flow: 0,
+      volume,
+      timestamp: '2026-12-25T10:00:00Z',
+      isBull: true,
+    });
+    const candles: ChartCanvasCandle[] = [
+      flat(100, 10),
+      flat(100, 11),
+      { ...flat(100, 12), close: 101, high: 101.5, isBull: true },
+      flat(101, 13),
+      { ...flat(101, 14), close: 100, low: 99.5, isBull: false },
+      flat(100, 15),
+    ];
+    const ctx = new RecordingCanvasContext();
+    drawChartCanvas(
+      ctx as unknown as CanvasRenderingContext2D,
+      makeScene({ candles, visibleStart: 0 }),
+    );
+
+    const wickColors = ctx.strokes
+      .filter(
+        (stroke) =>
+          stroke.lineWidth === 1.2 &&
+          CANDLE_COLORS.has(stroke.strokeStyle) &&
+          stroke.path.length === 2,
+      )
+      .map((stroke) => stroke.strokeStyle);
+    expect(wickColors).toEqual([
+      '#c8ff3d',
+      '#c8ff3d',
+      '#c8ff3d',
+      '#c8ff3d',
+      '#ff5d45',
+      '#ff5d45',
+    ]);
+    expect(wickColors).not.toContain('#899194');
+
+    const volumeColors = ctx.fillRects
+      .filter((rect) => rect.fillStyle.startsWith('rgba(') && rect.alpha === 1)
+      .map((rect) => rect.fillStyle);
+    expect(volumeColors).toEqual([
+      'rgba(200, 255, 61, 0.26)',
+      'rgba(200, 255, 61, 0.26)',
+      'rgba(200, 255, 61, 0.26)',
+      'rgba(200, 255, 61, 0.26)',
+      'rgba(255, 93, 69, 0.28)',
+      'rgba(255, 93, 69, 0.28)',
+    ]);
   });
 
   it('draws SMC zones, blocks and BOS structure lines on the canvas', () => {

@@ -12,6 +12,7 @@
   grid-template-rows: minmax(0, 1fr) 112px 24px;
   background: #0a0e10;
   overflow: hidden;
+  overscroll-behavior-x: contain;
 }
 
 .om-plot-area {
@@ -20,6 +21,7 @@
   min-height: 0;
   overflow: hidden;
   background: #0a0e10;
+  overscroll-behavior-x: contain;
   cursor: crosshair;
   user-select: none;
   touch-action: none;
