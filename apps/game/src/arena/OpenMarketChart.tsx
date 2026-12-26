@@ -515,10 +515,16 @@ export function OpenMarketChart({
     [sourceHistory],
   );
 
-  const smcResult = useMemo(
-    () => (indicators.smc ? computeSmartMoneyConcepts(allCandles, smcConfig) : null),
-    [allCandles, indicators.smc, smcConfig],
-  );
+  const smcResult = useMemo(() => {
+    if (!indicators.smc) return null;
+    const feeBps =
+      smcConfig.roundTripFeeBps ??
+      (round.taker_fee_rate ?? 0.00015) * 20_000;
+    return computeSmartMoneyConcepts(allCandles, {
+      ...smcConfig,
+      roundTripFeeBps: feeBps,
+    });
+  }, [allCandles, indicators.smc, smcConfig, round.taker_fee_rate]);
 
   const combatFxEnabled = indicators.smc && smcConfig.showCombatFx !== false;
 
@@ -2020,7 +2026,7 @@ export function OpenMarketChart({
                   className={`om-smc-lbl om-smc-zone-lbl is-${zone.kind.toLowerCase()}`}
                   style={{ left: xPct(lx), top: yPct(yForPrice(clampedP)), color: zone.color }}
                 >
-                  {zone.kind}
+                  {zone.kind === 'Compression' ? 'COMPRESSION // 窄幅蓄力' : zone.kind}
                 </span>
               );
             })}

@@ -77,6 +77,8 @@ export interface SmcConfig {
   readonly premiumZoneColor: string;
   readonly equilibriumZoneColor: string;
   readonly discountZoneColor: string;
+  /** Optional round-trip taker fee in bps used by the 1s displacement gate. */
+  readonly roundTripFeeBps?: number;
 }
 
 export const MONO_BULLISH = '#b2b5be';
@@ -204,7 +206,7 @@ export interface SmcStructureLine {
 
 export interface SmcSwingPointLabel {
   readonly id: string;
-  readonly tag: 'HH' | 'HL' | 'LH' | 'LL';
+  readonly tag: 'HH' | 'HL' | 'LH' | 'LL' | 'SWEEP';
   readonly bias: 'bullish' | 'bearish';
   readonly barIndex: number;
   readonly price: number;
@@ -278,7 +280,7 @@ export interface SmcTrailingSwingLevel {
 }
 
 export interface SmcZoneBox {
-  readonly kind: 'Premium' | 'Equilibrium' | 'Discount';
+  readonly kind: 'Premium' | 'Equilibrium' | 'Discount' | 'Compression';
   readonly startIndex: number;
   readonly endIndex: number;
   readonly top: number;
@@ -311,6 +313,9 @@ export interface SmcComputationResult {
   readonly internalTrendBias: 1 | -1 | 0;
   readonly swingTrendBias: 1 | -1 | 0;
   readonly combatEvents: readonly SmcCombatEvent[];
+  readonly isCompression?: boolean;
+  readonly minStructSpan?: number;
+  readonly sweepPoints?: readonly SmcSwingPointLabel[];
 }
 
 interface MutablePivot {
@@ -495,6 +500,33 @@ function computeMtfPair(
   ];
 }
 
+function inferTickSize(bars: readonly SmcInputBar[], refPrice: number): number {
+  let minStep = Infinity;
+  const consider = (a: number, b: number) => {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+    const d = Math.abs(a - b);
+    if (d > 1e-6 && d < minStep) minStep = d;
+  };
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    const levels = [b.open, b.high, b.low, b.close];
+    for (let x = 0; x < levels.length; x++) {
+      for (let y = x + 1; y < levels.length; y++) {
+        consider(levels[x], levels[y]);
+      }
+    }
+    if (i > 0) {
+      const prev = bars[i - 1];
+      consider(b.close, prev.close);
+      consider(b.high, prev.high);
+      consider(b.low, prev.low);
+    }
+  }
+  if (Number.isFinite(minStep)) return minStep;
+  const fallback = Math.abs(refPrice) * 0.0001;
+  return Number.isFinite(fallback) && fallback > 0 ? fallback : 1e-8;
+}
+
 export function computeSmartMoneyConcepts(
   bars: readonly SmcInputBar[],
   config: SmcConfig,
@@ -515,6 +547,9 @@ export function computeSmartMoneyConcepts(
       internalTrendBias: 0,
       swingTrendBias: 0,
       combatEvents: [],
+      isCompression: false,
+      minStructSpan: 0,
+      sweepPoints: [],
     };
   }
 
@@ -555,7 +590,7 @@ export function computeSmartMoneyConcepts(
 
   const parsedHighs: number[] = [];
   const parsedLows: number[] = [];
-  const timesMs: number[] = [];
+  const timesMs: number[] = bars.map((bar, idx) => parseTimeMs(bar.timestamp, idx));
 
   const swingOrderBlocks: MutableOrderBlock[] = [];
   const internalOrderBlocks: MutableOrderBlock[] = [];
@@ -626,6 +661,152 @@ export function computeSmartMoneyConcepts(
   const swingObMaxAge = internalObMaxAge > 0 ? Math.round(internalObMaxAge * 1.35) : 0;
   const fvgMaxAge = Math.max(0, Math.round(config.fvgMaxAgeBars ?? 0));
   const micro1sMode = internalObMaxAge > 0;
+  const refPrice =
+    bars[n - 1]?.close ||
+    bars[n - 1]?.open ||
+    bars[n - 1]?.high ||
+    bars[n - 1]?.low ||
+    1;
+  const tickSize = inferTickSize(bars, refPrice);
+  const roundTripFeeBps = Number.isFinite(config.roundTripFeeBps)
+    ? Math.max(0, config.roundTripFeeBps ?? 0)
+    : 0;
+  const feeDisplacementFloor =
+    roundTripFeeBps > 0 ? (refPrice * (2.5 * roundTripFeeBps)) / 10_000 : 0;
+  const minStructSpan = micro1sMode
+    ? Math.max(4 * tickSize, refPrice * 0.0004, feeDisplacementFloor)
+    : 0;
+
+  const hasVolumeField = bars.some((b) => b.volume !== undefined);
+  const enforceVolume = micro1sMode && hasVolumeField;
+  let nonzeroVolumeSum = 0;
+  let nonzeroVolumeCount = 0;
+  for (const b of bars) {
+    const v = Math.max(0, b.volume ?? 0);
+    if (v > 0) {
+      nonzeroVolumeSum += v;
+      nonzeroVolumeCount += 1;
+    }
+  }
+  const avgNonzeroVolume =
+    nonzeroVolumeCount > 0 ? nonzeroVolumeSum / nonzeroVolumeCount : 0;
+
+  const sweepPoints: SmcSwingPointLabel[] = [];
+  const sweepKeys = new Set<string>();
+  const sweepDisplacementRequired = Math.max(0.6 * minStructSpan, 3 * tickSize);
+
+  const passesDisplacement = (
+    bias: 1 | -1,
+    level: number,
+    pivotIndex: number,
+    currentIndex: number,
+  ): boolean => {
+    if (!micro1sMode) return true;
+    const start = Math.max(0, Math.min(pivotIndex, currentIndex));
+    let reverseExtreme = bias === BULLISH ? Infinity : -Infinity;
+    for (let k = start; k <= currentIndex; k++) {
+      if (bias === BULLISH) {
+        reverseExtreme = Math.min(reverseExtreme, bars[k].low);
+      } else {
+        reverseExtreme = Math.max(reverseExtreme, bars[k].high);
+      }
+    }
+    const amplitude =
+      bias === BULLISH ? level - reverseExtreme : reverseExtreme - level;
+    return amplitude >= sweepDisplacementRequired;
+  };
+
+  const hasOrderflowSupport = (
+    bias: 1 | -1,
+    pulseIndex: number,
+    currentIndex: number,
+  ): boolean => {
+    if (!enforceVolume) return true;
+    const pulse = Math.max(0, Math.min(n - 1, pulseIndex));
+    const from = Math.max(0, pulse - 2);
+    let clusterVolume = 0;
+    for (let k = from; k <= pulse; k++) {
+      clusterVolume += Math.max(0, bars[k].volume ?? 0);
+    }
+    const pulseVolume = Math.max(0, bars[pulse]?.volume ?? 0);
+    if (pulseVolume <= 0 || clusterVolume <= 0) return false;
+    const clusterAvg = clusterVolume / (pulse - from + 1);
+    const volumeSupported =
+      avgNonzeroVolume > 0 &&
+      (pulseVolume >= 0.8 * avgNonzeroVolume ||
+        clusterAvg >= 0.8 * avgNonzeroVolume);
+    const pulseFlow = bars[pulse]?.flow ?? 0;
+    const currentFlow = bars[currentIndex]?.flow ?? 0;
+    const flowAligned =
+      bias === BULLISH
+        ? pulseFlow > 0 || currentFlow > 0
+        : pulseFlow < 0 || currentFlow < 0;
+    return volumeSupported || flowAligned;
+  };
+
+  const passesSweepLeg = (
+    side: 'high' | 'low',
+    pivotIndex: number,
+    pierceIndex: number,
+    barIndex: number,
+  ): boolean => {
+    if (!micro1sMode) return true;
+    const start = Math.max(0, Math.min(pivotIndex, pierceIndex, barIndex));
+    let reverseExtreme = side === 'high' ? Infinity : -Infinity;
+    let sweepExtreme = side === 'high' ? -Infinity : Infinity;
+    for (let k = start; k <= barIndex; k++) {
+      if (side === 'high') {
+        reverseExtreme = Math.min(reverseExtreme, bars[k].low);
+        if (k >= pierceIndex) sweepExtreme = Math.max(sweepExtreme, bars[k].high);
+      } else {
+        reverseExtreme = Math.max(reverseExtreme, bars[k].high);
+        if (k >= pierceIndex) sweepExtreme = Math.min(sweepExtreme, bars[k].low);
+      }
+    }
+    const amplitude =
+      side === 'high' ? sweepExtreme - reverseExtreme : reverseExtreme - sweepExtreme;
+    return amplitude >= sweepDisplacementRequired;
+  };
+
+  const emitSweepMarker = (
+    side: 'high' | 'low',
+    level: number,
+    barIndex: number,
+    pivotIndex: number,
+    pierceIndex: number,
+  ) => {
+    if (!micro1sMode) return;
+    if (!passesSweepLeg(side, pivotIndex, pierceIndex, barIndex)) return;
+    const key = `${side}:${barIndex}:${Math.round(level * 1e6)}`;
+    if (sweepKeys.has(key)) return;
+    sweepKeys.add(key);
+    const marker: SmcSwingPointLabel = {
+      id: `sw-sweep-${side}-${barIndex}-${Math.round(level * 1e4)}`,
+      tag: 'SWEEP',
+      bias: side === 'high' ? 'bearish' : 'bullish',
+      barIndex,
+      price: level,
+      color: side === 'high' ? swingBearishColor : swingBullishColor,
+    };
+    sweepPoints.push(marker);
+    if (config.mode === 'Present') {
+      swingPoints = [marker];
+    } else {
+      swingPoints = [...swingPoints, marker];
+    }
+  };
+
+  const p1mSweepLevels =
+    n >= 4 ? computeMtfPair(bars, timesMs, '1m', '1M', 'Solid', config.mtf1mLevelsColor) : [];
+  const p1mSweepHigh = p1mSweepLevels.find((lvl) => lvl.tag === 'P1MH') ?? null;
+  const p1mSweepLow = p1mSweepLevels.find((lvl) => lvl.tag === 'P1ML') ?? null;
+  interface PendingSweep {
+    readonly level: number;
+    readonly pivotIndex: number;
+    readonly pierceBar: number;
+  }
+  let pendingHighSweeps: PendingSweep[] = [];
+  let pendingLowSweeps: PendingSweep[] = [];
 
   const isMitigatedBetween = (
     top: number,
@@ -657,7 +838,9 @@ export function computeSmartMoneyConcepts(
     currentIdx: number,
     atrNow: number,
     clampBoundary?: number,
+    pulseIndex: number = currentIdx,
   ) => {
+    if (micro1sMode && !hasOrderflowSupport(bias, pulseIndex, currentIdx)) return;
     let obTop = Math.max(rawTop, rawBot);
     let obBot = Math.min(rawTop, rawBot);
 
@@ -793,8 +976,7 @@ export function computeSmartMoneyConcepts(
 
   for (let i = 0; i < n; i++) {
     const bar = bars[i];
-    const tMs = parseTimeMs(bar.timestamp, i);
-    timesMs.push(tMs);
+    const tMs = timesMs[i];
 
     const prevClose = i > 0 ? bars[i - 1].close : bar.close;
     const tr =
@@ -1042,6 +1224,74 @@ export function computeSmartMoneyConcepts(
       }
     }
 
+    // Liquidity Sweep detection (wick pierces key high/low then closes back inside)
+    if (micro1sMode) {
+      const highLevels: { level: number; pivotIndex: number }[] = [];
+      if (swingHigh.currentLevel !== null) {
+        highLevels.push({ level: swingHigh.currentLevel, pivotIndex: swingHigh.barIndex });
+      }
+      if (equalHigh.currentLevel !== null) {
+        highLevels.push({ level: equalHigh.currentLevel, pivotIndex: equalHigh.barIndex });
+      }
+      if (p1mSweepHigh) {
+        highLevels.push({ level: p1mSweepHigh.price, pivotIndex: p1mSweepHigh.startIndex });
+      }
+      const lowLevels: { level: number; pivotIndex: number }[] = [];
+      if (swingLow.currentLevel !== null) {
+        lowLevels.push({ level: swingLow.currentLevel, pivotIndex: swingLow.barIndex });
+      }
+      if (equalLow.currentLevel !== null) {
+        lowLevels.push({ level: equalLow.currentLevel, pivotIndex: equalLow.barIndex });
+      }
+      if (p1mSweepLow) {
+        lowLevels.push({ level: p1mSweepLow.price, pivotIndex: p1mSweepLow.startIndex });
+      }
+
+      const nextPendingHigh: PendingSweep[] = [];
+      for (const cand of highLevels) {
+        const pendingIdx = pendingHighSweeps.findIndex(
+          (p) => Math.abs(p.level - cand.level) < 1e-9 && p.pierceBar === i - 1,
+        );
+        if (pendingIdx >= 0) {
+          const pending = pendingHighSweeps[pendingIdx];
+          if (bar.close < cand.level) {
+            emitSweepMarker('high', cand.level, i, pending.pivotIndex, pending.pierceBar);
+          }
+          continue;
+        }
+        if (bar.high > cand.level) {
+          if (bar.close < cand.level) {
+            emitSweepMarker('high', cand.level, i, cand.pivotIndex, i);
+          } else {
+            nextPendingHigh.push({ level: cand.level, pivotIndex: cand.pivotIndex, pierceBar: i });
+          }
+        }
+      }
+      pendingHighSweeps = nextPendingHigh;
+
+      const nextPendingLow: PendingSweep[] = [];
+      for (const cand of lowLevels) {
+        const pendingIdx = pendingLowSweeps.findIndex(
+          (p) => Math.abs(p.level - cand.level) < 1e-9 && p.pierceBar === i - 1,
+        );
+        if (pendingIdx >= 0) {
+          const pending = pendingLowSweeps[pendingIdx];
+          if (bar.close > cand.level) {
+            emitSweepMarker('low', cand.level, i, pending.pivotIndex, pending.pierceBar);
+          }
+          continue;
+        }
+        if (bar.low < cand.level) {
+          if (bar.close > cand.level) {
+            emitSweepMarker('low', cand.level, i, cand.pivotIndex, i);
+          } else {
+            nextPendingLow.push({ level: cand.level, pivotIndex: cand.pivotIndex, pierceBar: i });
+          }
+        }
+      }
+      pendingLowSweeps = nextPendingLow;
+    }
+
     const bullishBar = config.internalFilterConfluence
       ? bar.high - Math.max(bar.close, bar.open) > Math.min(bar.close, bar.open - bar.low)
       : true;
@@ -1058,7 +1308,8 @@ export function computeSmartMoneyConcepts(
         internalHigh.currentLevel !== swingHigh.currentLevel &&
         bullishBar &&
         prevClose <= internalHigh.currentLevel &&
-        bar.close > internalHigh.currentLevel
+        bar.close > internalHigh.currentLevel &&
+        passesDisplacement(BULLISH, internalHigh.currentLevel, internalHigh.barIndex, i)
       ) {
         const tag: 'BOS' | 'CHoCH' = internalTrendBias === BEARISH ? 'CHoCH' : 'BOS';
         internalHigh.crossed = true;
@@ -1095,7 +1346,8 @@ export function computeSmartMoneyConcepts(
         internalLow.currentLevel !== swingLow.currentLevel &&
         bearishBar &&
         prevClose >= internalLow.currentLevel &&
-        bar.close < internalLow.currentLevel
+        bar.close < internalLow.currentLevel &&
+        passesDisplacement(BEARISH, internalLow.currentLevel, internalLow.barIndex, i)
       ) {
         const tag: 'BOS' | 'CHoCH' = internalTrendBias === BULLISH ? 'CHoCH' : 'BOS';
         internalLow.crossed = true;
@@ -1133,7 +1385,8 @@ export function computeSmartMoneyConcepts(
         swingHigh.currentLevel !== null &&
         !swingHigh.crossed &&
         prevClose <= swingHigh.currentLevel &&
-        bar.close > swingHigh.currentLevel
+        bar.close > swingHigh.currentLevel &&
+        passesDisplacement(BULLISH, swingHigh.currentLevel, swingHigh.barIndex, i)
       ) {
         const tag: 'BOS' | 'CHoCH' = swingTrendBias === BEARISH ? 'CHoCH' : 'BOS';
         swingHigh.crossed = true;
@@ -1168,7 +1421,8 @@ export function computeSmartMoneyConcepts(
         swingLow.currentLevel !== null &&
         !swingLow.crossed &&
         prevClose >= swingLow.currentLevel &&
-        bar.close < swingLow.currentLevel
+        bar.close < swingLow.currentLevel &&
+        passesDisplacement(BEARISH, swingLow.currentLevel, swingLow.barIndex, i)
       ) {
         const tag: 'BOS' | 'CHoCH' = swingTrendBias === BULLISH ? 'CHoCH' : 'BOS';
         swingLow.crossed = true;
@@ -1348,7 +1602,16 @@ export function computeSmartMoneyConcepts(
           cumAbsFvgDelta += Math.abs(barDeltaPct);
           const threshold = config.fairValueGapsThreshold ? (cumAbsFvgDelta / Math.max(1, i)) * 2 : 0;
 
-          if (bar.low > last2.high && last.close > last2.high && barDeltaPct > threshold) {
+          const microFvgDisplacementOk =
+            !micro1sMode ||
+            (last.high - last.low >= 2 * tickSize &&
+              (!enforceVolume || (last.volume ?? 0) > 0));
+          if (
+            microFvgDisplacementOk &&
+            bar.low > last2.high &&
+            last.close > last2.high &&
+            barDeltaPct > threshold
+          ) {
             activeFvgs.unshift({
               id: `fvg-bull-${timesMs[i - 1] ?? i}`,
               top: bar.low,
@@ -1377,10 +1640,15 @@ export function computeSmartMoneyConcepts(
                   baseIdx = k;
                 }
               }
-              commitOrderBlock(baseIdx, Math.min(bars[baseIdx].high, last2.high), bars[baseIdx].low, true, BULLISH, i, atrMeasure, last2.high);
+              commitOrderBlock(baseIdx, Math.min(bars[baseIdx].high, last2.high), bars[baseIdx].low, true, BULLISH, i, atrMeasure, last2.high, i - 1);
             }
           }
-          if (bar.high < last2.low && last.close < last2.low && -barDeltaPct > threshold) {
+          if (
+            microFvgDisplacementOk &&
+            bar.high < last2.low &&
+            last.close < last2.low &&
+            -barDeltaPct > threshold
+          ) {
             activeFvgs.unshift({
               id: `fvg-bear-${timesMs[i - 1] ?? i}`,
               top: last2.low,
@@ -1409,7 +1677,7 @@ export function computeSmartMoneyConcepts(
                   baseIdx = k;
                 }
               }
-              commitOrderBlock(baseIdx, bars[baseIdx].high, Math.max(bars[baseIdx].low, last2.low), true, BEARISH, i, atrMeasure, last2.low);
+              commitOrderBlock(baseIdx, bars[baseIdx].high, Math.max(bars[baseIdx].low, last2.low), true, BEARISH, i, atrMeasure, last2.low, i - 1);
             }
           }
         }
@@ -1565,48 +1833,68 @@ export function computeSmartMoneyConcepts(
   }
 
   const premiumDiscountZones: SmcZoneBox[] = [];
+  const compressionSpan =
+    trailing.top !== null && trailing.bottom !== null
+      ? trailing.top - trailing.bottom
+      : null;
+  const isCompression =
+    micro1sMode && compressionSpan !== null && compressionSpan < minStructSpan;
   if (
     config.showPremiumDiscountZones &&
     trailing.top !== null &&
     trailing.bottom !== null &&
-    trailing.top > trailing.bottom
+    (trailing.top > trailing.bottom || isCompression)
   ) {
     const top = trailing.top;
     const bottom = trailing.bottom;
     const lastIdx = n - 1;
     const midIdx = Math.round(0.5 * (trailing.barIndex + lastIdx));
-    premiumDiscountZones.push(
-      {
-        kind: 'Premium',
+    if (isCompression) {
+      const midPrice = 0.5 * (top + bottom);
+      premiumDiscountZones.push({
+        kind: 'Compression',
         startIndex: trailing.barIndex,
         endIndex: lastIdx,
-        top,
-        bottom: 0.95 * top + 0.05 * bottom,
-        labelIndex: midIdx,
-        labelPrice: top,
-        color: premiumColor,
-      },
-      {
-        kind: 'Equilibrium',
-        startIndex: trailing.barIndex,
-        endIndex: lastIdx,
-        top: 0.525 * top + 0.475 * bottom,
-        bottom: 0.525 * bottom + 0.475 * top,
+        top: midPrice,
+        bottom: midPrice,
         labelIndex: lastIdx,
-        labelPrice: 0.5 * (top + bottom),
+        labelPrice: midPrice,
         color: config.equilibriumZoneColor,
-      },
-      {
-        kind: 'Discount',
-        startIndex: trailing.barIndex,
-        endIndex: lastIdx,
-        top: 0.95 * bottom + 0.05 * top,
-        bottom,
-        labelIndex: midIdx,
-        labelPrice: bottom,
-        color: discountColor,
-      },
-    );
+      });
+    } else {
+      premiumDiscountZones.push(
+        {
+          kind: 'Premium',
+          startIndex: trailing.barIndex,
+          endIndex: lastIdx,
+          top,
+          bottom: 0.95 * top + 0.05 * bottom,
+          labelIndex: midIdx,
+          labelPrice: top,
+          color: premiumColor,
+        },
+        {
+          kind: 'Equilibrium',
+          startIndex: trailing.barIndex,
+          endIndex: lastIdx,
+          top: 0.525 * top + 0.475 * bottom,
+          bottom: 0.525 * bottom + 0.475 * top,
+          labelIndex: lastIdx,
+          labelPrice: 0.5 * (top + bottom),
+          color: config.equilibriumZoneColor,
+        },
+        {
+          kind: 'Discount',
+          startIndex: trailing.barIndex,
+          endIndex: lastIdx,
+          top: 0.95 * bottom + 0.05 * top,
+          bottom,
+          labelIndex: midIdx,
+          labelPrice: bottom,
+          color: discountColor,
+        },
+      );
+    }
   }
 
   const mtfLevels: SmcMtfLevelLine[] = [];
@@ -1637,6 +1925,9 @@ export function computeSmartMoneyConcepts(
     internalTrendBias,
     swingTrendBias,
     combatEvents,
+    isCompression,
+    minStructSpan,
+    sweepPoints,
   };
 }
 

@@ -318,11 +318,13 @@ export function drawChartCanvas(
       const yTop = Math.max(0, Math.min(scene.height, scene.yForPrice(zone.top)));
       const yBot = Math.max(0, Math.min(scene.height, scene.yForPrice(zone.bottom)));
       const h = Math.max(1.5, Math.abs(yBot - yTop));
-      ctx.save();
-      ctx.globalAlpha = 0.14;
-      ctx.fillStyle = zone.color;
-      fillRectLogical(x1, Math.min(yTop, yBot), Math.max(4, x2 - x1), h);
-      ctx.restore();
+      if (zone.kind !== 'Compression') {
+        ctx.save();
+        ctx.globalAlpha = 0.14;
+        ctx.fillStyle = zone.color;
+        fillRectLogical(x1, Math.min(yTop, yBot), Math.max(4, x2 - x1), h);
+        ctx.restore();
+      }
       if (zone.kind === 'Equilibrium') {
         ctx.save();
         ctx.globalAlpha = 0.5;

@@ -32,6 +32,12 @@ pub struct SmcTelemetryFeatures {
     pub nearest_bear_fvg: Option<SmcLevelZone>,
     pub p1m_high: Option<f64>,
     pub p1m_low: Option<f64>,
+    #[serde(default)]
+    pub range_bps: f64,
+    #[serde(default)]
+    pub is_compression: bool,
+    #[serde(default)]
+    pub last_sweep: String,
 }
 
 impl Default for SmcTelemetryFeatures {
@@ -53,6 +59,9 @@ impl Default for SmcTelemetryFeatures {
             nearest_bear_fvg: None,
             p1m_high: None,
             p1m_low: None,
+            range_bps: 0.0,
+            is_compression: false,
+            last_sweep: "NONE".to_string(),
         }
     }
 }
@@ -117,11 +126,185 @@ fn pick_nearest(zones: &[(f64, f64)], mark_price: f64) -> Option<SmcLevelZone> {
     })
 }
 
-fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetryFeatures {
+fn infer_tick_size(bars: &[ArenaTickPoint], ref_price: f64) -> f64 {
+    let mut min_step = f64::INFINITY;
+    let mut consider = |a: f64, b: f64| {
+        if a.is_finite() && b.is_finite() {
+            let d = (a - b).abs();
+            if d > 1e-6 && d < min_step {
+                min_step = d;
+            }
+        }
+    };
+    for (idx, bar) in bars.iter().enumerate() {
+        let levels = [bar.open, bar.high, bar.low, bar.close];
+        for x in 0..levels.len() {
+            for y in (x + 1)..levels.len() {
+                consider(levels[x], levels[y]);
+            }
+        }
+        if idx > 0 {
+            let prev = &bars[idx - 1];
+            consider(bar.close, prev.close);
+            consider(bar.high, prev.high);
+            consider(bar.low, prev.low);
+        }
+    }
+    if min_step.is_finite() {
+        min_step
+    } else {
+        let fallback = ref_price.abs() * 0.0001;
+        if fallback > 0.0 {
+            fallback
+        } else {
+            1e-8
+        }
+    }
+}
+
+fn passes_displacement(
+    bars: &[ArenaTickPoint],
+    bullish: bool,
+    level: f64,
+    pivot_idx: usize,
+    current_idx: usize,
+    required: f64,
+) -> bool {
+    let start = pivot_idx
+        .min(current_idx)
+        .min(bars.len().saturating_sub(1));
+    let end = current_idx.min(bars.len().saturating_sub(1));
+    if start > end {
+        return false;
+    }
+    let amplitude = if bullish {
+        let reverse_low = bars[start..=end]
+            .iter()
+            .map(|bar| bar.low)
+            .fold(f64::INFINITY, f64::min);
+        level - reverse_low
+    } else {
+        let reverse_high = bars[start..=end]
+            .iter()
+            .map(|bar| bar.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        reverse_high - level
+    };
+    amplitude >= required
+}
+
+fn has_orderflow_support(
+    bars: &[ArenaTickPoint],
+    bullish: bool,
+    pulse_idx: usize,
+    current_idx: usize,
+    total_volume: f64,
+    avg_nonzero_volume: f64,
+) -> bool {
+    if total_volume <= 0.0 {
+        return true;
+    }
+    let last_idx = bars.len().saturating_sub(1);
+    let pulse = pulse_idx.min(last_idx);
+    let current = current_idx.min(last_idx);
+    let from = pulse.saturating_sub(2);
+    let cluster_vol: f64 = bars[from..=pulse]
+        .iter()
+        .map(|bar| bar.volume.max(0.0))
+        .sum();
+    let pulse_vol = bars[pulse].volume.max(0.0);
+    if pulse_vol <= 0.0 || cluster_vol <= 0.0 {
+        return false;
+    }
+    let cluster_avg = cluster_vol / (pulse - from + 1) as f64;
+    let volume_supported = avg_nonzero_volume > 0.0
+        && (pulse_vol >= 0.8 * avg_nonzero_volume || cluster_avg >= 0.8 * avg_nonzero_volume);
+    let pulse_flow = bars[pulse].flow;
+    let current_flow = bars[current].flow;
+    let flow_aligned = if bullish {
+        pulse_flow > 0.0 || current_flow > 0.0
+    } else {
+        pulse_flow < 0.0 || current_flow < 0.0
+    };
+    volume_supported || flow_aligned
+}
+
+fn passes_sweep_leg(
+    bars: &[ArenaTickPoint],
+    high_side: bool,
+    pivot_idx: usize,
+    bar_idx: usize,
+    required: f64,
+) -> bool {
+    let last_idx = bars.len().saturating_sub(1);
+    let start = pivot_idx.min(bar_idx).min(last_idx);
+    let end = bar_idx.min(last_idx);
+    if start > end {
+        return false;
+    }
+    let mut reverse_extreme = if high_side {
+        f64::INFINITY
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut sweep_extreme = if high_side {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    for bar in &bars[start..=end] {
+        if high_side {
+            reverse_extreme = reverse_extreme.min(bar.low);
+            sweep_extreme = sweep_extreme.max(bar.high);
+        } else {
+            reverse_extreme = reverse_extreme.max(bar.high);
+            sweep_extreme = sweep_extreme.min(bar.low);
+        }
+    }
+    let amplitude = if high_side {
+        sweep_extreme - reverse_extreme
+    } else {
+        reverse_extreme - sweep_extreme
+    };
+    amplitude >= required
+}
+
+fn compute_smc_summary(
+    bars: &[ArenaTickPoint],
+    mark_price: f64,
+    taker_fee_rate: f64,
+) -> SmcTelemetryFeatures {
     let n = bars.len();
     if n < 8 {
         return SmcTelemetryFeatures::default();
     }
+    let ref_price = if mark_price > 0.0 {
+        mark_price
+    } else {
+        let last = bars.last().map(|bar| bar.close).unwrap_or(1.0).abs();
+        if last > 0.0 { last } else { 1.0 }
+    };
+    let inferred_tick = infer_tick_size(bars, ref_price);
+    let round_trip_fee_bps = taker_fee_rate * 20_000.0;
+    let min_struct_span = (4.0 * inferred_tick).max(
+        ref_price * ((2.5 * round_trip_fee_bps).max(4.0)) / 10_000.0,
+    );
+    let displacement_required = (0.6 * min_struct_span).max(3.0 * inferred_tick);
+    let total_volume: f64 = bars.iter().map(|bar| bar.volume.max(0.0)).sum();
+    let mut nonzero_volume_sum = 0.0f64;
+    let mut nonzero_volume_count = 0usize;
+    for bar in bars {
+        let vol = bar.volume.max(0.0);
+        if vol > 0.0 {
+            nonzero_volume_sum += vol;
+            nonzero_volume_count += 1;
+        }
+    }
+    let avg_nonzero_volume = if nonzero_volume_count > 0 {
+        nonzero_volume_sum / nonzero_volume_count as f64
+    } else {
+        0.0
+    };
     let swing_len = (n / 5).clamp(6, 30);
     let int_len = 5usize;
 
@@ -145,6 +328,7 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
     let mut last_int_break_idx: Option<usize> = None;
     let mut last_swg_break = "NONE".to_string();
     let mut last_swg_break_idx: Option<usize> = None;
+    let mut last_sweep = "NONE".to_string();
     let mut trailing_top: Option<f64> = None;
     let mut trailing_bot: Option<f64> = None;
     let mut parsed_highs: Vec<f64> = Vec::with_capacity(n);
@@ -248,12 +432,66 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
             }
         }
 
+        // Liquidity sweep: wick pierces key high/low then closes back inside with displacement
+        let mut sweep_high_hit = false;
+        let mut sweep_low_hit = false;
+        if let Some(level) = swing_high_lvl {
+            if bar.high > level
+                && bar.close < level
+                && passes_sweep_leg(bars, true, swing_high_idx, i, displacement_required)
+            {
+                sweep_high_hit = true;
+            }
+        }
+        if !sweep_high_hit {
+            if let Some(level) = int_high_lvl {
+                if bar.high > level
+                    && bar.close < level
+                    && passes_sweep_leg(bars, true, int_high_idx, i, displacement_required)
+                {
+                    sweep_high_hit = true;
+                }
+            }
+        }
+        if let Some(level) = swing_low_lvl {
+            if bar.low < level
+                && bar.close > level
+                && passes_sweep_leg(bars, false, swing_low_idx, i, displacement_required)
+            {
+                sweep_low_hit = true;
+            }
+        }
+        if !sweep_low_hit {
+            if let Some(level) = int_low_lvl {
+                if bar.low < level
+                    && bar.close > level
+                    && passes_sweep_leg(bars, false, int_low_idx, i, displacement_required)
+                {
+                    sweep_low_hit = true;
+                }
+            }
+        }
+        if sweep_high_hit {
+            last_sweep = "SWEEP_HIGH".to_string();
+        }
+        if sweep_low_hit {
+            last_sweep = "SWEEP_LOW".to_string();
+        }
+
         if let Some(level) = int_high_lvl {
             if i > 0
                 && !int_high_crossed
                 && swing_high_lvl != Some(level)
                 && prev_c <= level
                 && level < bar.close
+                && passes_displacement(
+                    bars,
+                    true,
+                    level,
+                    int_high_idx,
+                    i,
+                    displacement_required,
+                )
             {
                 let tag = if int_bias == -1 {
                     "CHoCH_BULL"
@@ -272,7 +510,17 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                         ob_i = k;
                     }
                 }
-                if ob_i < parsed_lows.len() && ob_i < parsed_highs.len() {
+                if ob_i < parsed_lows.len()
+                    && ob_i < parsed_highs.len()
+                    && has_orderflow_support(
+                        bars,
+                        true,
+                        i,
+                        i,
+                        total_volume,
+                        avg_nonzero_volume,
+                    )
+                {
                     bull_obs.insert(
                         0,
                         (
@@ -289,6 +537,14 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                 && swing_low_lvl != Some(level)
                 && prev_c >= level
                 && level > bar.close
+                && passes_displacement(
+                    bars,
+                    false,
+                    level,
+                    int_low_idx,
+                    i,
+                    displacement_required,
+                )
             {
                 let tag = if int_bias == 1 {
                     "CHoCH_BEAR"
@@ -307,7 +563,17 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                         ob_i = k;
                     }
                 }
-                if ob_i < parsed_lows.len() && ob_i < parsed_highs.len() {
+                if ob_i < parsed_lows.len()
+                    && ob_i < parsed_highs.len()
+                    && has_orderflow_support(
+                        bars,
+                        false,
+                        i,
+                        i,
+                        total_volume,
+                        avg_nonzero_volume,
+                    )
+                {
                     bear_obs.insert(
                         0,
                         (
@@ -323,6 +589,14 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                 && !swing_high_crossed
                 && prev_c <= level
                 && level < bar.close
+                && passes_displacement(
+                    bars,
+                    true,
+                    level,
+                    swing_high_idx,
+                    i,
+                    displacement_required,
+                )
             {
                 let tag = if swing_bias == -1 {
                     "CHoCH_BULL"
@@ -341,7 +615,17 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                         ob_i = k;
                     }
                 }
-                if ob_i < parsed_lows.len() && ob_i < parsed_highs.len() {
+                if ob_i < parsed_lows.len()
+                    && ob_i < parsed_highs.len()
+                    && has_orderflow_support(
+                        bars,
+                        true,
+                        i,
+                        i,
+                        total_volume,
+                        avg_nonzero_volume,
+                    )
+                {
                     bull_obs.insert(
                         0,
                         (
@@ -353,7 +637,19 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
             }
         }
         if let Some(level) = swing_low_lvl {
-            if i > 0 && !swing_low_crossed && prev_c >= level && level > bar.close {
+            if i > 0
+                && !swing_low_crossed
+                && prev_c >= level
+                && level > bar.close
+                && passes_displacement(
+                    bars,
+                    false,
+                    level,
+                    swing_low_idx,
+                    i,
+                    displacement_required,
+                )
+            {
                 let tag = if swing_bias == 1 {
                     "CHoCH_BEAR"
                 } else {
@@ -371,7 +667,17 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
                         ob_i = k;
                     }
                 }
-                if ob_i < parsed_lows.len() && ob_i < parsed_highs.len() {
+                if ob_i < parsed_lows.len()
+                    && ob_i < parsed_highs.len()
+                    && has_orderflow_support(
+                        bars,
+                        false,
+                        i,
+                        i,
+                        total_volume,
+                        avg_nonzero_volume,
+                    )
+                {
                     bear_obs.insert(
                         0,
                         (
@@ -398,10 +704,20 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
             };
             cum_abs_fvg += delta_pct.abs();
             let thresh = (cum_abs_fvg / i.max(1) as f64) * 2.0;
-            if bar.low > last2.high && last.close > last2.high && delta_pct > thresh {
+            let fvg_displacement_ok = (last.high - last.low) >= 2.0 * inferred_tick
+                && (total_volume <= 0.0 || last.volume > 0.0);
+            if fvg_displacement_ok
+                && bar.low > last2.high
+                && last.close > last2.high
+                && delta_pct > thresh
+            {
                 bull_fvgs.insert(0, (bar.low, last2.high));
             }
-            if bar.high < last2.low && last.close < last2.low && -delta_pct > thresh {
+            if fvg_displacement_ok
+                && bar.high < last2.low
+                && last.close < last2.low
+                && -delta_pct > thresh
+            {
                 bear_fvgs.insert(0, (last2.low, bar.high));
             }
         }
@@ -419,9 +735,18 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
             .map(|bar| bar.low)
             .fold(f64::INFINITY, f64::min)
     });
-    let span = (trailing_top - trailing_bot).max(1e-9);
+    let trailing_span = trailing_top - trailing_bot;
+    let range_bps = if ref_price > 0.0 {
+        (trailing_span / ref_price) * 10_000.0
+    } else {
+        0.0
+    };
+    let is_compression = trailing_span < min_struct_span;
+    let span = trailing_span.max(1e-9);
     let pos_pct = ((mark_price - trailing_bot) / span).clamp(0.0, 1.0);
-    let price_zone = if pos_pct >= 0.65 {
+    let price_zone = if is_compression {
+        "COMPRESSION"
+    } else if pos_pct >= 0.65 {
         "PREMIUM"
     } else if pos_pct <= 0.35 {
         "DISCOUNT"
@@ -499,6 +824,9 @@ fn compute_smc_summary(bars: &[ArenaTickPoint], mark_price: f64) -> SmcTelemetry
         } else {
             Some(py_round(p1m_low, 4))
         },
+        range_bps: py_round(range_bps, 2),
+        is_compression,
+        last_sweep,
     }
 }
 
@@ -685,6 +1013,126 @@ pub fn compute_arena_features(snapshot: &ArenaRoundSnapshot) -> ArenaFeatureVect
         exit_alert: exit_alert.to_string(),
         unrealized_roe_pct: py_round(roe_pct, 2),
         valid_actions,
-        smc: compute_smc_summary(history, mark),
+        smc: compute_smc_summary(history, mark, snapshot.taker_fee_rate),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick(idx: i64, open: f64, high: f64, low: f64, close: f64, volume: f64, flow: f64) -> ArenaTickPoint {
+        ArenaTickPoint {
+            price: close,
+            open,
+            high,
+            low,
+            close,
+            flow,
+            volume,
+            bid: None,
+            ask: None,
+            bid_qty: None,
+            ask_qty: None,
+            timestamp: format!("2026-12-25T00:00:{:02}Z", idx),
+        }
+    }
+
+    fn base_breakout_bars(zero_breakout_volume: bool) -> Vec<ArenaTickPoint> {
+        let mut bars = vec![
+            tick(0, 99.0, 99.5, 98.5, 99.0, 4.0, 0.1),
+            tick(1, 99.0, 99.2, 98.2, 98.4, 4.0, -0.1),
+            tick(2, 98.4, 98.6, 98.0, 98.2, 4.0, -0.2),
+            tick(3, 98.2, 99.0, 98.1, 98.9, 4.0, 0.2),
+            tick(4, 98.9, 99.8, 98.8, 99.7, 4.0, 0.3),
+            tick(5, 99.7, 100.4, 99.6, 100.3, 4.0, 0.3),
+            tick(6, 100.3, 100.8, 100.2, 100.7, 4.0, 0.3),
+            tick(7, 100.7, 101.0, 100.5, 100.8, 4.0, 0.2),
+            tick(8, 100.8, 100.9, 100.3, 100.4, 4.0, -0.1),
+            tick(9, 100.4, 100.6, 99.9, 100.0, 4.0, -0.2),
+            tick(10, 100.0, 100.3, 99.4, 99.5, 4.0, -0.2),
+            tick(11, 99.5, 99.8, 99.2, 99.4, 4.0, -0.1),
+            tick(12, 99.4, 99.9, 99.3, 99.8, 4.0, 0.1),
+            tick(13, 99.8, 100.1, 99.5, 99.9, 4.0, 0.1),
+            tick(14, 99.9, 100.2, 99.4, 99.6, 4.0, -0.1),
+            tick(15, 99.6, 100.0, 99.3, 99.8, 4.0, 0.1),
+            tick(16, 99.8, 100.2, 99.4, 99.7, 4.0, 0.0),
+            tick(17, 99.7, 100.1, 99.3, 99.9, 4.0, 0.1),
+            tick(18, 99.9, 100.2, 99.4, 99.6, 4.0, -0.1),
+        ];
+        bars.push(tick(19, 99.6, 100.1, 99.3, 100.0, 4.0, 0.1));
+        let sweep_v = if zero_breakout_volume { 0.0 } else { 6.0 };
+        let impulse_v = if zero_breakout_volume { 0.0 } else { 60.0 };
+        let follow_v = if zero_breakout_volume { 0.0 } else { 40.0 };
+        bars.push(tick(20, 100.0, 101.15, 99.4, 100.2, sweep_v, if zero_breakout_volume { 0.0 } else { -0.2 }));
+        bars.push(tick(21, 100.2, 103.0, 100.1, 102.8, impulse_v, if zero_breakout_volume { 0.0 } else { 0.9 }));
+        bars.push(tick(22, 102.8, 103.6, 102.0, 103.2, follow_v, if zero_breakout_volume { 0.0 } else { 0.7 }));
+        bars
+    }
+
+    #[test]
+    fn two_tick_compression_returns_compression_zone() {
+        let bars: Vec<ArenaTickPoint> = (0..24)
+            .map(|i| {
+                let close = match i % 3 {
+                    0 => 100.0,
+                    1 => 100.02,
+                    _ => 100.01,
+                };
+                let open = if i == 0 { 100.01 } else { 100.0 + ((i % 4) as f64) * 0.005 };
+                let high = 100.02_f64.max(open).max(close);
+                let low = 100.0_f64.min(open).min(close);
+                tick(i, open, high, low, close, 5.0, if i % 2 == 0 { 0.1 } else { -0.1 })
+            })
+            .collect();
+        let res = compute_smc_summary(&bars, 100.01, 0.00015);
+        assert_eq!(res.price_zone, "COMPRESSION");
+        assert!(res.is_compression);
+        assert!(res.range_bps > 0.0 && res.range_bps < 4.0);
+        assert_eq!(res.last_internal_break, "NONE");
+        assert!(res.nearest_bull_ob.is_none());
+        assert!(res.nearest_bear_ob.is_none());
+    }
+
+    #[test]
+    fn filters_one_tick_fake_break_and_accepts_volume_backed_displacement_sweep() {
+        let backed_bars = base_breakout_bars(false);
+        let backed = compute_smc_summary(&backed_bars, 103.2, 0.00015);
+        assert!(backed.last_swing_break.contains("BULL"));
+        assert!(backed.swing_trend == "BULLISH");
+        assert!(backed.nearest_bull_ob.is_some());
+        assert!(backed.nearest_bull_fvg.is_some());
+        assert_eq!(backed.last_sweep, "SWEEP_HIGH");
+
+        let unbacked_bars = base_breakout_bars(true);
+        let unbacked = compute_smc_summary(&unbacked_bars, 103.2, 0.00015);
+        assert!(unbacked.nearest_bull_ob.is_none());
+    }
+
+    #[test]
+    fn one_tick_wick_fake_choch_is_blocked() {
+        // Construct a bearish internal bias then a 1-tick close above internal high
+        let mut bars = vec![
+            tick(0, 100.0, 100.2, 99.8, 100.0, 5.0, 0.0),
+            tick(1, 100.0, 100.8, 99.9, 100.7, 5.0, 0.2),
+            tick(2, 100.7, 100.9, 99.6, 99.8, 5.0, -0.2),
+            tick(3, 99.8, 100.0, 99.4, 99.6, 5.0, -0.2),
+            tick(4, 99.6, 100.3, 99.5, 100.1, 5.0, 0.1),
+            tick(5, 100.1, 100.4, 99.7, 99.9, 5.0, -0.1),
+            tick(6, 99.9, 100.2, 99.3, 99.5, 5.0, -0.2),
+            tick(7, 99.5, 99.9, 99.2, 99.4, 5.0, -0.1),
+            tick(8, 99.4, 99.8, 99.1, 99.3, 5.0, -0.1),
+            tick(9, 99.3, 99.7, 99.0, 99.2, 5.0, -0.1),
+            tick(10, 99.2, 99.6, 98.95, 99.4, 5.0, 0.1),
+            tick(11, 99.4, 99.8, 99.3, 99.7, 5.0, 0.1),
+            tick(12, 99.7, 100.0, 99.5, 99.8, 5.0, 0.1),
+            tick(13, 99.8, 100.01, 99.6, 99.9, 5.0, 0.1),
+        ];
+        // Force a tiny 1-tick close above the 5-bar pivot high (100.4) after bearish leg
+        bars.push(tick(14, 99.9, 100.42, 99.8, 100.41, 5.0, 0.1));
+        let res = compute_smc_summary(&bars, 100.41, 0.00015);
+        assert_eq!(res.last_internal_break, "NONE");
+        assert!(res.nearest_bull_ob.is_none());
     }
 }

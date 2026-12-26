@@ -196,12 +196,25 @@ def _skill_ready(round_summary: dict[str, Any], code: str) -> bool:
 
 
 def _passes_smc_zone_gate(gate: str, direction: str, smc: dict[str, Any]) -> bool:
+    zone = str(smc.get("price_zone", "UNKNOWN")).upper()
+    # Never blind-fire into 1s 2-tick compression / noise.
+    if smc.get("is_compression") is True or zone == "COMPRESSION":
+        return False
+    # Never chase shorts into the floor or longs into the ceiling.
+    if zone == "DISCOUNT" and direction == "SHORT":
+        return False
+    if zone == "PREMIUM" and direction == "LONG":
+        return False
+    range_pos = smc.get("range_position_pct")
+    if isinstance(range_pos, (int, float)) and not isinstance(range_pos, bool):
+        pos = float(range_pos)
+        if direction == "SHORT" and pos <= 0.20:
+            return False
+        if direction == "LONG" and pos >= 0.80:
+            return False
     if gate == "ANY":
         return True
-    zone = str(smc.get("price_zone", "UNKNOWN"))
     if gate == "DISCOUNT_PREMIUM":
-        if zone == "UNKNOWN":
-            return True
         return zone in ("DISCOUNT", "EQUILIBRIUM") if direction == "LONG" else zone in ("PREMIUM", "EQUILIBRIUM")
     if gate == "OB_OR_FVG":
         keys = ("nearest_bull_ob", "nearest_bull_fvg") if direction == "LONG" else ("nearest_bear_ob", "nearest_bear_fvg")

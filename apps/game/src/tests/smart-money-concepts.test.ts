@@ -209,4 +209,112 @@ describe('Smart Money Concepts [LuxAlgo] engine', () => {
     expect(bullOb!.top).toBeLessThanOrEqual(bullFvg!.bottom + 1e-6);
     expect(bullOb!.top).toBeGreaterThan(bullOb!.bottom);
   });
+  it('suppresses PREMIUM/DISCOUNT zones and 1-tick fake BOS/CHoCH in 2-tick 1s compression', () => {
+    const baseTime = Date.parse('2026-12-25T03:00:00Z');
+    const mk = (idx: number, o: number, h: number, l: number, c: number) => ({
+      open: o,
+      high: h,
+      low: l,
+      close: c,
+      volume: 4.0,
+      flow: idx % 2 === 0 ? 0.2 : -0.2,
+      timestamp: new Date(baseTime + idx * 1000).toISOString(),
+    });
+    const bars: SmcInputBar[] = [];
+    for (let i = 0; i < 60; i++) {
+      const mid = i % 2 === 0 ? 65.79 : 65.8;
+      const close = i % 3 === 0 ? 65.78 : i % 3 === 1 ? 65.8 : 65.79;
+      const high = Math.max(openHigh(i), close, mid);
+      const low = Math.min(openLow(i), close);
+      const open = i === 0 ? 65.79 : bars[i - 1].close;
+      bars.push(mk(i, open, Math.min(65.8, Math.max(high, 65.78)), Math.min(65.8, Math.max(low, 65.78)), close));
+    }
+    function openHigh(i: number): number {
+      return i % 4 === 0 ? 65.8 : 65.79;
+    }
+    function openLow(i: number): number {
+      return i % 4 === 0 ? 65.78 : 65.79;
+    }
+    const res = computeSmartMoneyConcepts(bars, {
+      ...DEFAULT_SMC_CONFIG,
+      swingsLength: 5,
+      equalHighsLowsLength: 3,
+      roundTripFeeBps: 3,
+    });
+    expect(res.isCompression).toBe(true);
+    expect(res.minStructSpan ?? 0).toBeGreaterThanOrEqual((65.79 * 2.5 * 3) / 10_000);
+    expect(res.premiumDiscountZones.some((z) => z.kind === 'Premium')).toBe(false);
+    expect(res.premiumDiscountZones.some((z) => z.kind === 'Discount')).toBe(false);
+    expect(res.premiumDiscountZones.some((z) => z.kind === 'Compression')).toBe(true);
+    // Every BOS/CHoCH in a 2-tick range must be filtered out by displacement gate
+    expect(res.structures.length).toBe(0);
+    expect(res.sweepPoints?.length ?? 0).toBe(0);
+  });
+
+  it('requires real orderflow for 1s OB/FVG and detects volume-backed BOS plus liquidity SWEEP', () => {
+    const baseTime = Date.parse('2026-12-25T04:00:00Z');
+    const mk = (idx: number, o: number, h: number, l: number, c: number, v: number, flow = 0) => ({
+      open: o,
+      high: h,
+      low: l,
+      close: c,
+      volume: v,
+      flow,
+      timestamp: new Date(baseTime + idx * 1000).toISOString(),
+    });
+    const base = [
+      mk(0, 99.0, 99.5, 98.5, 99.0, 4, 0.1),
+      mk(1, 99.0, 99.2, 98.2, 98.4, 4, -0.1),
+      mk(2, 98.4, 98.6, 98.0, 98.2, 4, -0.2),
+      mk(3, 98.2, 99.0, 98.1, 98.9, 4, 0.2),
+      mk(4, 98.9, 99.8, 98.8, 99.7, 4, 0.3),
+      mk(5, 99.7, 100.4, 99.6, 100.3, 4, 0.3),
+      mk(6, 100.3, 100.8, 100.2, 100.7, 4, 0.3),
+      mk(7, 100.7, 101.0, 100.5, 100.8, 4, 0.2),
+      mk(8, 100.8, 100.9, 100.3, 100.4, 4, -0.1),
+      mk(9, 100.4, 100.6, 99.9, 100.0, 4, -0.2),
+      mk(10, 100.0, 100.3, 99.4, 99.5, 4, -0.2),
+      mk(11, 99.5, 99.8, 99.2, 99.4, 4, -0.1),
+      mk(12, 99.4, 99.9, 99.3, 99.8, 4, 0.1),
+      mk(13, 99.8, 100.1, 99.5, 99.9, 4, 0.1),
+      mk(14, 99.9, 100.2, 99.4, 99.6, 4, -0.1),
+      mk(15, 99.6, 100.0, 99.3, 99.8, 4, 0.1),
+      mk(16, 99.8, 100.2, 99.4, 99.7, 4, 0.0),
+      mk(17, 99.7, 100.1, 99.3, 99.9, 4, 0.1),
+      mk(18, 99.9, 100.2, 99.4, 99.6, 4, -0.1),
+      mk(19, 99.6, 100.1, 99.3, 100.0, 4, 0.1),
+    ];
+    const cfg = {
+      ...DEFAULT_SMC_CONFIG,
+      swingsLength: 5,
+      equalHighsLowsLength: 3,
+      roundTripFeeBps: 3,
+      fairValueGapsThreshold: false,
+    };
+
+    // Bar 20 sweeps swing high 101.00 with upper wick and closes back below
+    const sweepBar = mk(20, 100.0, 101.15, 99.4, 100.2, 6, -0.2);
+    // Bar 21 bullish displacement with strong real volume and aligned flow
+    const impulse = mk(21, 100.2, 103.0, 100.1, 102.8, 60, 0.9);
+    const follow = mk(22, 102.8, 103.6, 102.0, 103.2, 40, 0.7);
+    const backed = computeSmartMoneyConcepts([...base, sweepBar, impulse, follow], cfg);
+    expect(backed.swingPoints.some((sp) => sp.tag === 'SWEEP')).toBe(true);
+    expect(backed.sweepPoints?.some((sp) => sp.tag === 'SWEEP')).toBe(true);
+    expect(backed.structures.some((st) => st.bias === 'bullish' && (st.tag === 'BOS' || st.tag === 'CHoCH'))).toBe(true);
+    expect(backed.internalOrderBlocks.length + backed.swingOrderBlocks.length).toBeGreaterThan(0);
+    expect(backed.fairValueGaps.some((fvg) => fvg.bias === 'bullish' && fvg.startIndex >= 21)).toBe(true);
+
+    // Same impulse on a completely zero-volume gap frame (prev 2 bars also zero) must not create fake OB
+    const zeroGap = [
+      ...base.slice(0, 19),
+      mk(19, 99.6, 100.1, 99.3, 100.0, 0, 0),
+      mk(20, 100.0, 101.15, 99.4, 100.2, 0, 0),
+      mk(21, 100.2, 103.0, 100.1, 102.8, 0, 0),
+      mk(22, 102.8, 103.6, 102.0, 103.2, 0, 0),
+    ];
+    const unbacked = computeSmartMoneyConcepts(zeroGap, cfg);
+    expect(unbacked.internalOrderBlocks.length + unbacked.swingOrderBlocks.length).toBe(0);
+    expect(unbacked.fairValueGaps.some((fvg) => fvg.startIndex >= 21)).toBe(false);
+  });
+
 });

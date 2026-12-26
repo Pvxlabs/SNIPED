@@ -10,7 +10,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools" / "arena-mcp"))
 sys.path.insert(0, str(REPO_ROOT / "packages" / "agent-sdk"))
 
 import server as arena_mcp_server  # noqa: E402
-from arena_microfm_runner import decide_hot_path_action, MicroFMPrediction  # noqa: E402
+from arena_microfm_runner import _passes_smc_zone_gate, decide_hot_path_action, MicroFMPrediction  # noqa: E402
 from orion_microfm_adapter import OrionMicroFMHotPathModel, _bar_close_cutoff_ns  # noqa: E402
 
 
@@ -183,3 +183,30 @@ def test_vol_adaptive_reverse_sweep_and_tight_peak_ratchet_and_choch_flip() -> N
     assert flip_dec is not None
     assert flip_dec[0] == "FLIP"
     assert "1.2x pivot" in flip_dec[2]
+
+
+def test_smc_zone_gate_blocks_compression_and_extreme_chasing() -> None:
+    assert not _passes_smc_zone_gate("ANY", "LONG", {"price_zone": "COMPRESSION"})
+    assert not _passes_smc_zone_gate("ANY", "SHORT", {"is_compression": True, "price_zone": "DISCOUNT"})
+    assert not _passes_smc_zone_gate("ANY", "SHORT", {"price_zone": "DISCOUNT", "range_position_pct": 0.15})
+    assert not _passes_smc_zone_gate("ANY", "LONG", {"price_zone": "PREMIUM", "range_position_pct": 0.85})
+    assert not _passes_smc_zone_gate("ANY", "SHORT", {"price_zone": "EQUILIBRIUM", "range_position_pct": 0.20})
+    assert not _passes_smc_zone_gate("ANY", "LONG", {"price_zone": "EQUILIBRIUM", "range_position_pct": 0.80})
+    assert _passes_smc_zone_gate("DISCOUNT_PREMIUM", "LONG", {"price_zone": "DISCOUNT", "range_position_pct": 0.25})
+    assert _passes_smc_zone_gate("DISCOUNT_PREMIUM", "SHORT", {"price_zone": "PREMIUM", "range_position_pct": 0.75})
+    assert not _passes_smc_zone_gate("DISCOUNT_PREMIUM", "LONG", {"price_zone": "PREMIUM", "range_position_pct": 0.55})
+    assert not _passes_smc_zone_gate("DISCOUNT_PREMIUM", "SHORT", {"price_zone": "DISCOUNT", "range_position_pct": 0.45})
+    assert not _passes_smc_zone_gate("DISCOUNT_PREMIUM", "LONG", {"price_zone": "UNKNOWN"})
+
+    bull_pred = MicroFMPrediction(p_up=0.86, p_down=0.14, expected_move_bps=8.0, confidence=0.86, rationale="test")
+    common = {
+        "round_summary": {"status": "RUNNING", "position_side": "FLAT", "position_stacks": 0},
+        "features": {"vol_15s_bps": 10.0, "fire_score": 3},
+        "policy": {"mode": "DUAL", "paused": False, "microfm_threshold": 0.60, "smc_zone_gate": "ANY"},
+        "pred": bull_pred,
+    }
+    assert decide_hot_path_action(**{**common, "features": {**common["features"], "smc": {"price_zone": "COMPRESSION"}}}) is None
+    assert decide_hot_path_action(**{**common, "features": {**common["features"], "smc": {"price_zone": "PREMIUM", "range_position_pct": 0.85}}}) is None
+
+    bear_pred = MicroFMPrediction(p_up=0.14, p_down=0.86, expected_move_bps=-8.0, confidence=0.86, rationale="test")
+    assert decide_hot_path_action(**{**common, "pred": bear_pred, "features": {**common["features"], "smc": {"price_zone": "DISCOUNT", "range_position_pct": 0.10}}}) is None
