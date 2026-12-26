@@ -135,11 +135,11 @@ struct RoundRecord {
     trade_count: u32,
     last_price: f64,
     last_flow: f64,
+    last_bid: Option<f64>,
+    last_ask: Option<f64>,
     dimensions: ArenaMarketDimensions,
-    overdrive_used: bool,
-    overdrive_until: f64,
-    aegis_used: bool,
-    aegis_until: f64,
+    pyramid_used: bool,
+    trim_used: bool,
     flip_used: bool,
     lock_used: bool,
     trailing_lock_armed: bool,
@@ -203,6 +203,16 @@ pub struct ArenaEngine {
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
+}
+
+fn sanitize_bbo(bid: Option<f64>, ask: Option<f64>) -> Option<(f64, f64)> {
+    let bid = bid?;
+    let ask = ask?;
+    if bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid {
+        Some((bid, ask))
+    } else {
+        None
+    }
 }
 
 fn fmt_money(value: f64) -> String {
@@ -308,6 +318,19 @@ impl ArenaEngine {
             let drop_count = history.len() - 300;
             history.drain(0..drop_count);
         }
+        let last_bid_ask = sanitize_bbo(
+            history.last().and_then(|point| point.bid),
+            history.last().and_then(|point| point.ask),
+        )
+        .or_else(|| {
+            self.market
+                .bbo(&normalized_symbol)
+                .and_then(|(bid, ask)| sanitize_bbo(Some(bid), Some(ask)))
+        });
+        let (last_bid, last_ask) = match last_bid_ask {
+            Some((bid, ask)) => (Some(bid), Some(ask)),
+            None => (None, None),
+        };
 
         let mut guard = self.state.lock();
         let InnerState {
@@ -344,11 +367,11 @@ impl ArenaEngine {
             trade_count: 0,
             last_price: price,
             last_flow: flow,
+            last_bid,
+            last_ask,
             dimensions: sample.dimensions,
-            overdrive_used: false,
-            overdrive_until: 0.0,
-            aegis_used: false,
-            aegis_until: 0.0,
+            pyramid_used: false,
+            trim_used: false,
             flip_used: false,
             lock_used: false,
             trailing_lock_armed: false,
@@ -763,17 +786,21 @@ impl ArenaEngine {
         if record.status != ArenaRoundStatus::Running {
             return Err(ArenaError::RoundFinished);
         }
-        let price = record.last_price;
         if let (Some(ref_price), Some(max_slippage_bps)) =
             (options.ref_price, options.max_slippage_bps)
         {
             if ref_price > 0.0
                 && matches!(action_type, ArenaActionType::Long | ArenaActionType::Short)
             {
-                let adverse_diff = if action_type == ArenaActionType::Long {
-                    price - ref_price
+                let fill_price = if action_type == ArenaActionType::Long {
+                    entry_fill_price(record, ArenaPositionSide::Long)
                 } else {
-                    ref_price - price
+                    entry_fill_price(record, ArenaPositionSide::Short)
+                };
+                let adverse_diff = if action_type == ArenaActionType::Long {
+                    fill_price - ref_price
+                } else {
+                    ref_price - fill_price
                 };
                 let adverse_bps = (adverse_diff / ref_price) * 10_000.0;
                 if adverse_bps > max_slippage_bps {
@@ -825,7 +852,6 @@ impl ArenaEngine {
                 enter_direction(
                     record,
                     ArenaPositionSide::Long,
-                    price,
                     now_mono,
                     &actor_label,
                     &reason_sfx,
@@ -836,7 +862,6 @@ impl ArenaEngine {
                 enter_direction(
                     record,
                     ArenaPositionSide::Short,
-                    price,
                     now_mono,
                     &actor_label,
                     &reason_sfx,
@@ -855,7 +880,7 @@ impl ArenaEngine {
                     let pre_trades = record.trade_count;
                     let pre_mfe = record.mfe_roe_pct;
                     let pre_mae = record.mae_roe_pct;
-                    close_position(record, price, now_mono, &close_tag, &reason_sfx);
+                    close_position(record, now_mono, &close_tag, &reason_sfx);
                     let realized_net = py_round(record.balance - pre_margin, 4);
                     let roe_pct = if pre_margin > 0.0 {
                         py_round((realized_net / pre_margin) * 100.0, 2)
@@ -909,10 +934,8 @@ impl ArenaEngine {
                     record.trade_count = 0;
                     record.hold_elapsed_seconds = 0.0;
                     record.position_opened_mono = None;
-                    record.overdrive_used = false;
-                    record.overdrive_until = 0.0;
-                    record.aegis_used = false;
-                    record.aegis_until = 0.0;
+                    record.pyramid_used = false;
+                    record.trim_used = false;
                     record.flip_used = false;
                     record.lock_used = false;
                     record.trailing_lock_armed = false;
@@ -921,63 +944,75 @@ impl ArenaEngine {
                 }
             }
             ArenaActionType::Overdrive => {
-                if !record.overdrive_used {
-                    record.overdrive_used = true;
-                    record.overdrive_until = now_mono + OVERDRIVE_DURATION_SECONDS;
-                    if record.position_side != ArenaPositionSide::Flat {
-                        let active_span = record
-                            .position_opened_mono
-                            .map(|opened| (now_mono - opened).max(0.0))
-                            .unwrap_or(0.0);
-                        record.hold_elapsed_seconds = ((record.hold_elapsed_seconds + active_span)
-                            - OVERDRIVE_HOLD_EXTENSION_SECONDS)
-                            .max(0.0);
-                        if record.position_opened_mono.is_some() {
-                            record.position_opened_mono = Some(now_mono);
-                        }
+                // Wire code OVERDRIVE now executes a real PYRAMID add (+50% base notional).
+                if !record.pyramid_used && record.position_side != ArenaPositionSide::Flat {
+                    let side = record.position_side;
+                    if let Some(entry_price) = record.entry_price.filter(|value| *value > 0.0) {
+                        let fill_price = entry_fill_price(record, side);
+                        let base_notional =
+                            record.clip_margin * f64::from(record.base_leverage);
+                        let add_notional = base_notional * PYRAMID_ADD_FRAC;
+                        let old_qty = record.entry_notional / entry_price;
+                        let add_qty = add_notional / fill_price;
+                        let new_notional = record.entry_notional + add_notional;
+                        let new_entry = new_notional / (old_qty + add_qty).max(f64::EPSILON);
+                        let add_fee = charge_taker_fee(record, add_notional);
+                        record.balance = py_round(record.balance - add_fee, 4).max(0.0);
+                        record.entry_notional = new_notional;
+                        record.entry_price = Some(new_entry);
+                        record.pyramid_used = true;
+                        record.trade_count += 1;
+                        append_event(
+                            record,
+                            &format!(
+                                "{actor_label}PYRAMID // +50% · ADD {} ${} @ ${} · AVG ${} · FEE -${add_fee:.2}{reason_sfx}",
+                                side.as_str(),
+                                fmt_money(add_notional),
+                                fmt_money(fill_price),
+                                fmt_money(new_entry),
+                            ),
+                            if side == ArenaPositionSide::Long { "long" } else { "short" },
+                        );
                     }
-                    let boosted_leverage = (record.base_leverage * 2).min(MAX_EXCHANGE_LEVERAGE);
-                    let message = if record.base_leverage < MAX_EXCHANGE_LEVERAGE {
-                        format!(
-                            "OVERDRIVE SURGE · {boosted_leverage}x UPSIDE BOOST +12s HOLD (10s)"
-                        )
-                    } else {
-                        format!(
-                            "OVERDRIVE CRIT · {MAX_EXCHANGE_LEVERAGE}x + 1.5x UPSIDE SURGE +12s (10s)"
-                        )
-                    };
-                    append_event(
-                        record,
-                        &format!("{actor_label}{message}{reason_sfx}"),
-                        "warning",
-                    );
                 }
             }
             ArenaActionType::Aegis => {
-                if !record.aegis_used {
-                    record.aegis_used = true;
-                    record.aegis_until = now_mono + AEGIS_DURATION_SECONDS;
-                    if record.position_side != ArenaPositionSide::Flat
-                        && remaining_hold_seconds(record, now_mono) < 12.0
-                    {
-                        let active_span = record
-                            .position_opened_mono
-                            .map(|opened| (now_mono - opened).max(0.0))
-                            .unwrap_or(0.0);
-                        record.hold_elapsed_seconds = ((record.hold_elapsed_seconds + active_span)
-                            - AEGIS_HOLD_GRACE_SECONDS)
-                            .max(0.0);
-                        if record.position_opened_mono.is_some() {
-                            record.position_opened_mono = Some(now_mono);
+                // Wire code AEGIS now executes a real TRIM (market-close 50%).
+                if !record.trim_used && record.position_side != ArenaPositionSide::Flat {
+                    let side = record.position_side;
+                    if let Some(entry_price) = record.entry_price.filter(|value| *value > 0.0) {
+                        let exit_price = exit_fill_price(record);
+                        let upnl = compute_unrealized_pnl(record);
+                        let closed_entry_notional = record.entry_notional * TRIM_CLOSE_FRACTION;
+                        let exit_notional = closed_entry_notional * (exit_price / entry_price);
+                        let close_fee = charge_taker_fee(record, exit_notional);
+                        let realized_net =
+                            py_round(upnl * TRIM_CLOSE_FRACTION - close_fee, 4);
+                        record.balance =
+                            py_round(record.balance + realized_net, 4).max(0.0);
+                        record.entry_notional =
+                            (record.entry_notional - closed_entry_notional).max(0.0);
+                        record.trim_used = true;
+                        record.trade_count += 1;
+                        if record.trailing_lock_armed {
+                            record.trailing_peak_pnl = record
+                                .trailing_peak_pnl
+                                .map(|peak| peak * (1.0 - TRIM_CLOSE_FRACTION));
+                            record.trailing_floor_pnl = record
+                                .trailing_floor_pnl
+                                .map(|floor| floor * (1.0 - TRIM_CLOSE_FRACTION));
                         }
+                        let sign = if realized_net >= 0.0 { "+" } else { "" };
+                        append_event(
+                            record,
+                            &format!(
+                                "{actor_label}TRIM // 50% · CLOSE {} @ ${} · REALIZED {sign}${realized_net:.2} (FEE -${close_fee:.2}){reason_sfx}",
+                                side.as_str(),
+                                fmt_money(exit_price),
+                            ),
+                            if realized_net >= 0.0 { "long" } else { "short" },
+                        );
                     }
-                    append_event(
-                        record,
-                        &format!(
-                            "{actor_label}AEGIS BUNKER ACTIVE · -65% DD SHIELD / LIQ IMMUNE (8s){reason_sfx}"
-                        ),
-                        "cyan",
-                    );
                 }
             }
             ArenaActionType::Flip => {
@@ -994,46 +1029,35 @@ impl ArenaEngine {
                             }
                         }
                     };
+                    if record.position_side != ArenaPositionSide::Flat {
+                        close_position(record, now_mono, &format!("{actor_label}FLIP CLOSE"), &reason_sfx);
+                    }
                     record.trailing_lock_armed = false;
                     record.trailing_peak_pnl = None;
                     record.trailing_floor_pnl = None;
                     enter_direction(
                         record,
                         target,
-                        price,
                         now_mono,
-                        &format!("{actor_label}FLIP 1.2x -> "),
+                        &format!("{actor_label}FLIP 1.0x -> "),
                         &reason_sfx,
-                        FLIP_COUNTER_BOOST,
+                        FLIP_NOTIONAL_MULT,
                     );
                 }
             }
             ArenaActionType::Lock => {
-                if !record.lock_used {
-                    record.lock_used = true;
-                    record.trailing_lock_armed = true;
-                    let current_upnl = compute_unrealized_pnl(record, price, now_mono);
-                    record.trailing_peak_pnl = Some(current_upnl.max(0.0));
-                    let (_, fee_rate) = resolve_fee_group(&record.symbol);
-                    let estimated_round_fee = record.entry_notional * fee_rate * 2.0;
-                    let min_lock_floor = (record.initial_margin * 0.015)
-                        .max(py_round(estimated_round_fee * 1.25, 4));
-                    if current_upnl >= (record.initial_margin * 0.02).max(min_lock_floor) {
-                        let floor = min_lock_floor.max(current_upnl * LOCK_INSTANT_FLOOR_FRAC);
+                if !record.lock_used && record.position_side != ArenaPositionSide::Flat {
+                    let current_upnl = compute_unrealized_pnl(record);
+                    if current_upnl > 0.0 {
+                        record.lock_used = true;
+                        record.trailing_lock_armed = true;
+                        record.trailing_peak_pnl = Some(current_upnl);
+                        let floor = current_upnl * (1.0 - TRAILING_PEAK_GIVEBACK_FRAC);
                         record.trailing_floor_pnl = Some(floor);
                         append_event(
                             record,
                             &format!(
-                                "{actor_label}RATCHET LOCK ARMED · FLOOR +${floor:.2} · TIGHT 25% TRAIL{reason_sfx}"
-                            ),
-                            "protocol",
-                        );
-                    } else {
-                        record.trailing_floor_pnl = None;
-                        append_event(
-                            record,
-                            &format!(
-                                "{actor_label}RATCHET LOCK ARMED · TIGHT 25% TRAIL{reason_sfx}"
+                                "{actor_label}LOCK // TRAIL ARMED · PEAK +${current_upnl:.2} · FLOOR +${floor:.2}{reason_sfx}"
                             ),
                             "protocol",
                         );
@@ -1127,12 +1151,8 @@ fn append_event(record: &mut RoundRecord, message: &str, tone: &str) {
     }
 }
 
-fn effective_leverage(record: &RoundRecord, now_mono: f64) -> u32 {
-    if now_mono < record.overdrive_until {
-        (record.base_leverage * 2).min(MAX_EXCHANGE_LEVERAGE)
-    } else {
-        record.base_leverage.min(MAX_EXCHANGE_LEVERAGE)
-    }
+fn effective_leverage(record: &RoundRecord) -> u32 {
+    record.base_leverage.min(MAX_EXCHANGE_LEVERAGE)
 }
 
 fn remaining_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
@@ -1150,32 +1170,45 @@ fn remaining_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
     (MAX_HOLD_SECONDS - (record.hold_elapsed_seconds + active_span)).max(0.0)
 }
 
-fn compute_unrealized_pnl(record: &RoundRecord, mark_price: f64, now_mono: f64) -> f64 {
+fn current_bbo(record: &RoundRecord) -> Option<(f64, f64)> {
+    sanitize_bbo(record.last_bid, record.last_ask)
+}
+
+/// Strict real-BBO taker fill price for opening/adding a direction.
+fn entry_fill_price(record: &RoundRecord, side: ArenaPositionSide) -> f64 {
+    match (current_bbo(record), side) {
+        (Some((_bid, ask)), ArenaPositionSide::Long) => ask,
+        (Some((bid, _ask)), ArenaPositionSide::Short) => bid,
+        _ => record.last_price,
+    }
+}
+
+/// Strict real-BBO taker fill price for closing the held position.
+fn exit_fill_price(record: &RoundRecord) -> f64 {
+    match (current_bbo(record), record.position_side) {
+        (Some((bid, _ask)), ArenaPositionSide::Long) => bid,
+        (Some((_ask, ask)), ArenaPositionSide::Short) => ask,
+        _ => record.last_price,
+    }
+}
+
+fn compute_unrealized_pnl(record: &RoundRecord) -> f64 {
     let Some(entry_price) = record.entry_price else {
         return 0.0;
     };
-    if record.position_side == ArenaPositionSide::Flat || entry_price <= 0.0 {
+    if record.position_side == ArenaPositionSide::Flat
+        || entry_price <= 0.0
+        || record.entry_notional <= 0.0
+    {
         return 0.0;
     }
+    let exit_price = exit_fill_price(record);
     let direction = if record.position_side == ArenaPositionSide::Long {
         1.0
     } else {
         -1.0
     };
-    let mut pnl = record.entry_notional * (((mark_price - entry_price) / entry_price) * direction);
-    if now_mono < record.overdrive_until && pnl > 0.0 {
-        let boosted_leverage = (record.base_leverage * 2).min(MAX_EXCHANGE_LEVERAGE);
-        let upside_mult = if record.base_leverage < MAX_EXCHANGE_LEVERAGE {
-            f64::from(boosted_leverage) / f64::from(record.base_leverage.max(1))
-        } else {
-            OVERDRIVE_200X_GAIN_MULT
-        };
-        pnl *= upside_mult;
-    }
-    if now_mono < record.aegis_until && pnl < 0.0 {
-        pnl *= AEGIS_LOSS_MULT;
-    }
-    pnl
+    record.entry_notional * (((exit_price - entry_price) / entry_price) * direction)
 }
 
 fn compute_reference_prices(record: &RoundRecord) -> (Option<f64>, Option<f64>) {
@@ -1215,14 +1248,13 @@ fn charge_taker_fee(record: &mut RoundRecord, notional: f64) -> f64 {
 fn enter_direction(
     record: &mut RoundRecord,
     side: ArenaPositionSide,
-    price: f64,
     now_mono: f64,
     prefix: &str,
     suffix: &str,
     notional_mult: f64,
 ) {
     let leverage = record.base_leverage;
-    let displayed_leverage = effective_leverage(record, now_mono);
+    let displayed_leverage = effective_leverage(record);
     let tone = if side == ArenaPositionSide::Long {
         "long"
     } else {
@@ -1241,10 +1273,11 @@ fn enter_direction(
             let Some(entry_price) = record.entry_price else {
                 return;
             };
+            let fill_price = entry_fill_price(record, side);
             let old_qty = record.entry_notional / entry_price;
-            let add_qty = add_notional / price;
+            let add_qty = add_notional / fill_price;
             let new_notional = record.entry_notional + add_notional;
-            let new_entry = new_notional / (old_qty + add_qty);
+            let new_entry = new_notional / (old_qty + add_qty).max(f64::EPSILON);
             let add_fee = charge_taker_fee(record, add_notional);
             record.initial_margin = py_round(record.initial_margin + add_margin, 2);
             record.target_profit = py_round(record.target_profit + add_margin, 2);
@@ -1259,7 +1292,7 @@ fn enter_direction(
                     "{prefix}COMBO x{} · +${add_margin:.0} {} {leverage}x @ ${} (TOTAL ${:.0} · AVG ${} · FEE -${add_fee:.2}){suffix}",
                     record.position_stacks,
                     side.as_str(),
-                    fmt_money(price),
+                    fmt_money(fill_price),
                     record.initial_margin,
                     fmt_money(new_entry),
                 ),
@@ -1276,15 +1309,16 @@ fn enter_direction(
     }
 
     if record.position_side != ArenaPositionSide::Flat {
-        close_position(record, price, now_mono, "REVERSE", "");
+        close_position(record, now_mono, "REVERSE", "");
     }
+    let fill_price = entry_fill_price(record, side);
     let open_notional =
         record.balance.max(0.01) * f64::from(leverage) * notional_mult.max(0.1);
     let open_fee = charge_taker_fee(record, open_notional);
     record.balance = (py_round(record.balance - open_fee, 4)).max(0.0);
     record.position_side = side;
     record.position_stacks = 1;
-    record.entry_price = Some(price);
+    record.entry_price = Some(fill_price);
     record.entry_notional = open_notional;
     record.hold_elapsed_seconds = 0.0;
     record.position_opened_mono = Some(now_mono);
@@ -1297,7 +1331,7 @@ fn enter_direction(
         &format!(
             "{prefix}SNIPED {} {displayed_leverage}x @ ${} (${:.0} · FEE -${open_fee:.2}){suffix}",
             side.as_str(),
-            fmt_money(price),
+            fmt_money(fill_price),
             record.entry_notional
         ),
         tone,
@@ -1306,7 +1340,6 @@ fn enter_direction(
 
 fn close_position(
     record: &mut RoundRecord,
-    price: f64,
     now_mono: f64,
     reason: &str,
     suffix: &str,
@@ -1314,10 +1347,11 @@ fn close_position(
     if record.position_side == ArenaPositionSide::Flat {
         return;
     }
-    let upnl = compute_unrealized_pnl(record, price, now_mono);
+    let exit_price = exit_fill_price(record);
+    let upnl = compute_unrealized_pnl(record);
     let old_side = record.position_side.as_str();
     let exit_notional = match record.entry_price {
-        Some(entry) if entry > 0.0 => record.entry_notional * (price / entry),
+        Some(entry) if entry > 0.0 => record.entry_notional * (exit_price / entry),
         _ => record.entry_notional,
     };
     let close_fee = charge_taker_fee(record, exit_notional);
@@ -1339,7 +1373,7 @@ fn close_position(
         record,
         &format!(
             "{reason} {old_side} @ ${} · LOCKED {sign}${net_close:.2} (FEE -${close_fee:.2}){suffix}",
-            fmt_money(price)
+            fmt_money(exit_price)
         ),
         if net_close >= 0.0 { "long" } else { "short" },
     );
@@ -1458,7 +1492,7 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
     if record.status != ArenaRoundStatus::Running {
         return;
     }
-    let upnl = compute_unrealized_pnl(record, record.last_price, now_mono);
+    let upnl = compute_unrealized_pnl(record);
     let equity = record.balance + upnl;
     let net_pnl = equity - record.initial_margin;
     if net_pnl > record.peak_pnl {
@@ -1474,11 +1508,10 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
         }
     }
     let remaining = remaining_hold_seconds(record, now_mono);
-    let aegis_active = now_mono < record.aegis_until;
     let target_equity = record.initial_margin + record.target_profit;
     if equity >= target_equity {
         if record.position_side != ArenaPositionSide::Flat {
-            close_position(record, record.last_price, now_mono, "TARGET HIT", "");
+            close_position(record, now_mono, "TARGET HIT", "");
         }
         finalize(
             record,
@@ -1489,15 +1522,19 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
         );
         return;
     }
-    if equity <= 0.0 && !aegis_active {
+    if equity <= 0.0 {
         if let Some(opened) = record.position_opened_mono {
             record.hold_elapsed_seconds += (now_mono - opened).max(0.0);
             record.position_opened_mono = None;
         }
         record.balance = 0.0;
         record.position_side = ArenaPositionSide::Flat;
+        record.position_stacks = 0;
         record.entry_price = None;
         record.entry_notional = 0.0;
+        record.trailing_lock_armed = false;
+        record.trailing_peak_pnl = None;
+        record.trailing_floor_pnl = None;
         finalize(
             record,
             user,
@@ -1509,7 +1546,7 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
     }
     if remaining <= 0.0 {
         if record.position_side != ArenaPositionSide::Flat {
-            close_position(record, record.last_price, now_mono, "MAX HOLD 60s", "");
+            close_position(record, now_mono, "MAX HOLD 60s", "");
         }
         let outcome = if (record.balance - record.initial_margin) > 0.0 {
             ArenaRoundStatus::Win
@@ -1534,6 +1571,24 @@ fn tick_locked(
     record.dimensions = sample.dimensions;
     let now_text = now_iso();
     let latest_candle = market.latest_candle(&record.symbol);
+    let live_bbo = market
+        .bbo(&record.symbol)
+        .and_then(|(bid, ask)| sanitize_bbo(Some(bid), Some(ask)))
+        .or_else(|| {
+            latest_candle
+                .as_ref()
+                .and_then(|candle| sanitize_bbo(candle.bid, candle.ask))
+        });
+    match live_bbo {
+        Some((bid, ask)) => {
+            record.last_bid = Some(bid);
+            record.last_ask = Some(ask);
+        }
+        None => {
+            record.last_bid = None;
+            record.last_ask = None;
+        }
+    }
     let tick_sec = now_mono as i64;
     if let Some(candle) = latest_candle {
         let bar_ts_ns = candle.ts_ns;
@@ -1644,21 +1699,17 @@ fn tick_locked(
     }
 
     if record.trailing_lock_armed && record.position_side != ArenaPositionSide::Flat {
-        let upnl = compute_unrealized_pnl(record, price, now_mono);
+        let upnl = compute_unrealized_pnl(record);
         let peak = record.trailing_peak_pnl.unwrap_or(0.0).max(upnl);
         record.trailing_peak_pnl = Some(peak);
-        let min_profit = record.initial_margin * TRAILING_MIN_PROFIT_RATIO;
-        let dynamic_pullback = (record.initial_margin * TRAILING_PULLBACK_MAX_RATIO).min(
-            (record.initial_margin * TRAILING_PULLBACK_MIN_RATIO)
-                .max(peak * TRAILING_PEAK_GIVEBACK_FRAC),
-        );
-        let floor_hit = record
+        let trail_floor = peak * (1.0 - TRAILING_PEAK_GIVEBACK_FRAC);
+        let floor = record
             .trailing_floor_pnl
-            .map(|floor| upnl <= floor)
-            .unwrap_or(false);
-        let ratchet_hit = peak >= min_profit && (peak - upnl) >= dynamic_pullback;
-        if floor_hit || ratchet_hit {
-            close_position(record, price, now_mono, "RATCHET LOCK", "");
+            .map(|existing| existing.max(trail_floor))
+            .unwrap_or(trail_floor);
+        record.trailing_floor_pnl = Some(floor);
+        if upnl <= floor {
+            close_position(record, now_mono, "TRAIL LOCK", "");
         }
     }
     evaluate_settlement(record, user, now_mono);
@@ -1696,30 +1747,13 @@ fn build_agent_indicators_locked(
     out
 }
 
-fn build_skills(record: &RoundRecord, now_mono: f64) -> Vec<ArenaSkillSnapshot> {
-    let overdrive_remaining = (record.overdrive_until - now_mono).max(0.0);
-    let aegis_remaining = (record.aegis_until - now_mono).max(0.0);
-    let boosted_leverage = (record.base_leverage * 2).min(MAX_EXCHANGE_LEVERAGE);
-    let overdrive_name = if record.base_leverage < MAX_EXCHANGE_LEVERAGE {
-        format!("OVERDRIVE // {boosted_leverage}x")
-    } else {
-        format!("OVERDRIVE // {MAX_EXCHANGE_LEVERAGE}x CRIT")
-    };
-    let overdrive_description = if record.base_leverage < MAX_EXCHANGE_LEVERAGE {
-        format!("10s · {boosted_leverage}x SURGE +12s")
-    } else {
-        "10s · 1.5x SURGE +12s".to_string()
-    };
-    let overdrive_status = if overdrive_remaining > 0.0 {
-        ArenaSkillState::Active
-    } else if record.overdrive_used {
+fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot> {
+    let pyramid_status = if record.pyramid_used {
         ArenaSkillState::Used
     } else {
         ArenaSkillState::Ready
     };
-    let aegis_status = if aegis_remaining > 0.0 {
-        ArenaSkillState::Active
-    } else if record.aegis_used {
+    let trim_status = if record.trim_used {
         ArenaSkillState::Used
     } else {
         ArenaSkillState::Ready
@@ -1739,33 +1773,33 @@ fn build_skills(record: &RoundRecord, now_mono: f64) -> Vec<ArenaSkillSnapshot> 
     vec![
         ArenaSkillSnapshot {
             code: "OVERDRIVE".to_string(),
-            name: overdrive_name,
+            name: "PYRAMID // +50%".to_string(),
             hotkey: "1".to_string(),
-            description: overdrive_description,
-            status: overdrive_status,
-            remaining_seconds: py_round(overdrive_remaining, 1),
+            description: "ONCE PER ROUND · ADD 0.5x BASE NOTIONAL AT REAL BBO · TAKER FEE".to_string(),
+            status: pyramid_status,
+            remaining_seconds: 0.0,
         },
         ArenaSkillSnapshot {
             code: "AEGIS".to_string(),
-            name: "AEGIS // BUNKER".to_string(),
+            name: "TRIM // 50%".to_string(),
             hotkey: "2".to_string(),
-            description: "8s · -65% DD · NO LIQ".to_string(),
-            status: aegis_status,
-            remaining_seconds: py_round(aegis_remaining, 1),
+            description: "ONCE PER ROUND · CLOSE 50% AT REAL BBO · SETTLES PNL & TAKER FEE".to_string(),
+            status: trim_status,
+            remaining_seconds: 0.0,
         },
         ArenaSkillSnapshot {
             code: "FLIP".to_string(),
-            name: "FLIP // PIVOT".to_string(),
+            name: "FLIP // 1.0x".to_string(),
             hotkey: "3".to_string(),
-            description: "1.2x STOP & REVERSE".to_string(),
+            description: "ONCE PER ROUND · CLOSE AT REAL BBO THEN REOPEN 1.0x REVERSE · TAKER FEE".to_string(),
             status: flip_status,
             remaining_seconds: 0.0,
         },
         ArenaSkillSnapshot {
             code: "LOCK".to_string(),
-            name: "LOCK // RATCHET".to_string(),
+            name: "LOCK // TRAIL".to_string(),
             hotkey: "4".to_string(),
-            description: "45% FLOOR · 3% TRAIL".to_string(),
+            description: "ONCE PER ROUND · ARMS ONLY IN PROFIT · 25% TRAILING GIVEBACK AT REAL BBO".to_string(),
             status: lock_status,
             remaining_seconds: 0.0,
         },
@@ -1774,7 +1808,7 @@ fn build_skills(record: &RoundRecord, now_mono: f64) -> Vec<ArenaSkillSnapshot> 
 
 fn build_snapshot(record: &RoundRecord, user: &mut UserState, now_mono: f64) -> ArenaRoundSnapshot {
     let upnl = if record.status == ArenaRoundStatus::Running {
-        compute_unrealized_pnl(record, record.last_price, now_mono)
+        compute_unrealized_pnl(record)
     } else {
         0.0
     };
@@ -1794,7 +1828,7 @@ fn build_snapshot(record: &RoundRecord, user: &mut UserState, now_mono: f64) -> 
         initial_margin: record.initial_margin,
         target_profit: record.target_profit,
         base_leverage: record.base_leverage,
-        effective_leverage: effective_leverage(record, now_mono),
+        effective_leverage: effective_leverage(record),
         duration_seconds: MAX_HOLD_SECONDS,
         remaining_seconds: py_round(remaining, 1),
         timer_active,

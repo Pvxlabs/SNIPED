@@ -31,6 +31,11 @@ pub trait ArenaMarket: Send + Sync {
     fn latest_candle(&self, symbol: &str) -> Option<CandleBar> {
         self.recent_candles(symbol, 1).into_iter().last()
     }
+
+    /// Fresh live best bid/offer `(bid, ask)` if the feed exposes one.
+    fn bbo(&self, _symbol: &str) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 /// Adapter implementing [`ArenaMarket`] over the M1 [`MarketEngine`].
@@ -148,6 +153,20 @@ impl ArenaMarket for MarketEngineAdapter {
             return Vec::new();
         };
         self.engine.get_recent_candles(parsed, count.max(1))
+    }
+
+    fn bbo(&self, symbol: &str) -> Option<(f64, f64)> {
+        let parsed = Symbol::parse_symbol(symbol).ok()?;
+        let bbo = self.engine.get_bbo(parsed)?;
+        if bbo.bid.is_finite()
+            && bbo.ask.is_finite()
+            && bbo.bid > 0.0
+            && bbo.ask >= bbo.bid
+        {
+            Some((bbo.bid, bbo.ask))
+        } else {
+            None
+        }
     }
 }
 

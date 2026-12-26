@@ -13,18 +13,11 @@ pub const MAX_EXCHANGE_LEVERAGE: u32 = 200;
 pub const DEFAULT_MARGIN_USDT: f64 = 10.0;
 pub const DEFAULT_LEVERAGE: u32 = 100;
 
-pub const OVERDRIVE_200X_GAIN_MULT: f64 = 1.5;
-pub const OVERDRIVE_DURATION_SECONDS: f64 = 10.0;
-pub const OVERDRIVE_HOLD_EXTENSION_SECONDS: f64 = 12.0;
-pub const AEGIS_DURATION_SECONDS: f64 = 8.0;
-pub const AEGIS_LOSS_MULT: f64 = 0.35;
-pub const AEGIS_HOLD_GRACE_SECONDS: f64 = 6.0;
-pub const FLIP_COUNTER_BOOST: f64 = 1.20;
-pub const TRAILING_MIN_PROFIT_RATIO: f64 = 0.06;
-pub const TRAILING_PULLBACK_MIN_RATIO: f64 = 0.025;
-pub const TRAILING_PULLBACK_MAX_RATIO: f64 = 0.050;
+/// Real-order tactical mechanics (all symmetric, exchange-like fill economics).
+pub const PYRAMID_ADD_FRAC: f64 = 0.50;
+pub const TRIM_CLOSE_FRACTION: f64 = 0.50;
+pub const FLIP_NOTIONAL_MULT: f64 = 1.0;
 pub const TRAILING_PEAK_GIVEBACK_FRAC: f64 = 0.25;
-pub const LOCK_INSTANT_FLOOR_FRAC: f64 = 0.45;
 
 pub const AGENT_INDICATOR_PALETTE: [&str; 8] = [
     "#38bdf8", "#f472b6", "#a78bfa", "#f5b942", "#2dd4bf", "#fb7185", "#c6ff2e", "#fb923c",

@@ -111,7 +111,7 @@ export function computeFireControl(
         : 'CALM';
   const volHint =
     volRegime === 'SPIKE'
-      ? '50x / AEGIS'
+      ? '50x / TRIM'
       : volRegime === 'ACTIVE'
         ? '100x OPTIMAL'
         : '200x SNIPE';
@@ -213,7 +213,7 @@ export function computeFireControl(
       exitAlert = {
         type: 'TAKE_PROFIT',
         label: lockReady ? 'LOCK PROFIT [4]' : 'SECURE WIN [X]',
-        sub: lockReady ? '+12%+ · ARM RATCHET FLOOR' : 'PROFIT ZONE · CLOSE TO BANK',
+        sub: lockReady ? 'ARM TRAIL PEAK PROFIT' : 'PROFIT ZONE · CLOSE TO BANK',
         recommendLock: Boolean(lockReady),
       };
     } else if (pnlRatio <= -0.35 || (pnlRatio <= -0.25 && flowAgainst)) {

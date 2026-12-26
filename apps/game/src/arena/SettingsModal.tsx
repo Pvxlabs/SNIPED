@@ -90,10 +90,10 @@ const HOTKEYS: readonly { readonly keys: string; readonly action: string }[] = [
   { keys: 'A / ↑', action: 'Open or Stack LONG' },
   { keys: 'S / ↓', action: 'Open or Stack SHORT' },
   { keys: 'X / SPACE', action: 'Close Position Flat' },
-  { keys: '1', action: 'Overdrive 2x Asymmetric (10s +12s)' },
-  { keys: '2', action: 'Aegis Bunker (-65% DD + Liq Immune 8s)' },
-  { keys: '3', action: 'Flip Pivot (1.2x Counter Reverse)' },
-  { keys: '4', action: 'Lock Ratchet (45% Floor + Trail TP)' },
+  { keys: '1', action: 'Pyramid (+50% Base Notional Add @ Real BBO)' },
+  { keys: '2', action: 'Trim 50% (Real BBO Market Close · Settles PnL)' },
+  { keys: '3', action: 'Flip 1.0x (Real BBO Close & Reverse)' },
+  { keys: '4', action: 'Lock Trail (Peak Profit Giveback Exit)' },
   { keys: 'ENTER', action: 'Start Next Round' },
 ];
 
@@ -749,13 +749,13 @@ export function SettingsModal({
                           )}
                           <div className="om-agent-metrics">
                             {triggers.overdrive_roe_pct !== null && (
-                              <span>OVERDRIVE≥+{triggers.overdrive_roe_pct}%</span>
+                              <span>PYRAMID≥+{triggers.overdrive_roe_pct}%</span>
                             )}
                             {triggers.lock_roe_pct !== null && (
                               <span>LOCK≥+{triggers.lock_roe_pct}%</span>
                             )}
                             {triggers.aegis_roe_pct !== null && (
-                              <span>AEGIS≤{triggers.aegis_roe_pct}%</span>
+                              <span>TRIM≤{triggers.aegis_roe_pct}%</span>
                             )}
                             {triggers.tp_roe_pct !== null && (
                               <span>TP≥+{triggers.tp_roe_pct}%</span>

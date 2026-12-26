@@ -14,6 +14,7 @@ struct MockState {
     price: f64,
     flow: f64,
     bars: Vec<CandleBar>,
+    bbo: Option<(f64, f64)>,
 }
 
 struct MockMarket {
@@ -27,13 +28,19 @@ impl MockMarket {
                 price,
                 flow,
                 bars: Vec::new(),
+                bbo: None,
             }),
         }
     }
 
     fn with_bars(price: f64, flow: f64, bars: Vec<CandleBar>) -> Self {
         Self {
-            state: Mutex::new(MockState { price, flow, bars }),
+            state: Mutex::new(MockState {
+                price,
+                flow,
+                bars,
+                bbo: None,
+            }),
         }
     }
 
@@ -43,6 +50,14 @@ impl MockMarket {
 
     fn set_bars(&self, bars: Vec<CandleBar>) {
         self.state.lock().bars = bars;
+    }
+
+    fn set_bbo(&self, bid: f64, ask: f64) {
+        self.state.lock().bbo = Some((bid, ask));
+    }
+
+    fn clear_bbo(&self) {
+        self.state.lock().bbo = None;
     }
 
     fn replace_bar(&self, index: usize, bar: CandleBar) {
@@ -75,6 +90,10 @@ impl ArenaMarket for MockMarket {
 
     fn latest_candle(&self, _symbol: &str) -> Option<CandleBar> {
         self.state.lock().bars.last().cloned()
+    }
+
+    fn bbo(&self, _symbol: &str) -> Option<(f64, f64)> {
+        self.state.lock().bbo
     }
 }
 
@@ -179,10 +198,10 @@ fn empty_position_does_not_drain_timer_and_100x_target_liquidation_match() {
 }
 
 #[test]
-fn overdrive_200x_cap_and_combo_margin_scaling_match() {
+fn pyramid_add_executes_real_half_base_notional_and_keeps_leverage() {
     let (engine, clock, market) = engine_with_clock(2000.0, 0.2, 200.0);
     let user_id = uuid::Uuid::new_v4();
-    let round = engine.start_round(user_id, "ETH-USDT", 1.0, 200, None);
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
     let round = engine
         .execute_action(
             user_id,
@@ -191,6 +210,8 @@ fn overdrive_200x_cap_and_combo_margin_scaling_match() {
             ActionOptions::default(),
         )
         .unwrap();
+    clock.advance(5.0);
+    market.set_price(2005.0);
     let round = engine
         .execute_action(
             user_id,
@@ -199,16 +220,37 @@ fn overdrive_200x_cap_and_combo_margin_scaling_match() {
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(round.effective_leverage, 200);
-    // 200x OVERDRIVE uses 1.5x upside gain multiplier instead of doubling leverage.
-    // $1 margin @ 200x opens $200 notional; 1.5x critical upside boost.
-    let expected_pnl = 200.0 * (5.0 / 2000.0) * 1.5;
-    market.set_price(2005.0);
-    clock.advance(5.0);
+    assert_eq!(round.effective_leverage, 50);
+    assert_eq!(round.position_side, ArenaPositionSide::Long);
+    // Base notional is $10 * 50x = $500; PYRAMID adds 50% = $250 at $2005.
+    let expected_entry = 750.0 / (500.0 / 2000.0 + 250.0 / 2005.0);
+    assert!((round.entry_price.unwrap() - expected_entry).abs() < 0.001);
+    assert!((round.fees_paid - 0.1125).abs() < 0.02);
+    assert!((round.balance - 9.8875).abs() < 0.02);
+    assert_eq!(round.trade_count, 2);
+    assert!(round
+        .events
+        .iter()
+        .any(|event| event.message.contains("PYRAMID // +50%")));
+    // Symmetric full notional PnL: no 2x upside multiplier remains.
+    market.set_price(2010.0);
+    clock.advance(1.0);
     let round = engine.get_round(user_id, round.round_id).unwrap();
-    assert!((round.unrealized_pnl - expected_pnl).abs() < 0.02);
-    clock.advance(15.0);
-
+    let expected_pnl = 750.0 * ((2010.0 - expected_entry) / expected_entry);
+    assert!((round.unrealized_pnl - expected_pnl).abs() < 0.03);
+    // Second PYRAMID is rejected (once per round).
+    let before = round.clone();
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Overdrive,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(round.trade_count, before.trade_count);
+    assert_eq!(round.entry_price, before.entry_price);
+    // Flat position cannot arm PYRAMID/TRIM/LOCK.
     let round = engine
         .execute_action(
             user_id,
@@ -218,52 +260,26 @@ fn overdrive_200x_cap_and_combo_margin_scaling_match() {
         )
         .unwrap();
     assert_eq!(round.position_side, ArenaPositionSide::Flat);
-    assert_eq!(round.remaining_seconds, 60.0);
-    assert!(!round.timer_active);
-    assert_eq!(round.trade_count, 0);
-    assert_eq!(round.balance, 1.0);
-    assert_eq!(round.stats.rounds_played, 1);
-    assert_eq!(round.stats.wins, 1);
-    assert!(round.stats.cumulative_pnl > 0.0);
-
-    clock.advance(100.0);
-    let round = engine.get_round(user_id, round.round_id).unwrap();
-    assert_eq!(round.status, ArenaRoundStatus::Running);
-    assert_eq!(round.remaining_seconds, 60.0);
-
     let round = engine
         .execute_action(
             user_id,
             round.round_id,
-            ArenaActionType::Long,
+            ArenaActionType::Overdrive,
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(round.position_stacks, 1);
-    assert_eq!(round.remaining_seconds, 60.0);
-    clock.advance(25.0);
-    let round = engine.get_round(user_id, round.round_id).unwrap();
-    assert_eq!(round.remaining_seconds, 35.0);
+    let skill = round.skills.iter().find(|s| s.code == "OVERDRIVE").unwrap();
+    assert_eq!(skill.status, ArenaSkillState::Ready);
     let round = engine
         .execute_action(
             user_id,
             round.round_id,
-            ArenaActionType::Long,
+            ArenaActionType::Lock,
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(round.position_stacks, 2);
-    assert_eq!(round.remaining_seconds, 60.0);
-    assert_eq!(round.initial_margin, 2.0);
-    assert_eq!(round.target_profit, 2.0);
-    assert_eq!(round.effective_leverage, 200);
-
-    market.set_price(2010.0);
-    clock.advance(60.0);
-    let round = engine.get_round(user_id, round.round_id).unwrap();
-    assert_eq!(round.status, ArenaRoundStatus::Win);
-    assert_eq!(round.end_reason, Some(ArenaEndReason::TimeUp));
-    assert_eq!(round.remaining_seconds, 0.0);
+    let skill = round.skills.iter().find(|s| s.code == "LOCK").unwrap();
+    assert_eq!(skill.status, ArenaSkillState::Ready);
 }
 
 #[test]
@@ -272,8 +288,14 @@ fn five_stack_magazine_cap_and_50x_overdrive_metadata() {
     let user_id = uuid::Uuid::new_v4();
     let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
     let overdrive = round.skills.iter().find(|s| s.code == "OVERDRIVE").unwrap();
-    assert_eq!(overdrive.name, "OVERDRIVE // 100x");
-    assert_eq!(overdrive.description, "10s · 100x SURGE +12s");
+    assert_eq!(overdrive.name, "PYRAMID // +50%");
+    assert!(overdrive.description.contains("0.5x BASE NOTIONAL"));
+    let aegis = round.skills.iter().find(|s| s.code == "AEGIS").unwrap();
+    assert_eq!(aegis.name, "TRIM // 50%");
+    let flip = round.skills.iter().find(|s| s.code == "FLIP").unwrap();
+    assert_eq!(flip.name, "FLIP // 1.0x");
+    let lock = round.skills.iter().find(|s| s.code == "LOCK").unwrap();
+    assert_eq!(lock.name, "LOCK // TRAIL");
 
     let mut round = engine
         .execute_action(
@@ -386,11 +408,12 @@ fn taker_fee_groups_a_b_c_are_accounted_exactly() {
 }
 
 #[test]
-fn four_tactical_skills_exact_numeric_contract() {
-    let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 1000.0);
+fn real_bbo_spread_cost_and_side_aware_fills() {
+    let (engine, _clock, market) = engine_with_clock(1000.0, 0.2, 1000.0);
+    market.set_bbo(999.0, 1001.0);
     let user_id = uuid::Uuid::new_v4();
-    let mut round = engine.start_round(user_id, "ETH-USDT", 10.0, 100, None);
-    round = engine
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 100, None);
+    let round = engine
         .execute_action(
             user_id,
             round.round_id,
@@ -398,9 +421,84 @@ fn four_tactical_skills_exact_numeric_contract() {
             ActionOptions::default(),
         )
         .unwrap();
+    assert_eq!(round.entry_price, Some(1001.0));
+    assert_eq!(round.fees_paid, 0.15);
+    // Mark is 1000, but LONG is marked at real bid 999.
+    let expected_upnl = 1000.0 * ((999.0 - 1001.0) / 1001.0);
+    assert!((round.unrealized_pnl - expected_upnl).abs() < 0.02);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Close,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    let exit_notional = 1000.0 * (999.0 / 1001.0);
+    let expected_fee = 0.15 + exit_notional * 0.00015;
+    assert!((round.stats.cumulative_fees - expected_fee).abs() < 0.02);
+    assert_eq!(round.position_side, ArenaPositionSide::Flat);
 
-    clock.advance(20.0);
-    round = engine
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 100, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Short,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(round.entry_price, Some(999.0));
+    let expected_short_upnl = 1000.0 * ((999.0 - 1001.0) / 999.0);
+    assert!((round.unrealized_pnl - expected_short_upnl).abs() < 0.02);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Close,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    let short_exit_notional = 1000.0 * (1001.0 / 999.0);
+    let expected_short_fee = 0.15 + short_exit_notional * 0.00015;
+    let cumulative_short_fee = expected_fee + expected_short_fee;
+    assert!((round.stats.cumulative_fees - cumulative_short_fee).abs() < 0.03);
+    assert_eq!(round.position_side, ArenaPositionSide::Flat);
+
+    // Invalid BBO falls back to mark price.
+    market.clear_bbo();
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 100, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(round.entry_price, Some(1000.0));
+}
+
+#[test]
+fn pyramid_real_bbo_weighted_average_and_symmetric_pnl() {
+    let (engine, clock, market) = engine_with_clock(2000.0, 0.2, 1500.0);
+    market.set_bbo(1999.0, 2001.0);
+    let user_id = uuid::Uuid::new_v4();
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(round.entry_price, Some(2001.0));
+    assert!((round.balance - 9.925).abs() < 0.02);
+    // Base notional = $10 * 50x = $500; PYRAMID adds $250 at real ask $2007.
+    market.set_bbo(2005.0, 2007.0);
+    clock.advance(1.0);
+    let round = engine
         .execute_action(
             user_id,
             round.round_id,
@@ -408,12 +506,44 @@ fn four_tactical_skills_exact_numeric_contract() {
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(round.remaining_seconds, 52.0);
-    market.set_price(999.0);
-    round = engine.get_round(user_id, round.round_id).unwrap();
-    assert_eq!(round.unrealized_pnl, -1.0);
+    let expected_entry = 750.0 / (500.0 / 2001.0 + 250.0 / 2007.0);
+    assert!((round.entry_price.unwrap() - expected_entry).abs() < 0.001);
+    assert!((round.fees_paid - 0.1125).abs() < 0.02);
+    assert!((round.balance - 9.8875).abs() < 0.02);
+    assert_eq!(round.trade_count, 2);
+    // Equal +/- 0.3% BBO moves around the weighted entry produce symmetric PnL.
+    let up_bid = expected_entry * 1.003;
+    market.set_bbo(up_bid, up_bid + 1.0);
+    clock.advance(1.0);
+    let gained = engine.get_round(user_id, round.round_id).unwrap();
+    let expected_gain = 750.0 * ((up_bid - expected_entry) / expected_entry);
+    assert!((gained.unrealized_pnl - expected_gain).abs() < 0.02);
+    let down_bid = expected_entry * 0.997;
+    market.set_bbo(down_bid, down_bid + 1.0);
+    clock.advance(1.0);
+    let lost = engine.get_round(user_id, round.round_id).unwrap();
+    let expected_loss = 750.0 * ((down_bid - expected_entry) / expected_entry);
+    assert!((lost.unrealized_pnl - expected_loss).abs() < 0.02);
+    assert!((gained.unrealized_pnl + lost.unrealized_pnl).abs() < 0.05);
+}
 
-    round = engine
+#[test]
+fn trim_50_percent_settles_half_pnl_and_charges_real_close_fee() {
+    let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 1800.0);
+    market.set_bbo(999.0, 1001.0);
+    let user_id = uuid::Uuid::new_v4();
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    market.set_bbo(1009.0, 1011.0);
+    clock.advance(1.0);
+    let round = engine
         .execute_action(
             user_id,
             round.round_id,
@@ -421,9 +551,55 @@ fn four_tactical_skills_exact_numeric_contract() {
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(round.unrealized_pnl, -0.35);
+    assert_eq!(round.position_side, ArenaPositionSide::Long);
+    assert_eq!(round.entry_price, Some(1001.0));
+    let full_upnl = 500.0 * ((1009.0 - 1001.0) / 1001.0);
+    let half_exit_notional = 250.0 * (1009.0 / 1001.0);
+    let close_fee = half_exit_notional * 0.00015;
+    let expected_balance = 9.925 + (full_upnl * 0.5 - close_fee);
+    assert!((round.balance - expected_balance).abs() < 0.02);
+    assert!((round.fees_paid - (0.075 + close_fee)).abs() < 0.02);
+    assert_eq!(round.trade_count, 2);
+    let trim_skill = round.skills.iter().find(|s| s.code == "AEGIS").unwrap();
+    assert_eq!(trim_skill.status, ArenaSkillState::Used);
+    assert!(round
+        .events
+        .iter()
+        .any(|event| event.message.contains("TRIM // 50%")));
+    // Remaining 50% keeps the original average entry.
+    let remaining_upnl = 250.0 * ((1009.0 - 1001.0) / 1001.0);
+    assert!((round.unrealized_pnl - remaining_upnl).abs() < 0.02);
+    // A second TRIM is a no-op.
+    let before = round.clone();
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Aegis,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(round.trade_count, before.trade_count);
+    assert_eq!(round.balance, before.balance);
+}
 
-    round = engine
+#[test]
+fn flip_1x_closes_real_bbo_and_reopens_with_both_taker_fees() {
+    let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 2500.0);
+    market.set_bbo(999.0, 1001.0);
+    let user_id = uuid::Uuid::new_v4();
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    market.set_bbo(1009.0, 1011.0);
+    clock.advance(1.0);
+    let round = engine
         .execute_action(
             user_id,
             round.round_id,
@@ -432,16 +608,45 @@ fn four_tactical_skills_exact_numeric_contract() {
         )
         .unwrap();
     assert_eq!(round.position_side, ArenaPositionSide::Short);
-    let skill_overdrive = round.skills.iter().find(|s| s.code == "OVERDRIVE").unwrap();
-    assert_eq!(skill_overdrive.status, ArenaSkillState::Active);
-    let skill_aegis = round.skills.iter().find(|s| s.code == "AEGIS").unwrap();
-    assert_eq!(skill_aegis.status, ArenaSkillState::Active);
+    assert_eq!(round.entry_price, Some(1009.0));
+    let close_upnl = 500.0 * ((1009.0 - 1001.0) / 1001.0);
+    let close_notional = 500.0 * (1009.0 / 1001.0);
+    let close_fee = close_notional * 0.00015;
+    let balance_after_close = 9.925 + close_upnl - close_fee;
+    // 1.0x base notional: no free 1.2x counter boost.
+    let open_notional = balance_after_close * 50.0;
+    let open_fee = open_notional * 0.00015;
+    let expected_balance = balance_after_close - open_fee;
+    assert!((round.balance - expected_balance).abs() < 0.03);
+    assert!((round.fees_paid - (0.075 + close_fee + open_fee)).abs() < 0.03);
+    assert_eq!(round.trade_count, 2);
+    assert!(round
+        .events
+        .iter()
+        .any(|event| event.message.contains("FLIP 1.0x")));
+    market.set_bbo(1005.0, 1007.0);
+    clock.advance(1.0);
+    let round = engine.get_round(user_id, round.round_id).unwrap();
+    let expected_short_upnl = open_notional * ((1009.0 - 1007.0) / 1009.0);
+    assert!((round.unrealized_pnl - expected_short_upnl).abs() < 0.03);
+}
 
-    market.set_price(995.0);
-    round = engine.get_round(user_id, round.round_id).unwrap();
-    assert!(round.unrealized_pnl > 5.0);
-
-    round = engine
+#[test]
+fn lock_trailing_requires_positive_pnl_and_exits_at_real_bbo() {
+    let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 3500.0);
+    market.set_bbo(999.0, 1001.0);
+    let user_id = uuid::Uuid::new_v4();
+    let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    // At the bid-ask spread, unrealized PnL is negative: LOCK cannot arm.
+    let neg = engine
         .execute_action(
             user_id,
             round.round_id,
@@ -449,30 +654,67 @@ fn four_tactical_skills_exact_numeric_contract() {
             ActionOptions::default(),
         )
         .unwrap();
-    assert!(round.trailing_lock_armed);
-    market.set_price(996.8);
+    assert!(!neg.trailing_lock_armed);
+    let lock_skill = neg.skills.iter().find(|s| s.code == "LOCK").unwrap();
+    assert_eq!(lock_skill.status, ArenaSkillState::Ready);
+    // Positive PnL arms the trailing take-profit.
+    market.set_bbo(1011.0, 1013.0);
     clock.advance(1.0);
-    round = engine.get_round(user_id, round.round_id).unwrap();
-    assert_eq!(round.position_side, ArenaPositionSide::Flat);
-    assert!(round.balance > 10.0);
-    assert!(round.events.iter().any(|event| event.message.contains("RATCHET LOCK")));
+    let armed = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Lock,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    assert!(armed.trailing_lock_armed);
+    let peak = armed.trailing_peak_pnl.unwrap();
+    assert!(peak > 0.0);
+    let lock_skill = armed.skills.iter().find(|s| s.code == "LOCK").unwrap();
+    assert_eq!(lock_skill.status, ArenaSkillState::Active);
+    // 25% giveback line hit -> closes at real bid and charges close fee.
+    market.set_bbo(1007.0, 1009.0);
+    clock.advance(1.0);
+    let exited = engine.get_round(user_id, round.round_id).unwrap();
+    assert_eq!(exited.position_side, ArenaPositionSide::Flat);
+    assert!(exited.fees_paid > 0.12);
+    assert!(exited
+        .events
+        .iter()
+        .any(|event| event.message.contains("TRAIL LOCK")));
+}
 
-    // FLIP 1.2x notional boost and LOCK floor are exact.
-    let (engine2, clock2, market2) = engine_with_clock(1000.0, 0.2, 3000.0);
-    let uid2 = uuid::Uuid::new_v4();
-    let mut r2 = engine2.start_round(uid2, "ETH-USDT", 10.0, 100, None);
-    r2 = engine2
-        .execute_action(uid2, r2.round_id, ArenaActionType::Long, ActionOptions::default())
+#[test]
+fn liquidation_uses_real_equity_without_any_skill_immunity() {
+    let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 4200.0);
+    market.set_bbo(999.0, 1001.0);
+    let user_id = uuid::Uuid::new_v4();
+    let round = engine.start_round(user_id, "ETH-USDT", 5.0, 200, None);
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
         .unwrap();
-    market2.set_price(1001.0);
-    clock2.advance(1.0);
-    r2 = engine2
-        .execute_action(uid2, r2.round_id, ArenaActionType::Flip, ActionOptions::default())
+    // Real spread loss already consumes equity; TRIM cannot grant immunity.
+    let round = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Aegis,
+            ActionOptions::default(),
+        )
         .unwrap();
-    assert_eq!(r2.position_side, ArenaPositionSide::Short);
-    // entry_notional was 1.2x balance*leverage; inspect via target/liquidation math indirectly.
-    assert!(r2.trade_count >= 2);
-    let _ = round;
+    assert_eq!(round.position_side, ArenaPositionSide::Long);
+    market.set_bbo(990.0, 992.0);
+    clock.advance(1.0);
+    let round = engine.get_round(user_id, round.round_id).unwrap();
+    assert_eq!(round.status, ArenaRoundStatus::Loss);
+    assert_eq!(round.end_reason, Some(ArenaEndReason::Liquidated));
+    assert_eq!(round.equity, 0.0);
 }
 
 #[test]

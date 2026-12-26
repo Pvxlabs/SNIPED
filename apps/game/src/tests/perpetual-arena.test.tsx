@@ -46,33 +46,33 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
     skills: [
       {
         code: 'OVERDRIVE',
-        name: 'OVERDRIVE // 100x',
+        name: 'PYRAMID // +50%',
         hotkey: '1',
-        description: '10s 2x asymmetric upside +12s hold (no downside amp)',
+        description: 'Once per round add 0.5x base notional at real BBO with taker fee',
         status: 'READY',
         remaining_seconds: 0,
       },
       {
         code: 'AEGIS',
-        name: 'AEGIS // BUNKER',
+        name: 'TRIM // 50%',
         hotkey: '2',
-        description: '8s liquidation immunity + 65% drawdown shield (+6s grace)',
+        description: 'Once per round close 50% at real BBO, settle PnL and taker fee',
         status: 'READY',
         remaining_seconds: 0,
       },
       {
         code: 'FLIP',
-        name: 'FLIP // PIVOT',
+        name: 'FLIP // 1.0x',
         hotkey: '3',
-        description: 'Zero-slippage stop-&-reverse with 1.2x counter notional',
+        description: 'Close at real BBO then reopen 1.0x reverse with taker fees',
         status: 'READY',
         remaining_seconds: 0,
       },
       {
         code: 'LOCK',
-        name: 'LOCK // RATCHET',
+        name: 'LOCK // TRAIL',
         hotkey: '4',
-        description: 'Instant 45% profit floor + tight dynamic ratchet trail',
+        description: 'Only arms in profit, trails peak profit and exits at real BBO',
         status: 'READY',
         remaining_seconds: 0,
       },
@@ -107,7 +107,7 @@ describe('PerpetualArena', () => {
     vi.restoreAllMocks();
   });
 
-  it('starts a 60s 10 USDT 50x round, executes LONG and OVERDRIVE, and starts next round on WIN', async () => {
+  it('starts a 60s 10 USDT 50x round, executes LONG and PYRAMID (OVERDRIVE wire code), and starts next round on WIN', async () => {
     const startRound = vi
       .fn()
       .mockResolvedValueOnce(makeSnapshot())
@@ -171,7 +171,7 @@ describe('PerpetualArena', () => {
     expect(document.querySelector('.arena-rail .arena-session-panel')).not.toBeNull();
     expect(document.querySelector('.arena-footer')).toBeNull();
 
-    const overdriveBtn = screen.getByRole('button', { name: /OVERDRIVE/i });
+    const overdriveBtn = screen.getByRole('button', { name: /PYRAMID/i });
     fireEvent.click(overdriveBtn);
     await waitFor(() => {
       expect(submitAction).toHaveBeenCalledWith('round-1', 'OVERDRIVE', 'tok-test');

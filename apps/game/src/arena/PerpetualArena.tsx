@@ -66,10 +66,10 @@ const SNIPE_TARGET_MODES: readonly {
 ];
 
 const SKILL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  OVERDRIVE: 'OVERDRIVE',
-  AEGIS: 'AEGIS',
-  FLIP: 'FLIP',
-  LOCK: 'LOCK',
+  OVERDRIVE: 'PYRAMID // +50%',
+  AEGIS: 'TRIM // 50%',
+  FLIP: 'FLIP // 1.0x',
+  LOCK: 'LOCK // TRAIL',
 };
 
 const FALLBACK_MARKETS: ArenaMarketSummary[] = [
@@ -564,31 +564,31 @@ export function PerpetualArena({
         triggerLaserFx('FLIP');
         pushCallout(
           `FLIPPED @ $${fmtPrice(active.mark_price)}`,
-          '1.2x PIVOT · 60s RESET',
+          'FLIP // 1.0x · REAL BBO · 60s RESET',
           'flip',
           active.mark_price,
         );
       } else if (action === 'OVERDRIVE') {
         arenaSfx.playSkill('OVERDRIVE');
         pushCallout(
-          `OVERDRIVE @ $${fmtPrice(active.mark_price)}`,
-          '10s ASYM 2x UPSIDE · +12s',
+          'PYRAMID // +50%',
+          'ADD 0.5x BASE @ REAL BBO · FEE',
           'combo',
           active.mark_price,
         );
       } else if (action === 'AEGIS') {
         arenaSfx.playSkill('AEGIS');
         pushCallout(
-          'AEGIS // BUNKER',
-          '8s LIQ IMMUNE · -65% DD',
+          'TRIM // 50%',
+          'CLOSE 50% @ REAL BBO · FEE',
           'long',
           active.mark_price,
         );
       } else if (action === 'LOCK') {
         arenaSfx.playSkill('LOCK');
         pushCallout(
-          'LOCK // RATCHET',
-          '45% PROFIT FLOOR ARMED',
+          'LOCK // TRAIL',
+          'TRAIL PEAK PROFIT ARMED',
           'close-up',
           active.mark_price,
         );
@@ -1502,17 +1502,17 @@ export function PerpetualArena({
                 const clickable = isRunning && skill.status === 'READY' && busyAction === null;
                 const compactSpec =
                   skill.code === 'OVERDRIVE'
-                    ? '10s 2x UPSIDE · +12s'
+                    ? '+50% ADD · REAL BBO'
                     : skill.code === 'AEGIS'
-                      ? '8s LIQ IMMUNE · -65%'
+                      ? '50% TRIM · REAL BBO'
                       : skill.code === 'FLIP'
-                        ? '1.2x PIVOT · 0 SLIP'
-                        : '45% FLOOR · RATCHET';
+                        ? '1.0x REVERSE · REAL BBO'
+                        : 'TRAIL PEAK · REAL BBO';
                 const statusLabel =
                   skill.status === 'ACTIVE'
                     ? skill.remaining_seconds > 0
                       ? `ACTIVE · ${skill.remaining_seconds.toFixed(1)}s`
-                      : 'RATCHET ARMED'
+                      : 'TRAIL ARMED'
                     : skill.status === 'USED'
                       ? 'EXPENDED'
                       : compactSpec;

@@ -710,7 +710,7 @@ fn mcp_tools() -> Value {
     json!([
         {
             "name": "arena_observe",
-            "description": "Observe the live SNIPED Perpetual Arena round: mark price, 1s OHLCV+flow bars, position/PnL/ROE, 4 tactical skill cooldowns, orderflow microstructure and SMC structure.",
+            "description": "Observe the live SNIPED Perpetual Arena round: mark price, 1s OHLCV+flow bars, position/PnL/ROE, 4 real-order tactical actions (OVERDRIVE=PYRAMID +50%, AEGIS=TRIM 50%, FLIP 1.0x, LOCK TRAIL), orderflow microstructure and SMC structure.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -729,7 +729,7 @@ fn mcp_tools() -> Value {
         },
         {
             "name": "arena_act",
-            "description": "Execute an immediate action: LONG, SHORT, CLOSE, OVERDRIVE, AEGIS, FLIP, LOCK, NEXT_ROUND or HOLD.",
+            "description": "Execute an immediate action: LONG, SHORT, CLOSE, OVERDRIVE (real PYRAMID +50% BBO add), AEGIS (real TRIM 50% BBO close), FLIP (real 1.0x BBO reverse), LOCK (real trailing profit), NEXT_ROUND or HOLD.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

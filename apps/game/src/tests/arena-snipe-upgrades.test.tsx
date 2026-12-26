@@ -266,10 +266,10 @@ describe('SNIPED arena upgrades', () => {
   it('renders concise tactical skill titles, hotkey brackets, and compact effect values', async () => {
     const snap = makeSnapshot({
       skills: [
-        { code: 'OVERDRIVE', name: 'OVERDRIVE // 100x', hotkey: '1', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'AEGIS', name: 'AEGIS // BUNKER', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'FLIP', name: 'FLIP // PIVOT', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'LOCK', name: 'LOCK // RATCHET', hotkey: '4', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'OVERDRIVE', name: 'PYRAMID // +50%', hotkey: '1', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'AEGIS', name: 'TRIM // 50%', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'FLIP', name: 'FLIP // 1.0x', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'LOCK', name: 'LOCK // TRAIL', hotkey: '4', description: '', status: 'READY', remaining_seconds: 0 },
       ],
     });
     const client = {
@@ -288,13 +288,18 @@ describe('SNIPED arena upgrades', () => {
       />,
     );
 
-    const overdrive = await screen.findByRole('button', { name: /OVERDRIVE/i });
-    expect(overdrive.textContent).not.toContain('//');
-    expect(overdrive.querySelector('.protocol-hotkey')?.textContent).toBe('[1]');
-    expect(screen.getByRole('button', { name: /AEGIS/i }).textContent).not.toContain('//');
-    expect(screen.getByRole('button', { name: /FLIP/i }).textContent).not.toContain('//');
-    expect(screen.getByRole('button', { name: /^LOCK\b/i }).textContent).not.toContain('//');
-    expect(document.body.textContent).toContain('10s 2x UPSIDE · +12s');
+    const pyramid = await screen.findByRole('button', { name: /PYRAMID/i });
+    expect(pyramid.textContent).toContain('PYRAMID // +50%');
+    expect(pyramid.querySelector('.protocol-hotkey')?.textContent).toBe('[1]');
+    expect(screen.getByRole('button', { name: /TRIM/i }).textContent).toContain('TRIM // 50%');
+    expect(screen.getByRole('button', { name: /FLIP/i }).textContent).toContain('FLIP // 1.0x');
+    expect(screen.getByRole('button', { name: /^LOCK \/\/ TRAIL/ }).textContent).toContain('LOCK // TRAIL');
+    expect(document.body.textContent).toContain('+50% ADD · REAL BBO');
+    expect(document.body.textContent).not.toContain('2x UPSIDE');
+    expect(document.body.textContent).not.toContain('LIQ IMMUNE');
+    expect(document.body.textContent).not.toContain('-65%');
+    expect(document.body.textContent).not.toContain('1.2x PIVOT');
+    expect(document.body.textContent).not.toContain('0 SLIP');
   });
 
   it('arms AUTO-BE after safe ROE and auto-closes on pullback to +2%', async () => {
