@@ -1,6 +1,5 @@
 [Unit]
-Description=SNIPED API Gateway (FastAPI / Uvicorn)
-Documentation=https://github.com/Pvxlabs/SNIPED
+Description=SNIPED API Gateway (Pure-Rust Axum / Tokio)
 After=network-online.target postgresql.service redis-server.service
 Wants=network-online.target
 
@@ -10,9 +9,9 @@ User=sniped
 Group=sniped
 WorkingDirectory=/opt/sniped
 EnvironmentFile=/opt/sniped/.env.production
-Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/sniped/.venv/bin/uvicorn deep_liquidity_api_gateway.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Environment=SNIPED_BIND_ADDR=127.0.0.1:8000
+Environment=RUST_LOG=info
+ExecStart=/opt/sniped/bin/sniped-server
 Restart=always
 RestartSec=2
 
