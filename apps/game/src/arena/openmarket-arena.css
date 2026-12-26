@@ -1811,6 +1811,10 @@
   color: rgba(200, 255, 61, 0.84);
 }
 
+.smc-fvg-hp-tag.is-mitigated {
+  opacity: 0.4;
+}
+
 .smc-combat-float {
   position: absolute;
   z-index: 20;
@@ -2204,5 +2208,194 @@
   .sniped-btn,
   .sniped-btn-ghost {
     min-height: 40px;
+  }
+}
+
+/* SMC 2.0 Phase 2 — Playbook 4-Step HUD & Tactical Hover Inspector */
+.om-smc-playbook-hud {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.om-smc-playbook-status {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid rgba(63, 73, 78, 0.72);
+  background: rgba(11, 15, 18, 0.88);
+  color: #98a3a8;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.om-smc-playbook-hud.is-bullish .om-smc-playbook-status {
+  border-color: rgba(200, 255, 61, 0.36);
+  color: #c8ff3d;
+}
+
+.om-smc-playbook-hud.is-bearish .om-smc-playbook-status {
+  border-color: rgba(255, 93, 69, 0.38);
+  color: #ff5d45;
+}
+
+.om-smc-playbook-hud.is-compression .om-smc-playbook-status {
+  border-color: rgba(255, 215, 74, 0.35);
+  background: rgba(20, 18, 12, 0.88);
+  color: #d6b656;
+}
+
+.om-smc-playbook-steps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.om-smc-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 17px;
+  padding: 0 5px;
+  border: 1px solid rgba(46, 55, 59, 0.62);
+  background: rgba(10, 14, 16, 0.82);
+  color: #556066;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.om-smc-step-dot {
+  width: 4px;
+  height: 4px;
+  background: #2c3539;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.om-smc-step.is-active.is-bullish {
+  border-color: rgba(200, 255, 61, 0.42);
+  background: rgba(20, 29, 16, 0.9);
+  color: #d9ff72;
+}
+
+.om-smc-step.is-active.is-bullish .om-smc-step-dot {
+  background: #c8ff3d;
+}
+
+.om-smc-step.is-active.is-bearish {
+  border-color: rgba(255, 93, 69, 0.45);
+  background: rgba(31, 16, 15, 0.9);
+  color: #ff8977;
+}
+
+.om-smc-step.is-active.is-bearish .om-smc-step-dot {
+  background: #ff5d45;
+}
+
+.om-smc-hover-inspector {
+  position: absolute;
+  z-index: 16;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(326px, calc(100% - 20px));
+  padding: 7px 9px;
+  background: rgba(10, 13, 16, 0.95);
+  border: 1px solid rgba(62, 72, 78, 0.86);
+  border-left: 2px solid #8a969c;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.56);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.om-smc-hover-inspector.is-bullish {
+  border-left-color: #c8ff3d;
+}
+
+.om-smc-hover-inspector.is-bearish {
+  border-left-color: #ff5d45;
+}
+
+.om-smc-hover-inspector.is-warning {
+  border-left-color: #ffd74a;
+}
+
+.smc-inspector-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.smc-inspector-badge {
+  padding: 1px 4px;
+  border: 1px solid rgba(74, 86, 92, 0.72);
+  background: rgba(18, 24, 28, 0.92);
+  color: #b4bfc4;
+  font-size: 8px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.om-smc-hover-inspector.is-bullish .smc-inspector-badge {
+  border-color: rgba(200, 255, 61, 0.36);
+  color: #c8ff3d;
+}
+
+.om-smc-hover-inspector.is-bearish .smc-inspector-badge {
+  border-color: rgba(255, 93, 69, 0.38);
+  color: #ff5d45;
+}
+
+.om-smc-hover-inspector.is-warning .smc-inspector-badge {
+  border-color: rgba(255, 215, 74, 0.38);
+  color: #ffd74a;
+}
+
+.smc-inspector-title {
+  color: #eef1f3;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.smc-inspector-logic,
+.smc-inspector-invalidation {
+  margin: 0;
+  font-size: 9px;
+  line-height: 1.38;
+  color: #a9b4b9;
+  white-space: normal;
+}
+
+.smc-inspector-invalidation {
+  padding-top: 3px;
+  border-top: 1px solid rgba(50, 59, 63, 0.55);
+  color: #d6dde0;
+  font-weight: 700;
+}
+
+@media (max-width: 680px) {
+  .om-smc-playbook-steps {
+    display: none;
+  }
+
+  .om-smc-hover-inspector {
+    max-width: calc(100% - 14px);
+    padding: 6px 8px;
   }
 }

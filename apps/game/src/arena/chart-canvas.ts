@@ -1,4 +1,5 @@
 import { clampYAxisZoom } from './chart-viewport.ts';
+import { SMC_MITIGATED_FILL_PCT } from './smc-playbook.ts';
 import type {
   SmcComputationResult,
   SmcLineStyle,
@@ -354,6 +355,7 @@ export function drawChartCanvas(
       const yBot = Math.max(0, Math.min(scene.height, scene.yForPrice(ob.bottom)));
       if (Math.abs(yBot - yTop) < 4) continue;
       const w = x2 - x1;
+      const isMitigated = ob.fillPct >= SMC_MITIGATED_FILL_PCT;
 
       if (combatFxEnabled && ob.fillPct > 0.03) {
         const yCut = Math.max(0, Math.min(scene.height, scene.yForPrice(ob.eatenEdge)));
@@ -366,31 +368,32 @@ export function drawChartCanvas(
         ctx.save();
         ctx.strokeStyle = ob.color;
         ctx.lineWidth = 0.6;
-        ctx.globalAlpha = 0.16;
-        setDash(ctx, [2, 2]);
+        ctx.globalAlpha = isMitigated ? 0.1 : 0.16;
+        setDash(ctx, isMitigated ? [2, 3] : [2, 2]);
         strokeRectLogical(x1, eatenY, w, Math.max(1, eatenH));
         ctx.restore();
 
         ctx.save();
         ctx.fillStyle = ob.color;
-        ctx.globalAlpha = ob.bordered ? 0.09 : 0.07;
+        ctx.globalAlpha = isMitigated ? 0.028 : ob.bordered ? 0.09 : 0.07;
         fillRectLogical(x1, intactY, w, Math.max(1.5, intactH));
         ctx.restore();
 
-        if (ob.bordered) {
+        if (ob.bordered || isMitigated) {
           ctx.save();
           ctx.strokeStyle = ob.color;
-          ctx.lineWidth = 1;
-          ctx.globalAlpha = 0.38;
-          setDash(ctx);
+          ctx.lineWidth = isMitigated ? 0.75 : 1;
+          ctx.globalAlpha = isMitigated ? (ob.bordered ? 0.2 : 0.15) : 0.38;
+          setDash(ctx, isMitigated ? [4, 3] : undefined);
           strokeRectLogical(x1, intactY, w, Math.max(1.5, intactH));
           ctx.restore();
         }
 
         ctx.save();
         ctx.strokeStyle = cutColor;
-        ctx.lineWidth = 1;
-        ctx.globalAlpha = 0.58;
+        ctx.lineWidth = isMitigated ? 0.85 : 1;
+        ctx.globalAlpha = isMitigated ? 0.28 : 0.58;
+        setDash(ctx, isMitigated ? [3, 3] : undefined);
         ctx.beginPath();
         const yCutCss = snapLine(Y(yCut), 1);
         ctx.moveTo(X(x1), yCutCss);
@@ -400,14 +403,14 @@ export function drawChartCanvas(
       } else {
         ctx.save();
         ctx.fillStyle = ob.color;
-        ctx.globalAlpha = ob.bordered ? 0.09 : 0.06;
+        ctx.globalAlpha = isMitigated ? 0.028 : ob.bordered ? 0.09 : 0.06;
         fillRectLogical(x1, Math.min(yTop, yBot), w, Math.max(2.2, Math.abs(yBot - yTop)));
         ctx.restore();
         ctx.save();
         ctx.strokeStyle = ob.color;
-        ctx.lineWidth = ob.bordered ? 1 : 0.75;
-        ctx.globalAlpha = ob.bordered ? 0.46 : 0.28;
-        setDash(ctx);
+        ctx.lineWidth = isMitigated ? 0.75 : ob.bordered ? 1 : 0.75;
+        ctx.globalAlpha = isMitigated ? (ob.bordered ? 0.2 : 0.15) : ob.bordered ? 0.46 : 0.28;
+        setDash(ctx, isMitigated ? [4, 3] : undefined);
         strokeRectLogical(x1, Math.min(yTop, yBot), w, Math.max(2.2, Math.abs(yBot - yTop)));
         ctx.restore();
       }
@@ -433,6 +436,7 @@ export function drawChartCanvas(
       const yBot = Math.max(0, Math.min(scene.height, scene.yForPrice(fvg.bottom)));
       if (Math.abs(yBot - yTop) < 4) continue;
       const w = Math.max(4, x2 - x1);
+      const isMitigated = fvg.fillPct >= SMC_MITIGATED_FILL_PCT;
 
       if (combatFxEnabled && fvg.fillPct > 0.03) {
         const yCut = Math.max(0, Math.min(scene.height, scene.yForPrice(fvg.eatenEdge)));
@@ -445,29 +449,30 @@ export function drawChartCanvas(
         ctx.save();
         ctx.strokeStyle = fvg.color;
         ctx.lineWidth = 0.6;
-        ctx.globalAlpha = 0.16;
-        setDash(ctx, [2, 2]);
+        ctx.globalAlpha = isMitigated ? 0.1 : 0.16;
+        setDash(ctx, isMitigated ? [2, 3] : [2, 2]);
         strokeRectLogical(x1, eatenY, w, Math.max(1, eatenH));
         ctx.restore();
 
         ctx.save();
         ctx.fillStyle = fvg.color;
-        ctx.globalAlpha = 0.09;
+        ctx.globalAlpha = isMitigated ? 0.028 : 0.09;
         fillRectLogical(x1, intactY, w, Math.max(1.5, intactH));
         ctx.restore();
 
         ctx.save();
         ctx.strokeStyle = fvg.color;
-        ctx.lineWidth = 0.8;
-        ctx.globalAlpha = 0.36;
-        setDash(ctx);
+        ctx.lineWidth = isMitigated ? 0.75 : 0.8;
+        ctx.globalAlpha = isMitigated ? 0.18 : 0.36;
+        setDash(ctx, isMitigated ? [4, 3] : undefined);
         strokeRectLogical(x1, intactY, w, Math.max(1.5, intactH));
         ctx.restore();
 
         ctx.save();
         ctx.strokeStyle = cutColor;
-        ctx.lineWidth = 1;
-        ctx.globalAlpha = 0.62;
+        ctx.lineWidth = isMitigated ? 0.85 : 1;
+        ctx.globalAlpha = isMitigated ? 0.28 : 0.62;
+        setDash(ctx, isMitigated ? [3, 3] : undefined);
         ctx.beginPath();
         const yCutCss = snapLine(Y(yCut), 1);
         ctx.moveTo(X(x1), yCutCss);
@@ -479,15 +484,15 @@ export function drawChartCanvas(
         const botH = Math.max(1, Math.abs(yBot - yMid));
         ctx.save();
         ctx.fillStyle = fvg.color;
-        ctx.globalAlpha = 0.08;
+        ctx.globalAlpha = isMitigated ? 0.028 : 0.08;
         fillRectLogical(x1, Math.min(yTop, yMid), w, topH);
         fillRectLogical(x1, Math.min(yMid, yBot), w, botH);
         ctx.restore();
         ctx.save();
         ctx.strokeStyle = fvg.color;
-        ctx.lineWidth = 0.8;
-        ctx.globalAlpha = 0.32;
-        setDash(ctx);
+        ctx.lineWidth = isMitigated ? 0.75 : 0.8;
+        ctx.globalAlpha = isMitigated ? 0.18 : 0.32;
+        setDash(ctx, isMitigated ? [4, 3] : undefined);
         strokeRectLogical(x1, Math.min(yTop, yMid), w, topH);
         strokeRectLogical(x1, Math.min(yMid, yBot), w, botH);
         ctx.restore();

@@ -27,8 +27,18 @@ import {
 } from '../components/SystemErrorModal.tsx';
 import { arenaSfx } from './arena-sfx.ts';
 import { computeFireControl } from './fire-control.ts';
-import { OpenMarketChart } from './OpenMarketChart.tsx';
 import {
+  OpenMarketChart,
+  normalizeArenaChartCandles,
+} from './OpenMarketChart.tsx';
+import {
+  captureSmcEntrySnapshot,
+  evaluatePreTradeGuard,
+  gradeRoundSmcExecution,
+  type SmcEntrySnapshot,
+} from './smc-playbook.ts';
+import {
+  computeSmartMoneyConcepts,
   readStoredSmcConfig,
   writeStoredSmcConfig,
   type SmcConfig,
@@ -193,8 +203,15 @@ export function PerpetualArena({
   const [candleReloadNonce, setCandleReloadNonce] = useState(0);
   const [targetMode, setTargetMode] = useState<SnipeTargetMode>('QUICK');
   const [autoBeEnabled, setAutoBeEnabled] = useState(true);
+  const [hoveredSide, setHoveredSide] = useState<'LONG' | 'SHORT' | null>(null);
   const autoBeStateRef = useRef<{ key: string; armed: boolean }>({ key: '', armed: false });
   const autoCloseInFlightRef = useRef(false);
+  const firstEntrySnapshotsRef = useRef<
+    Map<string, { readonly snapshot: SmcEntrySnapshot; readonly provisional: boolean }>
+  >(new Map());
+  const roundCompressionStatsRef = useRef<
+    Map<string, { total: number; compression: number }>
+  >(new Map());
 
   const handleSmcConfigChange = useCallback((next: SmcConfig) => {
     setSmcConfig(next);
@@ -603,6 +620,41 @@ export function PerpetualArena({
         return;
       }
       if (action === 'LONG' || action === 'SHORT') {
+        if (
+          active.position_side === 'FLAT' &&
+          !firstEntrySnapshotsRef.current.has(active.round_id)
+        ) {
+          const preCandles = normalizeArenaChartCandles(active.history ?? []);
+          const feeBps =
+            smcConfig.roundTripFeeBps ??
+            (active.taker_fee_rate ?? 0.00015) * 20_000;
+          const preSmc =
+            preCandles.length > 0
+              ? computeSmartMoneyConcepts(preCandles, {
+                  ...smcConfig,
+                  roundTripFeeBps: feeBps,
+                })
+              : null;
+          const preFc = computeFireControl(active, leverageChoice);
+          if (firstEntrySnapshotsRef.current.size >= 16) {
+            const oldestKey = firstEntrySnapshotsRef.current.keys().next().value;
+            if (oldestKey !== undefined) {
+              firstEntrySnapshotsRef.current.delete(oldestKey);
+            }
+          }
+          firstEntrySnapshotsRef.current.set(active.round_id, {
+            snapshot: captureSmcEntrySnapshot({
+              roundId: active.round_id,
+              side: action,
+              entryPrice: active.mark_price,
+              smcResult: preSmc,
+              bars: preCandles,
+              flow1s: active.flow,
+              delta15s: preFc.delta15s,
+            }),
+            provisional: true,
+          });
+        }
         const isComboAdd = active.position_side === action;
         const nextStacks = isComboAdd ? Math.min(5, (active.position_stacks ?? 1) + 1) : 1;
         arenaSfx.playLaserFire(action, nextStacks);
@@ -691,7 +743,7 @@ export function PerpetualArena({
         setBusyAction(null);
       }
     },
-    [accessToken, client, handleApiError, marginChoice, onOpenLogin, pulseSkill, pushCallout, triggerLaserFx],
+    [accessToken, client, handleApiError, leverageChoice, marginChoice, onOpenLogin, pulseSkill, pushCallout, smcConfig, triggerLaserFx],
   );
 
   const activeTargetSpec =
@@ -894,6 +946,110 @@ export function PerpetualArena({
     () => computeFireControl(round, leverageChoice),
     [round, leverageChoice],
   );
+
+  // Reuse a single Smart Money Concepts computation across chart HUD, Pre-Trade Guard,
+  // first-entry snapshot latching (manual + remote Agent WS), and post-round grading.
+  const arenaChartSource =
+    mergedMinuteCandles && mergedMinuteCandles.length > 0
+      ? mergedMinuteCandles
+      : round?.history ?? [];
+  const arenaChartCandles = useMemo(
+    () => normalizeArenaChartCandles(arenaChartSource),
+    [arenaChartSource],
+  );
+  const arenaSmcResult = useMemo(() => {
+    if (arenaChartCandles.length === 0) return null;
+    const feeBps =
+      smcConfig.roundTripFeeBps ??
+      (round?.taker_fee_rate ?? 0.00015) * 20_000;
+    return computeSmartMoneyConcepts(arenaChartCandles, {
+      ...smcConfig,
+      roundTripFeeBps: feeBps,
+    });
+  }, [arenaChartCandles, round?.taker_fee_rate, smcConfig]);
+
+  // Synchronously latch the first-entry SMC snapshot when position_side transitions
+  // from FLAT -> LONG | SHORT (covers manual HTTP action and MICROFM-V4R2 WS pushes).
+  if (
+    round &&
+    (round.position_side === 'LONG' || round.position_side === 'SHORT')
+  ) {
+    const existing = firstEntrySnapshotsRef.current.get(round.round_id);
+    if (!existing || existing.provisional) {
+      if (!existing && firstEntrySnapshotsRef.current.size >= 16) {
+        const oldestKey = firstEntrySnapshotsRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          firstEntrySnapshotsRef.current.delete(oldestKey);
+        }
+      }
+      firstEntrySnapshotsRef.current.set(round.round_id, {
+        snapshot: captureSmcEntrySnapshot({
+          roundId: round.round_id,
+          side: round.position_side,
+          entryPrice: round.entry_price ?? round.mark_price,
+          smcResult: arenaSmcResult,
+          bars: arenaChartCandles,
+          flow1s: round.flow,
+          delta15s: fireControl.delta15s,
+        }),
+        provisional: false,
+      });
+    }
+  }
+
+  useEffect(() => {
+    if (!round || round.status !== 'RUNNING') return;
+    let stats = roundCompressionStatsRef.current.get(round.round_id);
+    if (!stats) {
+      if (roundCompressionStatsRef.current.size >= 16) {
+        const oldestKey = roundCompressionStatsRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          roundCompressionStatsRef.current.delete(oldestKey);
+        }
+      }
+      stats = { total: 0, compression: 0 };
+      roundCompressionStatsRef.current.set(round.round_id, stats);
+    }
+    stats.total += 1;
+    if (arenaSmcResult?.isCompression) {
+      stats.compression += 1;
+    }
+  }, [arenaSmcResult?.isCompression, round?.history.length, round?.round_id, round?.status]);
+
+  useEffect(() => {
+    if (!isRunning || round?.position_side !== 'FLAT') {
+      setHoveredSide(null);
+    }
+  }, [isRunning, round?.position_side, round?.round_id]);
+
+  const preTradeGuard = useMemo(() => {
+    if (!round) return null;
+    return evaluatePreTradeGuard({
+      status: round.status,
+      positionSide: round.position_side,
+      hoveredSide,
+      smcResult: arenaSmcResult,
+      bars: arenaChartCandles,
+      markPrice: round.mark_price,
+    });
+  }, [arenaChartCandles, arenaSmcResult, hoveredSide, round]);
+
+  const executionGrade = useMemo(() => {
+    if (!round || round.status === 'RUNNING') return null;
+    const latched = firstEntrySnapshotsRef.current.get(round.round_id)?.snapshot ?? null;
+    const compStats = roundCompressionStatsRef.current.get(round.round_id);
+    const wasMostlyCompression = Boolean(
+      compStats && compStats.total > 0 && compStats.compression / compStats.total >= 0.5,
+    );
+    return gradeRoundSmcExecution({
+      status: round.status,
+      tradeCount: round.trade_count,
+      netPnl: round.net_pnl,
+      firstEntry: latched,
+      wasMostlyCompression,
+      fallbackSmcResult: arenaSmcResult,
+    });
+  }, [arenaSmcResult, round]);
   const margin = round?.initial_margin ?? marginChoice;
   const winEquity = margin * 2;
   const equity = round?.equity ?? margin;
@@ -1313,6 +1469,7 @@ export function PerpetualArena({
                   hitCallouts={hitCallouts}
                   fireControl={fireControl}
                   smcConfig={smcConfig}
+                  smcResult={arenaSmcResult}
                   toolbarRightEl={toolbarRightEl}
                   candles={mergedMinuteCandles}
                   timeframe={chartTimeframe}
@@ -1347,6 +1504,19 @@ export function PerpetualArena({
                         : `ROUND LOST · ${fmtSignedUsd(round.net_pnl)}`}
                     </h2>
                     <p className="arena-settle-quip">{pickSettlementQuip(round)}</p>
+                    {executionGrade && (
+                      <div
+                        className={`arena-smc-grade is-${executionGrade.tone}`}
+                        data-testid="smc-execution-grade"
+                        data-grade={executionGrade.grade}
+                      >
+                        <div className="arena-smc-grade-head">
+                          <span className="arena-smc-grade-kicker">SMC EXECUTION GRADE</span>
+                          <strong className="arena-smc-grade-badge">{executionGrade.label}</strong>
+                        </div>
+                        <p className="arena-smc-grade-reason">{executionGrade.summary}</p>
+                      </div>
+                    )}
                     <div className="arena-settle-metrics">
                       <span>FINAL EQUITY: ${round.equity.toFixed(2)}</span>
                       <span>PEAK PnL: {fmtSignedUsd(round.peak_pnl)}</span>
@@ -1501,43 +1671,72 @@ export function PerpetualArena({
           </div>
 
           <div className="primary-command-grid">
-            <button
-              type="button"
-              className={`primary-command command-ascend${side === 'LONG' ? ' is-pos-active' : ''}`}
-              disabled={!isRunning || busyAction !== null}
-              onClick={() => void sendAction('LONG')}
+            <div
+              className="command-duo"
+              onMouseEnter={(event) => {
+                const btn = (event.target as Element | null)?.closest?.('button');
+                if (btn?.classList.contains('command-ascend')) {
+                  setHoveredSide('LONG');
+                } else if (btn?.classList.contains('command-descend')) {
+                  setHoveredSide('SHORT');
+                }
+              }}
+              onMouseLeave={() => setHoveredSide(null)}
             >
-              <span className="command-key">A</span>
-              <span className="command-copy">
-                <strong>{side === 'LONG' ? `COMBO x${Math.min(5, stacks + 1)}` : 'LONG //'}</strong>
-                {side === 'LONG' ? (
-                  <span className="command-combo-meta">
-                    {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
-                  </span>
-                ) : (
-                  <span className="command-lev">{lev}x</span>
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                className={`primary-command command-ascend${side === 'LONG' ? ' is-pos-active' : ''}`}
+                disabled={!isRunning || busyAction !== null}
+                onMouseEnter={() => setHoveredSide('LONG')}
+                onMouseLeave={() => setHoveredSide((prev) => (prev === 'LONG' ? null : prev))}
+                onClick={() => void sendAction('LONG')}
+              >
+                <span className="command-key">A</span>
+                <span className="command-copy">
+                  <strong>{side === 'LONG' ? `COMBO x${Math.min(5, stacks + 1)}` : 'LONG //'}</strong>
+                  {side === 'LONG' ? (
+                    <span className="command-combo-meta">
+                      {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
+                    </span>
+                  ) : (
+                    <span className="command-lev">{lev}x</span>
+                  )}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              className={`primary-command command-descend${side === 'SHORT' ? ' is-pos-active' : ''}`}
-              disabled={!isRunning || busyAction !== null}
-              onClick={() => void sendAction('SHORT')}
-            >
-              <span className="command-key">S</span>
-              <span className="command-copy">
-                <strong>{side === 'SHORT' ? `COMBO x${Math.min(5, stacks + 1)}` : 'SHORT //'}</strong>
-                {side === 'SHORT' ? (
-                  <span className="command-combo-meta">
-                    {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
-                  </span>
-                ) : (
-                  <span className="command-lev">{lev}x</span>
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                className={`primary-command command-descend${side === 'SHORT' ? ' is-pos-active' : ''}`}
+                disabled={!isRunning || busyAction !== null}
+                onMouseEnter={() => setHoveredSide('SHORT')}
+                onMouseLeave={() => setHoveredSide((prev) => (prev === 'SHORT' ? null : prev))}
+                onClick={() => void sendAction('SHORT')}
+              >
+                <span className="command-key">S</span>
+                <span className="command-copy">
+                  <strong>{side === 'SHORT' ? `COMBO x${Math.min(5, stacks + 1)}` : 'SHORT //'}</strong>
+                  {side === 'SHORT' ? (
+                    <span className="command-combo-meta">
+                      {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
+                    </span>
+                  ) : (
+                    <span className="command-lev">{lev}x</span>
+                  )}
+                </span>
+              </button>
+            </div>
+
+            {preTradeGuard && (
+              <div
+                className={`smc-pretrade-guard is-${preTradeGuard.tone}`}
+                data-testid="smc-pretrade-guard"
+                data-guard-tone={preTradeGuard.tone}
+                title={preTradeGuard.summary}
+              >
+                <span className="smc-guard-badge">{preTradeGuard.badge}</span>
+                <span className="smc-guard-text">{preTradeGuard.summary}</span>
+              </div>
+            )}
 
             <button
               type="button"

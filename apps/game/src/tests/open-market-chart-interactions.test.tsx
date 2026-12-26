@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ArenaRoundSnapshot } from '../api/arena-client.ts';
 import { OpenMarketChart } from '../arena/OpenMarketChart.tsx';
+import type { SmcComputationResult } from '../arena/smart-money-concepts.ts';
 import {
   installRecordingCanvasContext,
   recordedWickYs,
@@ -434,5 +435,121 @@ describe('OpenMarketChart interactions', () => {
     expect(screen.getByTestId('arena-entry-tag')).toBeTruthy();
     expect(screen.queryByTestId('arena-snipe-tp-line')).toBeNull();
     expect(screen.queryByTestId('arena-snipe-sl-line')).toBeNull();
+  });
+
+  it('renders SMC Playbook 4-step HUD and reveals/hides Tactical Hover Inspector on SMC targets vs blank background', () => {
+    const base = makeSnapshot(30);
+    const history = Array.from({ length: 30 }, (_, idx) => {
+      const price = 2500 + idx * 0.5;
+      return {
+        price,
+        open: price - 0.2,
+        high: price + 0.6,
+        low: price - 0.6,
+        close: price,
+        flow: 0.25,
+        volume: 12,
+        timestamp: new Date(Date.UTC(2026, 11, 26, 10, 0, idx)).toISOString(),
+      };
+    });
+    const snap: ArenaRoundSnapshot = {
+      ...base,
+      history,
+      mark_price: 2504,
+      flow: 0.28,
+    };
+    const injectedSmc: SmcComputationResult = {
+      structures: [
+        {
+          id: 'bos-ui-1',
+          internal: false,
+          bias: 'bullish',
+          tag: 'BOS',
+          x1Index: 2,
+          x2Index: 20,
+          labelIndex: 11,
+          price: 2505,
+          color: '#c8ff3d',
+          lineStyle: 'Solid',
+          labelSize: 'Small',
+        },
+      ],
+      swingPoints: [],
+      equalHighsLows: [],
+      internalOrderBlocks: [],
+      swingOrderBlocks: [
+        {
+          id: 'ob-ui-fresh',
+          internal: false,
+          bias: 'bullish',
+          startIndex: 4,
+          top: 2504.4,
+          bottom: 2503.2,
+          color: '#c8ff3d',
+          bordered: true,
+          impulseUsd: 30000,
+          eatenUsd: 1000,
+          fillPct: 0.08,
+          eatenEdge: 2504.3,
+        },
+      ],
+      fairValueGaps: [],
+      trailingSwings: [
+        { kind: 'top', tag: 'Weak High', startIndex: 28, price: 2515, color: '#ff5d45' },
+        { kind: 'bottom', tag: 'Strong Low', startIndex: 0, price: 2499.4, color: '#c8ff3d' },
+      ],
+      premiumDiscountZones: [],
+      mtfLevels: [],
+      candleColors: [],
+      internalTrendBias: 1,
+      swingTrendBias: 1,
+      combatEvents: [],
+      isCompression: false,
+      minStructSpan: 1.5,
+      sweepPoints: [],
+    };
+
+    render(
+      <OpenMarketChart
+        round={snap}
+        laserShot={null}
+        hitCallouts={[]}
+        smcResult={injectedSmc}
+        timeframe="1s"
+      />,
+    );
+
+    const hud = screen.getByTestId('smc-playbook-hud');
+    expect(hud.getAttribute('data-active-steps')).toBe('4');
+    expect(hud.textContent).toContain('LONG SNIPE · 4/4 READY');
+    expect(screen.getByTestId('smc-playbook-step-1').getAttribute('data-active')).toBe('true');
+    expect(screen.getByTestId('smc-playbook-step-4').getAttribute('data-active')).toBe('true');
+
+    const plot = screen.getByTestId('arena-plot-area');
+    vi.spyOn(plot, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 900,
+      bottom: 500,
+      width: 900,
+      height: 500,
+      toJSON: () => ({}),
+    });
+
+    // Hover over the Fresh Bullish OB around candleIndex ~15, price ~2503.8
+    // Visible candles range: low min=2499.4, high max=2515.1 -> auto range ~[2495.6, 2518.9]
+    const yFor2503_8 = 18 + (1 - (2503.8 - 2495.632) / (2518.868 - 2495.632)) * 474;
+    fireEvent.mouseMove(plot, { clientX: 450, clientY: yFor2503_8 });
+    const inspector = screen.getByTestId('smc-hover-inspector');
+    expect(inspector.getAttribute('data-inspector-kind')).toBe('OB_FRESH');
+    expect(inspector.textContent).toContain('FRESH');
+    expect(inspector.textContent).toContain('失效边界');
+
+    // Move cursor to blank background around price ~2510 (no OB, no BOS, no trailing swing) -> hides immediately
+    const yFor2510 = 18 + (1 - (2510.0 - 2495.632) / (2518.868 - 2495.632)) * 474;
+    fireEvent.mouseMove(plot, { clientX: 450, clientY: yFor2510 });
+    expect(screen.queryByTestId('smc-hover-inspector')).toBeNull();
   });
 });

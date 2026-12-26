@@ -3767,3 +3767,159 @@ body,
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* SMC 2.0 Phase 2 — Command Duo, Pre-Trade R:R Guard & Settlement Execution Grade */
+.command-duo {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: inherit;
+}
+
+.smc-pretrade-guard {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 4px 8px;
+  background: #0b1013;
+  border: 1px solid #232d32;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.smc-pretrade-guard.is-favorable {
+  border-color: rgba(200, 255, 61, 0.36);
+  background: rgba(15, 22, 14, 0.94);
+}
+
+.smc-pretrade-guard.is-warning {
+  border-color: rgba(255, 215, 74, 0.36);
+  background: rgba(22, 19, 12, 0.94);
+}
+
+.smc-pretrade-guard.is-danger {
+  border-color: rgba(255, 93, 69, 0.45);
+  background: rgba(25, 14, 14, 0.95);
+}
+
+.smc-guard-badge {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid rgba(71, 83, 89, 0.65);
+  background: rgba(15, 20, 23, 0.92);
+  color: #9ba7ac;
+  font-size: 8px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.smc-pretrade-guard.is-favorable .smc-guard-badge {
+  border-color: rgba(200, 255, 61, 0.38);
+  color: #c8ff3d;
+}
+
+.smc-pretrade-guard.is-warning .smc-guard-badge {
+  border-color: rgba(255, 215, 74, 0.38);
+  color: #ffd74a;
+}
+
+.smc-pretrade-guard.is-danger .smc-guard-badge {
+  border-color: rgba(255, 93, 69, 0.44);
+  color: #ff6e59;
+}
+
+.smc-guard-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #c3cdd1;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.arena-smc-grade {
+  width: min(100%, 31rem);
+  margin: 0.15rem 0 0.35rem;
+  padding: 8px 12px;
+  background: rgba(11, 16, 19, 0.92);
+  border: 1px solid #283338;
+  border-left: 2px solid #7c8a91;
+  text-align: left;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.arena-smc-grade.is-grade-a {
+  border-color: rgba(200, 255, 61, 0.36);
+  border-left-color: #c8ff3d;
+}
+
+.arena-smc-grade.is-grade-b {
+  border-color: rgba(255, 215, 74, 0.34);
+  border-left-color: #ffd74a;
+}
+
+.arena-smc-grade.is-grade-c {
+  border-color: rgba(255, 93, 69, 0.42);
+  border-left-color: #ff5d45;
+}
+
+.arena-smc-grade.is-no-fire {
+  border-color: rgba(148, 163, 184, 0.34);
+  border-left-color: #94a3b8;
+}
+
+.arena-smc-grade-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.arena-smc-grade-kicker {
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #7e8b91;
+}
+
+.arena-smc-grade-badge {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  color: #e2e8f0;
+}
+
+.arena-smc-grade.is-grade-a .arena-smc-grade-badge {
+  color: #c8ff3d;
+}
+
+.arena-smc-grade.is-grade-b .arena-smc-grade-badge {
+  color: #ffd74a;
+}
+
+.arena-smc-grade.is-grade-c .arena-smc-grade-badge {
+  color: #ff6e59;
+}
+
+.arena-smc-grade.is-no-fire .arena-smc-grade-badge {
+  color: #cbd5e1;
+}
+
+.arena-smc-grade-reason {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.42;
+  color: #b7c2c7;
+}

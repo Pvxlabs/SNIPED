@@ -17,8 +17,14 @@ import {
   computeSmartMoneyConcepts,
   readStoredSmcConfig,
   type SmcCombatEvent,
+  type SmcComputationResult,
   type SmcConfig,
 } from './smart-money-concepts.ts';
+import {
+  SMC_MITIGATED_FILL_PCT,
+  evaluateSmcPlaybook,
+  inspectSmcAtPoint,
+} from './smc-playbook.ts';
 import {
   buildIndicatorSegments,
   computePriceAxisRange,
@@ -293,12 +299,53 @@ function fmtCompactDelta(value: number): string {
   return `${sign}${abs.toFixed(1)}`;
 }
 
+export interface NormalizedArenaChartCandle {
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+  readonly flow: number;
+  readonly volume: number;
+  readonly timestamp: string;
+  readonly isBull: boolean;
+}
+
+export function normalizeArenaChartCandles(
+  sourceHistory: readonly (ArenaCandle | ArenaRoundSnapshot['history'][number])[],
+): NormalizedArenaChartCandle[] {
+  return sourceHistory.map((pt, idx) => {
+    const ptPrice = 'price' in pt ? pt.price : pt.close;
+    const close = pt.close ?? ptPrice;
+    const prevRaw = idx > 0 ? sourceHistory[idx - 1] : null;
+    const prevClose = prevRaw
+      ? prevRaw.close ?? ('price' in prevRaw ? prevRaw.price : close)
+      : close;
+    const open = pt.open ?? prevClose;
+    const high = pt.high ?? Math.max(open, close);
+    const low = pt.low ?? Math.min(open, close);
+    return {
+      open,
+      high,
+      low,
+      close,
+      flow: pt.flow,
+      volume:
+        pt.volume !== undefined
+          ? Math.max(0, pt.volume)
+          : Math.max(0.05, Math.abs(pt.flow) * 10),
+      timestamp: pt.timestamp,
+      isBull: close >= open,
+    };
+  });
+}
+
 export function OpenMarketChart({
   round,
   laserShot,
   hitCallouts,
   fireControl,
   smcConfig: externalSmcConfig,
+  smcResult: externalSmcResult,
   toolbarRightEl,
   candles: candlesOverride,
   timeframe = '1s',
@@ -309,6 +356,7 @@ export function OpenMarketChart({
   readonly hitCallouts: readonly HitCalloutItem[];
   readonly fireControl?: FireControlTelemetry;
   readonly smcConfig?: SmcConfig;
+  readonly smcResult?: SmcComputationResult | null;
   readonly toolbarRightEl?: HTMLDivElement | null;
   readonly candles?: readonly ArenaCandle[];
   readonly timeframe?: '1s' | '1m' | string;
@@ -490,33 +538,13 @@ export function OpenMarketChart({
   const sourceHistory: readonly (ArenaCandle | (typeof history)[number])[] =
     candlesOverride && candlesOverride.length > 0 ? candlesOverride : history;
   const allCandles = useMemo(
-    () =>
-      sourceHistory.map((pt, idx) => {
-        const ptPrice = 'price' in pt ? pt.price : pt.close;
-        const close = pt.close ?? ptPrice;
-        const prevRaw = idx > 0 ? sourceHistory[idx - 1] : null;
-        const prevClose = prevRaw
-          ? prevRaw.close ?? ('price' in prevRaw ? prevRaw.price : close)
-          : close;
-        const open = pt.open ?? prevClose;
-        const high = pt.high ?? Math.max(open, close);
-        const low = pt.low ?? Math.min(open, close);
-        return {
-          open,
-          high,
-          low,
-          close,
-          flow: pt.flow,
-          volume: pt.volume !== undefined ? Math.max(0, pt.volume) : Math.max(0.05, Math.abs(pt.flow) * 10),
-          timestamp: pt.timestamp,
-          isBull: close >= open,
-        };
-      }),
+    () => normalizeArenaChartCandles(sourceHistory),
     [sourceHistory],
   );
 
   const smcResult = useMemo(() => {
     if (!indicators.smc) return null;
+    if (externalSmcResult !== undefined) return externalSmcResult;
     const feeBps =
       smcConfig.roundTripFeeBps ??
       (round.taker_fee_rate ?? 0.00015) * 20_000;
@@ -524,7 +552,18 @@ export function OpenMarketChart({
       ...smcConfig,
       roundTripFeeBps: feeBps,
     });
-  }, [allCandles, indicators.smc, smcConfig, round.taker_fee_rate]);
+  }, [allCandles, externalSmcResult, indicators.smc, smcConfig, round.taker_fee_rate]);
+
+  const smcPlaybook = useMemo(() => {
+    if (!indicators.smc || !smcResult) return null;
+    return evaluateSmcPlaybook({
+      smcResult,
+      bars: allCandles,
+      markPrice: round.mark_price,
+      flow1s: round.flow,
+      delta15s: fireControl?.delta15s,
+    });
+  }, [allCandles, fireControl?.delta15s, indicators.smc, round.flow, round.mark_price, smcResult]);
 
   const combatFxEnabled = indicators.smc && smcConfig.showCombatFx !== false;
 
@@ -1164,6 +1203,34 @@ export function OpenMarketChart({
     setHover(null);
   };
 
+  const hoverInspection = useMemo(() => {
+    if (!indicators.smc || !smcResult || !hover || isPanning) return null;
+    const priceTolerance = (8 / Math.max(1, innerH)) * rangeP;
+    const indexTolerance = Math.max(1.25, 10 / Math.max(1, slotW));
+    return inspectSmcAtPoint({
+      smcResult,
+      bars: allCandles,
+      candleIndex: hover.candleIndex,
+      price: hover.price,
+      priceTolerance,
+      indexTolerance,
+      visibleStart,
+      lastCandleIndex: Math.max(0, allCandles.length - 1),
+      combatFxEnabled,
+    });
+  }, [
+    allCandles,
+    combatFxEnabled,
+    hover,
+    indicators.smc,
+    innerH,
+    isPanning,
+    rangeP,
+    slotW,
+    smcResult,
+    visibleStart,
+  ]);
+
   const handlePlotMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (dragPanCleanupRef.current !== null || allCandles.length === 0) return;
     const el = plotRef.current;
@@ -1466,6 +1533,29 @@ export function OpenMarketChart({
             )}
             {indicators.heatmap && <span className="om-heatmap-tag">HEATMAP // SIM</span>}
           </div>
+          {indicators.smc && smcPlaybook && (
+            <div
+              className={`om-smc-playbook-hud is-${smcPlaybook.bias}${smcPlaybook.isCompression ? ' is-compression' : ''}`}
+              data-testid="smc-playbook-hud"
+              data-playbook-bias={smcPlaybook.bias}
+              data-active-steps={smcPlaybook.activeStepCount}
+            >
+              <span className="om-smc-playbook-status">{smcPlaybook.statusLabel}</span>
+              <div className="om-smc-playbook-steps">
+                {smcPlaybook.steps.map((step) => (
+                  <span
+                    key={step.key}
+                    className={`om-smc-step${step.active ? ` is-active is-${smcPlaybook.bias}` : ''}`}
+                    data-testid={`smc-playbook-step-${step.index}`}
+                    data-active={step.active ? 'true' : 'false'}
+                  >
+                    <i className="om-smc-step-dot" aria-hidden="true" />
+                    <span>{step.label}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {((showAgentIndicators && agentIndicatorSeries.length > 0) || customOscillatorReadouts.length > 0) && (
             <div className="om-signal-pills-row" data-testid="agent-formula-pills">
               {showAgentIndicators &&
@@ -2203,7 +2293,7 @@ export function OpenMarketChart({
             return (
               <span
                 key={`hp-${zone.id}`}
-                className={`smc-fvg-hp-tag is-${zone.bias}`}
+                className={`smc-fvg-hp-tag is-${zone.bias}${zone.fillPct >= SMC_MITIGATED_FILL_PCT ? ' is-mitigated' : ''}`}
                 style={{ left: xPct(Math.max(24, zone.endX - 3)), top: yPct(yBadge) }}
                 aria-hidden="true"
               >
@@ -2469,6 +2559,45 @@ export function OpenMarketChart({
             </span>
           )}
         </div>
+
+        {hover && hoverInspection && (() => {
+          const anchorLeft = hover.x > plotW * 0.54;
+          const anchorAbove = hover.y > plotH * 0.58;
+          const horizStyle: React.CSSProperties = anchorLeft
+            ? {
+                right: `${Math.max(1.8, ((plotW - hover.x) / plotW) * 100 + 1.8).toFixed(2)}%`,
+                left: 'auto',
+              }
+            : {
+                left: `${Math.min(60, Math.max(1.8, (hover.x / plotW) * 100 + 1.8)).toFixed(2)}%`,
+                right: 'auto',
+              };
+          const vertStyle: React.CSSProperties = anchorAbove
+            ? {
+                bottom: `${Math.max(2.5, ((plotH - hover.y) / plotH) * 100 + 2.4).toFixed(2)}%`,
+                top: 'auto',
+              }
+            : {
+                top: `${Math.min(72, Math.max(15, (hover.y / plotH) * 100 + 2.4)).toFixed(2)}%`,
+                bottom: 'auto',
+              };
+          return (
+            <div
+              className={`om-smc-hover-inspector is-${hoverInspection.tone}`}
+              data-testid="smc-hover-inspector"
+              data-inspector-kind={hoverInspection.kind}
+              style={{ ...horizStyle, ...vertStyle }}
+              aria-hidden="true"
+            >
+              <div className="smc-inspector-head">
+                <span className="smc-inspector-badge">{hoverInspection.badge}</span>
+                <strong className="smc-inspector-title">{hoverInspection.title}</strong>
+              </div>
+              <p className="smc-inspector-logic">{hoverInspection.logic}</p>
+              <p className="smc-inspector-invalidation">{hoverInspection.invalidation}</p>
+            </div>
+          );
+        })()}
 
         {chartViewport.mode === 'manual' && (
           <button

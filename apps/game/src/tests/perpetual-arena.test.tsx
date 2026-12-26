@@ -593,4 +593,220 @@ describe('PerpetualArena', () => {
     expect(within(reopened).getByText('$2512.75')).toBeTruthy();
     expect(within(reopened).queryByText('$1999.00')).toBeNull();
   });
+
+  it('shows non-blocking Pre-Trade R:R Guard on LONG/SHORT hover and latches first-shot SMC snapshot (manual & remote Agent) for settlement grade', async () => {
+    const baseMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+    // 28-bar 1s sequence: initial pivot low (bar 2) -> pivot high 2504 (bar 8) -> pullback (bar 13)
+    // -> impulsive body-close bullish BOS to 2512 (bar 20) -> retrace into <50% Discount ~2503.6
+    const closes = [
+      2501.5, 2500.6, 2499.8, 2500.7, 2501.4, 2502.1, 2502.8, 2503.5, 2504.2,
+      2503.4, 2502.7, 2502.0, 2501.5, 2501.2, 2502.4, 2503.8, 2505.6, 2507.5,
+      2509.2, 2510.8, 2512.0, 2509.8, 2507.6, 2505.8, 2504.4, 2503.4, 2503.2, 2503.6,
+    ];
+    const history = closes.map((close, idx) => {
+      const prev = idx > 0 ? closes[idx - 1] : close - 0.2;
+      return {
+        price: close,
+        open: prev,
+        high: Math.max(prev, close) + 0.3,
+        low: Math.min(prev, close) - 0.3,
+        close,
+        flow: 0.28,
+        volume: idx >= 16 && idx <= 20 ? 32 : 14,
+        timestamp: new Date(baseMs + idx * 1000).toISOString(),
+      };
+    });
+    const lastClose = closes[closes.length - 1];
+
+    const flatSnap = makeSnapshot({
+      round_id: 'round-smc-p2',
+      position_side: 'FLAT',
+      mark_price: lastClose,
+      flow: 0.28,
+      history,
+    });
+    // Remote Agent MICROFM-V4R2 opens LONG in Discount, then later settles WIN
+    const agentEntrySnap = makeSnapshot({
+      round_id: 'round-smc-p2',
+      position_side: 'LONG',
+      entry_price: lastClose,
+      mark_price: lastClose + 0.5,
+      trade_count: 1,
+      flow: 0.32,
+      history,
+    });
+    const settledSnap = makeSnapshot({
+      round_id: 'round-smc-p2',
+      status: 'WIN',
+      end_reason: 'TARGET_HIT',
+      position_side: 'FLAT',
+      entry_price: null,
+      mark_price: 2510,
+      net_pnl: 4.2,
+      equity: 14.2,
+      trade_count: 1,
+      history,
+    });
+
+    let activeRound = flatSnap;
+    const getActiveRound = vi.fn().mockImplementation(() =>
+      Promise.resolve({ round: activeRound, policy: null }),
+    );
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(flatSnap),
+      getRound: vi.fn().mockImplementation(() => Promise.resolve(activeRound)),
+      getActiveRound,
+      submitAction: vi.fn().mockResolvedValue(agentEntrySnap),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-smc"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    const longBtn = await screen.findByRole('button', { name: /LONG/i });
+    const shortBtn = screen.getByRole('button', { name: /SHORT/i });
+    expect(longBtn).not.toBeDisabled();
+    expect(shortBtn).not.toBeDisabled();
+    expect(document.querySelector('.command-duo')).not.toBeNull();
+
+    // Hovering LONG in Discount shows favorable Pre-Trade R:R Guard without disabling buttons
+    fireEvent.mouseEnter(longBtn);
+    const guardLong = await screen.findByTestId('smc-pretrade-guard');
+    expect(guardLong.getAttribute('data-guard-tone')).toBe('favorable');
+    expect(guardLong.textContent).toContain('EQ');
+    expect(longBtn).not.toBeDisabled();
+
+    // Hovering SHORT in Discount warns counter-trend / unfavorable R:R
+    fireEvent.mouseEnter(shortBtn);
+    expect(screen.getByTestId('smc-pretrade-guard').getAttribute('data-guard-tone')).not.toBe(
+      'favorable',
+    );
+
+    fireEvent.mouseLeave(document.querySelector('.command-duo')!);
+    expect(screen.queryByTestId('smc-pretrade-guard')).toBeNull();
+
+    // Simulate remote Agent entry arriving over live poll/stream (FLAT -> LONG)
+    activeRound = agentEntrySnap;
+    await screen.findByTestId('arena-entry-tag', {}, { timeout: 1500 });
+    expect(screen.queryByTestId('smc-pretrade-guard')).toBeNull();
+
+    // Settle the round and verify SMC EXECUTION GRADE sits strictly between quip and metrics
+    activeRound = settledSnap;
+    const gradeEl = await screen.findByTestId('smc-execution-grade', {}, { timeout: 1500 });
+    expect(gradeEl.getAttribute('data-grade')).toBe('A');
+    expect(gradeEl.textContent).toContain('GRADE A · 教科书狙击');
+
+    const quipEl = document.querySelector('.arena-settle-quip')!;
+    const metricsEl = document.querySelector('.arena-settle-metrics')!;
+    expect(quipEl.compareDocumentPosition(gradeEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(gradeEl.compareDocumentPosition(metricsEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  });
+
+  it('passively warns in 1s COMPRESSION, locks first manual entry against later PYRAMID, and warns lucky WIN is negative-EV variance', async () => {
+    const baseMs = Date.UTC(2026, 11, 26, 12, 10, 0);
+    // 36 bars oscillating within a 2-tick 1s compression range (65.79 - 65.80)
+    const compHistory = Array.from({ length: 36 }, (_, idx) => {
+      const close = idx % 2 === 0 ? 65.79 : 65.8;
+      return {
+        price: close,
+        open: idx % 2 === 0 ? 65.8 : 65.79,
+        high: 65.8,
+        low: 65.78,
+        close,
+        flow: idx % 2 === 0 ? 0.1 : -0.1,
+        volume: 5,
+        timestamp: new Date(baseMs + idx * 1000).toISOString(),
+      };
+    });
+
+    const flatCompSnap = makeSnapshot({
+      round_id: 'round-comp-c',
+      symbol: 'MU-USDT',
+      position_side: 'FLAT',
+      mark_price: 65.79,
+      taker_fee_rate: 0.00015,
+      history: compHistory,
+    });
+    const entryCompSnap = makeSnapshot({
+      round_id: 'round-comp-c',
+      symbol: 'MU-USDT',
+      position_side: 'LONG',
+      entry_price: 65.8,
+      mark_price: 65.8,
+      trade_count: 1,
+      taker_fee_rate: 0.00015,
+      history: compHistory,
+    });
+    const luckyWinSnap = makeSnapshot({
+      round_id: 'round-comp-c',
+      symbol: 'MU-USDT',
+      status: 'WIN',
+      end_reason: 'TIME_UP',
+      position_side: 'FLAT',
+      entry_price: null,
+      mark_price: 65.95,
+      net_pnl: 0.35,
+      equity: 10.35,
+      trade_count: 2,
+      taker_fee_rate: 0.00015,
+      history: compHistory,
+    });
+
+    let liveCompSnap = flatCompSnap;
+    const submitAction = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        liveCompSnap = entryCompSnap;
+        return entryCompSnap;
+      })
+      .mockImplementationOnce(async () => {
+        liveCompSnap = luckyWinSnap;
+        return luckyWinSnap;
+      });
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(flatCompSnap),
+      getRound: vi.fn().mockImplementation(() => Promise.resolve(liveCompSnap)),
+      submitAction,
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-comp"
+        symbol="MU-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    // Passive Pre-Trade R:R Guard renders immediately in COMPRESSION even without button hover
+    const passiveGuard = await screen.findByTestId('smc-pretrade-guard');
+    expect(passiveGuard.textContent).toContain('COMPRESSION');
+    // Chart Playbook HUD shows COMPRESSION · NO EDGE with 0 active steps
+    const hud = screen.getByTestId('smc-playbook-hud');
+    expect(hud.getAttribute('data-active-steps')).toBe('0');
+    expect(hud.textContent).toContain('COMPRESSION · NO EDGE');
+
+    fireEvent.click(screen.getByRole('button', { name: /LONG/i }));
+    await waitFor(() => {
+      expect(submitAction).toHaveBeenCalledWith('round-comp-c', 'LONG', 'tok-comp');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /PYRAMID/i }));
+    await waitFor(() => {
+      expect(submitAction).toHaveBeenCalledWith('round-comp-c', 'OVERDRIVE', 'tok-comp');
+    });
+
+    const gradeEl = await screen.findByTestId('smc-execution-grade');
+    expect(gradeEl.getAttribute('data-grade')).toBe('C');
+    expect(gradeEl.textContent).toContain('GRADE C · 流动性燃料');
+    expect(gradeEl.textContent).toContain('随机波动');
+    expect(gradeEl.textContent).toContain('长期必亏');
+  });
 });
