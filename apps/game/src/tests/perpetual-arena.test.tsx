@@ -809,4 +809,33 @@ describe('PerpetualArena', () => {
     expect(gradeEl.textContent).toContain('随机波动');
     expect(gradeEl.textContent).toContain('长期必亏');
   });
+
+  it('includes BTC-USDT and ZEC-USDT with correct fee groups in fallback market roster', () => {
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn(),
+      getRound: vi.fn(),
+      submitAction: vi.fn(),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken={null}
+        symbol="BTC-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    expect(within(dialog).getAllByRole('row')).toHaveLength(11);
+
+    const btcRow = within(dialog).getByText('BTC-USDT').closest('tr');
+    const zecRow = within(dialog).getByText('ZEC-USDT').closest('tr');
+    expect(btcRow?.textContent).toContain('1.5 bp');
+    expect(btcRow?.textContent).toContain('RT 3 bp');
+    expect(zecRow?.textContent).toContain('2 bp');
+    expect(zecRow?.textContent).toContain('RT 4 bp');
+  });
 });

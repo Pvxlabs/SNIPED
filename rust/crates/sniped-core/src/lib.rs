@@ -32,7 +32,7 @@ pub enum SnipedError {
 
 pub type SnipedResult<T> = Result<T, SnipedError>;
 
-/// The nine SNIPED perpetual symbols tracked by the market engine.
+/// The ten SNIPED perpetual symbols tracked by the market engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Symbol {
@@ -45,16 +45,18 @@ pub enum Symbol {
     TslaUsdt,
     MstrUsdt,
     MuUsdt,
+    ZecUsdt,
 }
 
 impl Symbol {
-    /// All nine symbols subscribed on the Bitget public WebSocket.
-    pub const ALL: [Symbol; 9] = [
+    /// All ten symbols subscribed on the Bitget public WebSocket.
+    pub const ALL: [Symbol; 10] = [
         Symbol::BtcUsdt,
         Symbol::EthUsdt,
         Symbol::SolUsdt,
         Symbol::SuiUsdt,
         Symbol::HypeUsdt,
+        Symbol::ZecUsdt,
         Symbol::NvdaUsdt,
         Symbol::TslaUsdt,
         Symbol::MstrUsdt,
@@ -63,13 +65,15 @@ impl Symbol {
 
     /// Arena markets exposed by `GET /api/v1/arena/markets`.
     ///
-    /// Mirrors Python `SUPPORTED_ARENA_MARKETS` exactly (Bitcoin is tracked by
-    /// the engine for candles but is not part of the arena market list).
-    pub const ARENA_MARKETS: [Symbol; 8] = [
+    /// Mirrors Python `SUPPORTED_ARENA_MARKETS` exactly, with BTC-USDT first in
+    /// the CRYPTO group and ZEC-USDT included in the crypto roster.
+    pub const ARENA_MARKETS: [Symbol; 10] = [
+        Symbol::BtcUsdt,
         Symbol::EthUsdt,
         Symbol::SolUsdt,
         Symbol::SuiUsdt,
         Symbol::HypeUsdt,
+        Symbol::ZecUsdt,
         Symbol::NvdaUsdt,
         Symbol::TslaUsdt,
         Symbol::MstrUsdt,
@@ -88,6 +92,7 @@ impl Symbol {
             Symbol::TslaUsdt => "TSLA-USDT",
             Symbol::MstrUsdt => "MSTR-USDT",
             Symbol::MuUsdt => "MU-USDT",
+            Symbol::ZecUsdt => "ZEC-USDT",
         }
     }
 
@@ -103,6 +108,7 @@ impl Symbol {
             Symbol::TslaUsdt => "TSLAUSDT",
             Symbol::MstrUsdt => "MSTRUSDT",
             Symbol::MuUsdt => "MUUSDT",
+            Symbol::ZecUsdt => "ZECUSDT",
         }
     }
 
@@ -236,7 +242,7 @@ impl FeeGroup {
             Symbol::NvdaUsdt | Symbol::TslaUsdt | Symbol::MstrUsdt | Symbol::MuUsdt => {
                 FeeGroup::C
             }
-            Symbol::SuiUsdt | Symbol::HypeUsdt => FeeGroup::B,
+            Symbol::SuiUsdt | Symbol::HypeUsdt | Symbol::ZecUsdt => FeeGroup::B,
         }
     }
 }
@@ -446,7 +452,7 @@ mod tests {
             assert_eq!(symbol.fee_group().round_trip_fee_bps(), 3.0);
         }
         // Group B (2.0 bps / 4.0 bps round-trip)
-        for symbol in [Symbol::SuiUsdt, Symbol::HypeUsdt] {
+        for symbol in [Symbol::SuiUsdt, Symbol::HypeUsdt, Symbol::ZecUsdt] {
             assert_eq!(symbol.fee_group(), FeeGroup::B);
             assert_eq!(symbol.fee_group().taker_fee_rate(), 0.00020);
             assert_eq!(symbol.fee_group().taker_fee_bps(), 2.0);
@@ -473,14 +479,20 @@ mod tests {
         assert_eq!(Symbol::EthUsdt.category(), MarketCategory::Crypto);
         assert_eq!(Symbol::SuiUsdt.category(), MarketCategory::Crypto);
         assert_eq!(Symbol::HypeUsdt.category(), MarketCategory::Crypto);
-        assert_eq!(Symbol::ARENA_MARKETS.len(), 8);
-        assert!(!Symbol::ARENA_MARKETS.contains(&Symbol::BtcUsdt));
+        assert_eq!(Symbol::ZecUsdt.category(), MarketCategory::Crypto);
+        assert_eq!(Symbol::ALL.len(), 10);
+        assert_eq!(Symbol::ARENA_MARKETS.len(), 10);
+        assert_eq!(Symbol::ARENA_MARKETS[0], Symbol::BtcUsdt);
+        assert!(Symbol::ARENA_MARKETS.contains(&Symbol::BtcUsdt));
+        assert!(Symbol::ARENA_MARKETS.contains(&Symbol::ZecUsdt));
     }
 
     #[test]
     fn symbol_parsing_accepts_normalized_and_bitget_ids() {
         assert_eq!(Symbol::parse_symbol("eth-usdt").unwrap(), Symbol::EthUsdt);
         assert_eq!(Symbol::parse_symbol(" BTCUSDT ").unwrap(), Symbol::BtcUsdt);
+        assert_eq!(Symbol::parse_symbol("zec-usdt").unwrap(), Symbol::ZecUsdt);
+        assert_eq!(Symbol::from_bitget_id("ZECUSDT"), Some(Symbol::ZecUsdt));
         assert_eq!(Symbol::from_bitget_id("MSTRUSDT"), Some(Symbol::MstrUsdt));
         assert!(Symbol::parse_symbol("DOGE-USDT").is_err());
     }

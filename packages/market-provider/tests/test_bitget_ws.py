@@ -113,6 +113,7 @@ def test_bitget_ws_default_universe_and_subscription_channels_include_books1() -
         "SOL-USDT",
         "SUI-USDT",
         "HYPE-USDT",
+        "ZEC-USDT",
         "NVDA-USDT",
         "TSLA-USDT",
         "MSTR-USDT",

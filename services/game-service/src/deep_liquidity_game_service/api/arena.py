@@ -44,10 +44,12 @@ def _get_engine(request: Request) -> PerpetualArenaEngine:
 
 
 SUPPORTED_ARENA_MARKETS: tuple[str, ...] = (
+    "BTC-USDT",
     "ETH-USDT",
     "SOL-USDT",
     "SUI-USDT",
     "HYPE-USDT",
+    "ZEC-USDT",
     "NVDA-USDT",
     "TSLA-USDT",
     "MSTR-USDT",

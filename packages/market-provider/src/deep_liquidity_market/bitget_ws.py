@@ -48,13 +48,14 @@ _HIST_1M_COOLDOWN_SECONDS = 15.0
 _MAX_HIST_1M_LIMIT = 300
 
 # Full default SNIPED perpetual universe:
-# Group A (BTC/ETH/SOL), Group B (SUI/HYPE), Group C RWA (NVDA/TSLA/MSTR/MU).
+# Group A (BTC/ETH/SOL), Group B (SUI/HYPE/ZEC), Group C RWA (NVDA/TSLA/MSTR/MU).
 DEFAULT_BITGET_SYMBOLS: tuple[str, ...] = (
     "BTC-USDT",
     "ETH-USDT",
     "SOL-USDT",
     "SUI-USDT",
     "HYPE-USDT",
+    "ZEC-USDT",
     "NVDA-USDT",
     "TSLA-USDT",
     "MSTR-USDT",

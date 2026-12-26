@@ -370,7 +370,7 @@ async fn arena_http_routes_match_python_contract() {
         request_full(&app, Method::GET, "/api/v1/arena/markets", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let market_list = markets["markets"].as_array().unwrap();
-    assert_eq!(market_list.len(), 8);
+    assert_eq!(market_list.len(), 10);
     let expected_market_keys: Vec<&str> = vec![
         "symbol",
         "category",
@@ -392,7 +392,15 @@ async fn arena_http_routes_match_python_contract() {
         }
         assert_eq!(object.len(), expected_market_keys.len());
     }
-    let eth = &market_list[0];
+    assert_eq!(market_list[0]["symbol"], "BTC-USDT");
+    assert_eq!(market_list[0]["fee_group"], "A");
+    assert_eq!(market_list[0]["taker_fee_bps"], 1.5);
+    assert_eq!(market_list[0]["round_trip_fee_bps"], 3.0);
+
+    let eth = market_list
+        .iter()
+        .find(|m| m["symbol"] == "ETH-USDT")
+        .unwrap();
     assert_eq!(eth["symbol"], "ETH-USDT");
     assert_eq!(eth["fee_group"], "A");
     assert_eq!(eth["taker_fee_bps"], 1.5);
@@ -409,6 +417,14 @@ async fn arena_http_routes_match_python_contract() {
     assert_eq!(nvda["category"], "RWA");
     assert_eq!(nvda["fee_group"], "C");
     assert_eq!(nvda["taker_fee_rate"], 0.000065);
+    let zec = market_list
+        .iter()
+        .find(|m| m["symbol"] == "ZEC-USDT")
+        .unwrap();
+    assert_eq!(zec["category"], "CRYPTO");
+    assert_eq!(zec["fee_group"], "B");
+    assert_eq!(zec["taker_fee_bps"], 2.0);
+    assert_eq!(zec["round_trip_fee_bps"], 4.0);
 
     let (status, _, stats) =
         request_full(&app, Method::GET, "/api/v1/arena/stats", Some(&token), None).await;

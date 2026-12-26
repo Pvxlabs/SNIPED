@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ArenaRoundSnapshot } from '../api/arena-client.ts';
-import { OpenMarketChart } from '../arena/OpenMarketChart.tsx';
+import { fmtPrice, OpenMarketChart } from '../arena/OpenMarketChart.tsx';
 import type { SmcComputationResult } from '../arena/smart-money-concepts.ts';
 import {
   installRecordingCanvasContext,
@@ -99,6 +99,46 @@ describe('OpenMarketChart interactions', () => {
     cleanup();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('formats high-price BTC and mid-price ZEC levels cleanly across chart labels and axis ticks', () => {
+    expect(fmtPrice(104500.25)).toBe('104,500.25');
+    expect(fmtPrice(512.34)).toBe('512.34');
+    expect(fmtPrice(2.3456)).toBe('2.3456');
+    expect(fmtPrice(999.99)).toBe('999.99');
+
+    const base = makeSnapshot(60);
+    const history = Array.from({ length: 60 }, (_, idx) => {
+      const price = 104400 + idx * 2;
+      return {
+        price,
+        open: price - 0.5,
+        high: price + 1.5,
+        low: price - 1.5,
+        close: price,
+        flow: idx % 2 === 0 ? 0.2 : -0.2,
+        volume: 12,
+        timestamp: new Date(Date.UTC(2026, 11, 26, 10, 0, idx)).toISOString(),
+      };
+    });
+    const btcSnapshot = {
+      ...base,
+      symbol: 'BTC-USDT',
+      mark_price: history[history.length - 1].close,
+      history,
+    };
+    render(
+      <OpenMarketChart
+        round={btcSnapshot}
+        laserShot={null}
+        hitCallouts={[]}
+        timeframe="1s"
+      />,
+    );
+    const axis = screen.getByTestId('chart-price-axis');
+    expect(document.querySelector('.om-legend-ohlc')?.textContent).toContain('104,518.00');
+    expect(axis.textContent).toMatch(/104,\d{3}\.\d{2}/);
+    expect(axis.textContent).not.toContain('NaN');
   });
 
   it('zooms with wheel, shows LIVE button, and returns live when clicked', () => {

@@ -10,6 +10,7 @@ import {
   captureSmcEntrySnapshot,
   evaluatePreTradeGuard,
   evaluateSmcPlaybook,
+  fmtSmcPrice,
   gradeRoundSmcExecution,
   inspectSmcAtPoint,
 } from '../arena/smc-playbook.ts';
@@ -823,5 +824,60 @@ describe('SMC 2.0 Phase 2 — evaluatePreTradeGuard & gradeRoundSmcExecution', (
     );
     expect(freshIntactBorder).toBeTruthy();
     expect(mitIntactBorder).toBeTruthy();
+  });
+});
+
+describe('SMC 2.0 Phase 2 — BTC/ZEC price formatting precision', () => {
+  it('formats BTC high prices and ZEC mid prices clearly in SMC hover invalidation levels', () => {
+    expect(fmtSmcPrice(104500.25)).toBe('$104,500.25');
+    expect(fmtSmcPrice(512.34)).toBe('$512.34');
+
+    const btcSmc = makeBaseSmc({
+      sweepPoints: [
+        {
+          id: 'sw-btc-ssl',
+          tag: 'SWEEP',
+          bias: 'bullish',
+          barIndex: 5,
+          price: 104500.25,
+          color: '#c8ff3d',
+        },
+      ],
+    });
+    const btcHit = inspectSmcAtPoint({
+      smcResult: btcSmc,
+      candleIndex: 5,
+      price: 104500.25,
+      priceTolerance: 0.5,
+      indexTolerance: 1.2,
+      lastCandleIndex: 12,
+    });
+    expect(btcHit?.kind).toBe('SWEEP');
+    expect(btcHit?.title).toContain('$104,500.25');
+    expect(btcHit?.invalidation).toContain('$104,500.25');
+
+    const zecSmc = makeBaseSmc({
+      sweepPoints: [
+        {
+          id: 'sw-zec-ssl',
+          tag: 'SWEEP',
+          bias: 'bullish',
+          barIndex: 5,
+          price: 512.34,
+          color: '#c8ff3d',
+        },
+      ],
+    });
+    const zecHit = inspectSmcAtPoint({
+      smcResult: zecSmc,
+      candleIndex: 5,
+      price: 512.34,
+      priceTolerance: 0.2,
+      indexTolerance: 1.2,
+      lastCandleIndex: 12,
+    });
+    expect(zecHit?.kind).toBe('SWEEP');
+    expect(zecHit?.title).toContain('$512.34');
+    expect(zecHit?.invalidation).toContain('$512.34');
   });
 });

@@ -194,7 +194,7 @@ fn backoff_next(current: Duration, max: Duration) -> Duration {
     }
 }
 
-/// Run the WS loop forever: subscribe to all 9 symbols x 3 channels, send a
+/// Run the WS loop forever: subscribe to all 10 symbols x 3 channels, send a
 /// text `ping` every 20s, and reconnect with exponential backoff on failure.
 pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
     let config = engine.config().clone();
@@ -278,11 +278,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subscribe_covers_nine_symbols_and_three_channels() {
+    fn subscribe_covers_ten_symbols_and_three_channels() {
         let payload: serde_json::Value = serde_json::from_str(&subscribe_payload()).unwrap();
         assert_eq!(payload["op"], "subscribe");
         let args = payload["args"].as_array().unwrap();
-        assert_eq!(args.len(), 27);
+        assert_eq!(args.len(), 30);
         for symbol in Symbol::ALL {
             for channel in ["ticker", "books1", "trade"] {
                 assert!(args.iter().any(|arg| {
