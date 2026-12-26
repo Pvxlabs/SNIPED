@@ -403,7 +403,7 @@ describe('PerpetualArena WebSocket/hTTP fallback', () => {
     expect(sockets[0].url).toContain('/api/v1/arena/stream?');
     expect(sockets[0].url).toContain('token=tok-ws');
     expect(sockets[0].url).toContain('symbol=ETH-USDT');
-    expect(sockets[0].url).toContain('round_id=round-ws-1');
+    expect(sockets[0].url).not.toContain('round_id=');
 
     act(() => {
       sockets[0].open();

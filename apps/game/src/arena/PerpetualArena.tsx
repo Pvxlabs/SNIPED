@@ -340,8 +340,17 @@ export function PerpetualArena({
           setArenaError(null);
           setAgentPolicy(res.policy);
           if (res.triggers) setAgentTriggers(res.triggers);
-          if (res.round && res.round.symbol === symbol && res.round.status === 'RUNNING') {
+          const isInitialAttach = roundRef.current === null;
+          if (
+            res.round &&
+            res.round.status === 'RUNNING' &&
+            (isInitialAttach || res.round.symbol === symbol)
+          ) {
+            roundRef.current = res.round;
             setRound(res.round);
+            if (res.round.symbol !== symbol) {
+              onSelectSymbol?.(res.round.symbol);
+            }
           } else {
             void startFreshRound(symbol, marginChoice, leverageChoice);
           }
@@ -401,8 +410,10 @@ export function PerpetualArena({
   // Once the first snapshot frame lands, the 250ms HTTP poll below pauses; if
   // the socket closes/errors (legacy Python backend or offline unit test), it
   // silently falls back to HTTP polling with zero user-visible interruption.
+  const hasRound = Boolean(round?.round_id);
+
   useEffect(() => {
-    if (!accessToken || !round?.round_id) {
+    if (!accessToken || !hasRound) {
       setWsStreamLive(false);
       return;
     }
@@ -416,7 +427,6 @@ export function PerpetualArena({
         realtimeBaseUrl: resolveRealtimeBaseUrl(client.baseUrl),
         accessToken,
         symbol,
-        roundId: round.round_id,
       });
       connection = streamClient.connect({
         onConnectionState: (state) => {
@@ -431,6 +441,9 @@ export function PerpetualArena({
           }
           roundRef.current = snapshot;
           setRound(snapshot);
+          if (snapshot.symbol && snapshot.symbol !== symbol) {
+            onSelectSymbol?.(snapshot.symbol);
+          }
           setArenaError(null);
           setWsStreamLive(true);
         },
@@ -455,7 +468,7 @@ export function PerpetualArena({
       connection?.disconnect();
       setWsStreamLive(false);
     };
-  }, [accessToken, client.baseUrl, detectRemoteFx, round?.round_id, symbol]);
+  }, [accessToken, client.baseUrl, detectRemoteFx, hasRound, symbol]);
 
   // 250ms HTTP fallback polling (automatically paused while WS stream is live).
   useEffect(() => {
