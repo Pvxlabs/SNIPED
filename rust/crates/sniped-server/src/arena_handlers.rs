@@ -26,14 +26,39 @@ pub async fn health() -> Json<HealthResponse> {
     Json(HealthResponse::ok())
 }
 
+fn candle_hi_lo(candles: &[CandleBar], fallback_price: f64) -> (f64, f64) {
+    let hi = candles
+        .iter()
+        .map(|bar| {
+            if bar.high.is_finite() && bar.high > 0.0 {
+                bar.high
+            } else {
+                fallback_price
+            }
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lo = candles
+        .iter()
+        .map(|bar| {
+            if bar.low.is_finite() && bar.low > 0.0 {
+                bar.low
+            } else {
+                fallback_price
+            }
+        })
+        .fold(f64::INFINITY, f64::min);
+    (hi, lo)
+}
+
 fn build_market_meta(engine: &sniped_market::MarketEngine, symbol: Symbol) -> MarketMeta {
     let mut meta = MarketMeta::for_symbol(symbol);
-    let candles = engine.get_recent_candles(symbol, 60);
-    let Some(last) = candles.last() else {
+    let candles_5m = engine.get_recent_candles(symbol, 300);
+    let Some(last) = candles_5m.last() else {
         return meta;
     };
     meta.available = true;
-    let first = candles.first().unwrap_or(last);
+    let candles_60s = &candles_5m[candles_5m.len().saturating_sub(60)..];
+    let first = candles_60s.first().unwrap_or(last);
     let first_open = if first.open.is_finite() && first.open > 0.0 {
         first.open
     } else if first.close.is_finite() && first.close > 0.0 {
@@ -47,28 +72,11 @@ fn build_market_meta(engine: &sniped_market::MarketEngine, symbol: Symbol) -> Ma
         if first_open > 0.0 {
             meta.change_60s_pct = Some(round_to((last_close - first_open) / first_open * 100.0, 3));
         }
-        let hi = candles
-            .iter()
-            .map(|bar| {
-                if bar.high.is_finite() && bar.high > 0.0 {
-                    bar.high
-                } else {
-                    last_close
-                }
-            })
-            .fold(f64::NEG_INFINITY, f64::max);
-        let lo = candles
-            .iter()
-            .map(|bar| {
-                if bar.low.is_finite() && bar.low > 0.0 {
-                    bar.low
-                } else {
-                    last_close
-                }
-            })
-            .fold(f64::INFINITY, f64::min);
-        meta.vol_60s_bps = Some(round_to((hi - lo) / last_close * 10_000.0, 1));
-        let volume_usdt: f64 = candles
+        let (hi_60s, lo_60s) = candle_hi_lo(candles_60s, last_close);
+        meta.vol_60s_bps = Some(round_to((hi_60s - lo_60s) / last_close * 10_000.0, 1));
+        let (hi_5m, lo_5m) = candle_hi_lo(&candles_5m, last_close);
+        meta.vol_5m_bps = Some(round_to((hi_5m - lo_5m) / last_close * 10_000.0, 1));
+        let volume_usdt: f64 = candles_60s
             .iter()
             .map(|bar| {
                 let volume = if bar.volume.is_finite() && bar.volume > 0.0 {

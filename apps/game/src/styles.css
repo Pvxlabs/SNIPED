@@ -3305,6 +3305,7 @@ body,
 }
 
 .arena-mkt-px-cell,
+.arena-mkt-vol-cell,
 .arena-mkt-fee-cell {
   display: inline-flex;
   flex-direction: column;
@@ -3313,6 +3314,7 @@ body,
 }
 
 .arena-mkt-px-cell span,
+.arena-mkt-vol-cell span,
 .arena-mkt-fee-cell span {
   font-size: 10px;
   color: #7c8a91;

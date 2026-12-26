@@ -381,6 +381,7 @@ async fn arena_http_routes_match_python_contract() {
         "mark_price",
         "change_60s_pct",
         "vol_60s_bps",
+        "vol_5m_bps",
         "volume_60s_usdt",
         "available",
     ];
@@ -398,6 +399,9 @@ async fn arena_http_routes_match_python_contract() {
     assert_eq!(eth["round_trip_fee_bps"], 3.0);
     assert_eq!(eth["available"], true);
     assert_eq!(eth["mark_price"], 102.5);
+    let eth_vol_60s = eth["vol_60s_bps"].as_f64().unwrap();
+    let eth_vol_5m = eth["vol_5m_bps"].as_f64().unwrap();
+    assert!(eth_vol_5m >= eth_vol_60s);
     let nvda = market_list
         .iter()
         .find(|m| m["symbol"] == "NVDA-USDT")
@@ -921,4 +925,82 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     let observed: Value = serde_json::from_str(text).unwrap();
     assert!(observed["triggers"].is_object());
     assert!(observed["round"]["history"].as_array().unwrap().len() <= 10);
+}
+
+#[tokio::test]
+async fn arena_markets_computes_5m_and_60s_volatility_from_300s_window() {
+    // Set clock at t = 1240s (1_240_000 ms).
+    let (state, _clock, _arena_clock) = test_state(1_240_000);
+
+    // ETH-USDT: had a wider 5m swing [98.5, 101.5] ~3.5 minutes ago (t=1000..1010s),
+    // then settled into a narrow [100.0, 100.2] range during the last 60s (t=1181..1240s).
+    for (ts_ms, price, size) in [
+        (1_000_000_i64, "98.5", "3"),
+        (1_010_000_i64, "101.5", "4"),
+        (1_175_000_i64, "100.0", "2"),
+        (1_200_000_i64, "100.2", "5"),
+        (1_240_000_i64, "100.0", "1"),
+    ] {
+        state.market.ingest_text(
+            &json!({
+                "arg": {"channel": "trade", "instId": "ETHUSDT"},
+                "data": [{"price": price, "size": size, "side": "buy", "ts": ts_ms.to_string()}]
+            })
+            .to_string(),
+        );
+    }
+
+    // SOL-USDT: moved 2 minutes ago [199.0, 201.0], then stayed completely flat at 200.0 in last 60s.
+    for (ts_ms, price) in [
+        (1_100_000_i64, "199.0"),
+        (1_110_000_i64, "201.0"),
+        (1_170_000_i64, "200.0"),
+        (1_240_000_i64, "200.0"),
+    ] {
+        state.market.ingest_text(
+            &json!({
+                "arg": {"channel": "trade", "instId": "SOLUSDT"},
+                "data": [{"price": price, "size": "1", "side": "buy", "ts": ts_ms.to_string()}]
+            })
+            .to_string(),
+        );
+    }
+
+    let app = build_router(state);
+    let (_user_id, token) = register_and_login(&app).await;
+    let (status, _, body) =
+        request_full(&app, Method::GET, "/api/v1/arena/markets", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let markets = body["markets"].as_array().unwrap();
+
+    let eth = markets.iter().find(|m| m["symbol"] == "ETH-USDT").unwrap();
+    assert_eq!(eth["mark_price"], 100.0);
+    // 60s slice (1181..=1240): hi=100.2, lo=100.0 -> 20.0 bps; only trades at 1200s (5*100.2) + 1240s (1*100.0) = 601.0 USDT
+    assert_eq!(eth["vol_60s_bps"], 20.0);
+    // 5m slice (941..=1240): hi=101.5, lo=98.5 -> 300.0 bps
+    assert_eq!(eth["vol_5m_bps"], 300.0);
+    assert!(eth["vol_5m_bps"].as_f64().unwrap() >= eth["vol_60s_bps"].as_f64().unwrap());
+    assert_eq!(eth["volume_60s_usdt"], 601.0);
+
+    let sol = markets.iter().find(|m| m["symbol"] == "SOL-USDT").unwrap();
+    assert_eq!(sol["mark_price"], 200.0);
+    // Weekend-like quiet 60s window (0.0 bp), while 5m window still shows 100.0 bp amplitude
+    assert_eq!(sol["vol_60s_bps"], 0.0);
+    assert_eq!(sol["vol_5m_bps"], 100.0);
+    assert!(sol["vol_5m_bps"].as_f64().unwrap() > sol["vol_60s_bps"].as_f64().unwrap());
+
+    for market in markets {
+        if market["available"].as_bool() == Some(true) {
+            let v60 = market["vol_60s_bps"].as_f64().unwrap();
+            let v5m = market["vol_5m_bps"].as_f64().unwrap();
+            assert!(
+                v5m >= v60,
+                "expected vol_5m_bps ({v5m}) >= vol_60s_bps ({v60}) for {}",
+                market["symbol"]
+            );
+        } else {
+            assert!(market["vol_60s_bps"].is_null());
+            assert!(market["vol_5m_bps"].is_null());
+        }
+    }
 }

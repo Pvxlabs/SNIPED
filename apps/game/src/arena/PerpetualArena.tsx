@@ -72,6 +72,17 @@ const SKILL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   LOCK: 'LOCK',
 };
 
+const FALLBACK_MARKETS: ArenaMarketSummary[] = [
+  { symbol: 'ETH-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SOL-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SUI-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'HYPE-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'NVDA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'TSLA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MSTR-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+];
+
 function pickSettlementQuip(round: ArenaRoundSnapshot): string {
   const key = `${round.round_id}:${round.round_number}`;
   let h = 2166136261 >>> 0;
@@ -832,33 +843,9 @@ export function PerpetualArena({
   const [markets, setMarkets] = useState<ArenaMarketSummary[]>([]);
   const [marketsLoading, setMarketsLoading] = useState(false);
   const [toolbarRightEl, setToolbarRightEl] = useState<HTMLDivElement | null>(null);
-
-  const FALLBACK_MARKETS: ArenaMarketSummary[] = [
-    { symbol: 'ETH-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'SOL-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'SUI-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'HYPE-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'NVDA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'TSLA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'MSTR-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-    { symbol: 'MU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, volume_60s_usdt: null, available: true },
-  ];
-
-  const loadMarkets = async () => {
-    if (!accessToken) {
-      setMarkets(FALLBACK_MARKETS);
-      return;
-    }
-    setMarketsLoading(true);
-    try {
-      const list = await fetchArenaMarkets(accessToken, client.baseUrl);
-      setMarkets(list.length > 0 ? list : FALLBACK_MARKETS);
-    } catch {
-      setMarkets(FALLBACK_MARKETS);
-    } finally {
-      setMarketsLoading(false);
-    }
-  };
+  const marketsRef = useRef<ArenaMarketSummary[]>(markets);
+  marketsRef.current = markets;
+  const marketsReqSeqRef = useRef(0);
 
   const handleErrorReset = useCallback(() => {
     setArenaError(null);
@@ -899,7 +886,6 @@ export function PerpetualArena({
 
   useEffect(() => {
     if (!marketModalOpen) return;
-    void loadMarkets();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setMarketModalOpen(false);
@@ -909,7 +895,62 @@ export function PerpetualArena({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [marketModalOpen, accessToken]);
+  }, [marketModalOpen]);
+
+  useEffect(() => {
+    if (!marketModalOpen) {
+      setMarketsLoading(false);
+      return;
+    }
+    if (!accessToken) {
+      marketsReqSeqRef.current += 1;
+      setMarketsLoading(false);
+      if (marketsRef.current.length === 0) {
+        setMarkets(FALLBACK_MARKETS);
+      }
+      return;
+    }
+    let cancelled = false;
+    const refreshMarkets = async (silent: boolean) => {
+      const seq = ++marketsReqSeqRef.current;
+      if (!silent && marketsRef.current.length === 0) {
+        setMarketsLoading(true);
+      }
+      try {
+        const list = await fetchArenaMarkets(accessToken, client.baseUrl);
+        if (cancelled || seq !== marketsReqSeqRef.current) {
+          return;
+        }
+        if (list.length > 0) {
+          setMarkets(list);
+        } else if (marketsRef.current.length === 0) {
+          setMarkets(FALLBACK_MARKETS);
+        }
+      } catch {
+        if (cancelled || seq !== marketsReqSeqRef.current) {
+          return;
+        }
+        if (marketsRef.current.length === 0) {
+          setMarkets(FALLBACK_MARKETS);
+        }
+      } finally {
+        if (!cancelled && seq === marketsReqSeqRef.current) {
+          setMarketsLoading(false);
+        }
+      }
+    };
+
+    void refreshMarkets(false);
+    const timer = window.setInterval(() => {
+      void refreshMarkets(true);
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      marketsReqSeqRef.current += 1;
+      window.clearInterval(timer);
+    };
+  }, [marketModalOpen, accessToken, client.baseUrl]);
 
   const handleSelectSymbol = (nextSym: string) => {
     if (isRunning && side !== 'FLAT') return;
@@ -1113,7 +1154,7 @@ export function PerpetualArena({
                         <tr>
                           <th>SYMBOL</th>
                           <th>MARK PRICE</th>
-                          <th>60S VOLATILITY</th>
+                          <th>VOLATILITY</th>
                           <th>60S VOLUME</th>
                           <th>TAKER FEE (1X / RT)</th>
                         </tr>
@@ -1145,9 +1186,14 @@ export function PerpetualArena({
                                 </div>
                               </td>
                               <td>
-                                <strong className={(m.vol_60s_bps ?? 0) >= 12 ? 'txt-hot' : ''}>
-                                  {m.vol_60s_bps !== null ? `${m.vol_60s_bps.toFixed(1)} bp` : '--'}
-                                </strong>
+                                <div className="arena-mkt-fee-cell arena-mkt-vol-cell">
+                                  <strong className={(m.vol_60s_bps ?? 0) >= 12 ? 'txt-hot' : ''}>
+                                    {m.vol_60s_bps !== null ? `${m.vol_60s_bps.toFixed(1)} bp` : '--'}
+                                  </strong>
+                                  {m.vol_5m_bps != null && Number.isFinite(m.vol_5m_bps) && (
+                                    <span>5m {m.vol_5m_bps.toFixed(1)} bp</span>
+                                  )}
+                                </div>
                               </td>
                               <td>
                                 <strong>{fmtCompactVol(m.volume_60s_usdt)}</strong>

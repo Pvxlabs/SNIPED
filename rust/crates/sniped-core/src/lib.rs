@@ -288,7 +288,7 @@ pub struct BboSnapshot {
     pub ts_ms: i64,
 }
 
-/// Market metadata and 60s rolling statistics for `GET /api/v1/arena/markets`.
+/// Market metadata and 60s / 5m rolling statistics for `GET /api/v1/arena/markets`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketMeta {
     pub symbol: String,
@@ -300,6 +300,8 @@ pub struct MarketMeta {
     pub mark_price: Option<f64>,
     pub change_60s_pct: Option<f64>,
     pub vol_60s_bps: Option<f64>,
+    #[serde(default)]
+    pub vol_5m_bps: Option<f64>,
     pub volume_60s_usdt: Option<f64>,
     pub available: bool,
 }
@@ -319,6 +321,7 @@ impl MarketMeta {
             mark_price: None,
             change_60s_pct: None,
             vol_60s_bps: None,
+            vol_5m_bps: None,
             volume_60s_usdt: None,
             available: false,
         }
@@ -502,5 +505,29 @@ mod tests {
         assert!(value.as_object().unwrap().contains_key("bid"));
         assert!(value.get("bid").unwrap().is_null());
         assert_eq!(value.get("ts_ns").unwrap().as_i64(), Some(1_798_243_200_000_000_000));
+    }
+
+    #[test]
+    fn market_meta_defaults_vol_5m_bps_for_backward_compat() {
+        let meta = MarketMeta::for_symbol(Symbol::EthUsdt);
+        assert_eq!(meta.vol_60s_bps, None);
+        assert_eq!(meta.vol_5m_bps, None);
+
+        let legacy_json = serde_json::json!({
+            "symbol": "ETH-USDT",
+            "category": "CRYPTO",
+            "fee_group": "A",
+            "taker_fee_rate": 0.00015,
+            "taker_fee_bps": 1.5,
+            "round_trip_fee_bps": 3.0,
+            "mark_price": 2500.0,
+            "change_60s_pct": 0.12,
+            "vol_60s_bps": 8.1,
+            "volume_60s_usdt": 12500.0,
+            "available": true
+        });
+        let parsed: MarketMeta = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.vol_60s_bps, Some(8.1));
+        assert_eq!(parsed.vol_5m_bps, None);
     }
 }

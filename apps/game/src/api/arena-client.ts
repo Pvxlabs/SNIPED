@@ -362,6 +362,7 @@ export interface ArenaMarketSummary {
   readonly mark_price: number | null;
   readonly change_60s_pct: number | null;
   readonly vol_60s_bps: number | null;
+  readonly vol_5m_bps?: number | null;
   readonly volume_60s_usdt: number | null;
   readonly available: boolean;
 }

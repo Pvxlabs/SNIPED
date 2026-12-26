@@ -1,7 +1,12 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ArenaApiError, type ArenaApiClient, type ArenaRoundSnapshot } from '../api/arena-client.ts';
+import {
+  ArenaApiError,
+  type ArenaApiClient,
+  type ArenaMarketSummary,
+  type ArenaRoundSnapshot,
+} from '../api/arena-client.ts';
 import { PerpetualArena } from '../arena/PerpetualArena.tsx';
 
 function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSnapshot {
@@ -98,6 +103,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
 describe('PerpetualArena', () => {
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -402,5 +408,189 @@ describe('PerpetualArena', () => {
     );
     expect(startRound).not.toHaveBeenCalled();
     expect(getActiveRound.mock.calls.length).toBe(callsAfterLoad);
+  });
+
+  it('displays 60s + 5m dual-window volatility in market modal, silently refreshes every 3s without loading flicker, and clears interval on close', async () => {
+    vi.useFakeTimers();
+    const snap = makeSnapshot();
+    const client = {
+      baseUrl: 'https://sniped.test',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockResolvedValue(snap),
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+
+    const makeMarketsPayload = (
+      ethVol60: number,
+      ethVol5m: number,
+      nvdaVol60: number,
+      nvdaVol5m: number,
+      ethMark = 2500.5,
+    ): { markets: ArenaMarketSummary[] } => ({
+      markets: [
+        {
+          symbol: 'ETH-USDT',
+          category: 'CRYPTO',
+          fee_group: 'A',
+          taker_fee_rate: 0.00015,
+          taker_fee_bps: 1.5,
+          round_trip_fee_bps: 3.0,
+          mark_price: ethMark,
+          change_60s_pct: 0.18,
+          vol_60s_bps: ethVol60,
+          vol_5m_bps: ethVol5m,
+          volume_60s_usdt: 145000,
+          available: true,
+        },
+        {
+          symbol: 'NVDA-USDT',
+          category: 'RWA',
+          fee_group: 'C',
+          taker_fee_rate: 0.000065,
+          taker_fee_bps: 0.65,
+          round_trip_fee_bps: 1.3,
+          mark_price: 138.4,
+          change_60s_pct: 0.0,
+          vol_60s_bps: nvdaVol60,
+          vol_5m_bps: nvdaVol5m,
+          volume_60s_usdt: 12000,
+          available: true,
+        },
+      ],
+    });
+
+    let resolveFirstFetch!: (res: Response) => void;
+    let resolveSecondFetch!: (res: Response) => void;
+    let resolveThirdFetch!: (res: Response) => void;
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFirstFetch = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecondFetch = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveThirdFetch = resolve;
+          }),
+      );
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-markets"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    // Flush initial round bootstrap promise
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Open market selector modal
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    expect(within(dialog).getByText('VOLATILITY')).toBeTruthy();
+    expect(within(dialog).queryByText('60S VOLATILITY')).toBeNull();
+
+    // First open with empty markets list shows loading indicator
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      'https://sniped.test/api/v1/arena/markets',
+      expect.objectContaining({
+        method: 'GET',
+        headers: { Authorization: 'Bearer tok-markets' },
+      }),
+    );
+    expect(dialog.querySelector('.arena-market-loading')?.textContent).toContain(
+      'LOADING MARKET TELEMETRY...',
+    );
+
+    // Resolve initial telemetry: ETH 8.1 / 19.4 bp, NVDA weekend flat 60s 0.0 / 5m 14.2 bp
+    await act(async () => {
+      resolveFirstFetch(
+        new Response(JSON.stringify(makeMarketsPayload(8.1, 19.4, 0.0, 14.2, 2500.5)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(dialog.querySelector('.arena-market-loading')).toBeNull();
+    expect(within(dialog).getByText('8.1 bp').classList.contains('txt-hot')).toBe(false);
+    expect(within(dialog).getByText('5m 19.4 bp')).toBeTruthy();
+    // Weekend quiet 60s (0.0 bp) still clearly displays 5m 14.2 bp sub-line
+    expect(within(dialog).getByText('0.0 bp')).toBeTruthy();
+    expect(within(dialog).getByText('5m 14.2 bp')).toBeTruthy();
+
+    // Advance 3000ms -> triggers silent refresh #2 without loading flicker
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    // Must NOT show loading indicator while silent refresh is in-flight
+    expect(dialog.querySelector('.arena-market-loading')).toBeNull();
+
+    await act(async () => {
+      resolveSecondFetch(
+        new Response(JSON.stringify(makeMarketsPayload(15.3, 32.8, 0.4, 14.6, 2512.75)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(within(dialog).getByText('$2512.75')).toBeTruthy();
+    const hotVol = within(dialog).getByText('15.3 bp');
+    expect(hotVol.classList.contains('txt-hot')).toBe(true);
+    expect(within(dialog).getByText('5m 32.8 bp')).toBeTruthy();
+    expect(within(dialog).getByText('5m 14.6 bp')).toBeTruthy();
+
+    // Advance another 3000ms -> triggers silent refresh #3, then close modal before it resolves
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Close/i }));
+    expect(screen.queryByRole('dialog', { name: /Select Arena Market/i })).toBeNull();
+
+    // Advancing 9000ms while modal is closed must NOT fire any further market fetches
+    await act(async () => {
+      vi.advanceTimersByTime(9000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    // Stale in-flight response resolving after close must be ignored and not overwrite latest state
+    await act(async () => {
+      resolveThirdFetch(
+        new Response(JSON.stringify(makeMarketsPayload(1.1, 2.2, 0.0, 1.0, 1999.0)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const reopened = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    // Reopening with cached markets shows latest valid price ($2512.75, not stale $1999.00) and no loading flicker
+    expect(reopened.querySelector('.arena-market-loading')).toBeNull();
+    expect(within(reopened).getByText('$2512.75')).toBeTruthy();
+    expect(within(reopened).queryByText('$1999.00')).toBeNull();
   });
 });
