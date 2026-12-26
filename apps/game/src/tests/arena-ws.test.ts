@@ -69,7 +69,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
     skills: [
       {
         code: 'OVERDRIVE',
-        name: 'PYRAMID // +50%',
+        name: 'PYRAMID',
         hotkey: '1',
         description: '',
         status: 'READY',
@@ -164,7 +164,7 @@ describe('applyArenaStreamDelta', () => {
         skills: [
           {
             code: 'OVERDRIVE',
-            name: 'PYRAMID // +50%',
+            name: 'PYRAMID',
             hotkey: '1',
             description: '',
             status: 'USED',

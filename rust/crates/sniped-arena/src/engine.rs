@@ -1773,7 +1773,7 @@ fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot>
     vec![
         ArenaSkillSnapshot {
             code: "OVERDRIVE".to_string(),
-            name: "PYRAMID // +50%".to_string(),
+            name: "PYRAMID".to_string(),
             hotkey: "1".to_string(),
             description: "ONCE PER ROUND · ADD 0.5x BASE NOTIONAL AT REAL BBO · TAKER FEE".to_string(),
             status: pyramid_status,
@@ -1781,7 +1781,7 @@ fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot>
         },
         ArenaSkillSnapshot {
             code: "AEGIS".to_string(),
-            name: "TRIM // 50%".to_string(),
+            name: "TRIM".to_string(),
             hotkey: "2".to_string(),
             description: "ONCE PER ROUND · CLOSE 50% AT REAL BBO · SETTLES PNL & TAKER FEE".to_string(),
             status: trim_status,
@@ -1789,7 +1789,7 @@ fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot>
         },
         ArenaSkillSnapshot {
             code: "FLIP".to_string(),
-            name: "FLIP // 1.0x".to_string(),
+            name: "FLIP".to_string(),
             hotkey: "3".to_string(),
             description: "ONCE PER ROUND · CLOSE AT REAL BBO THEN REOPEN 1.0x REVERSE · TAKER FEE".to_string(),
             status: flip_status,
@@ -1797,7 +1797,7 @@ fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot>
         },
         ArenaSkillSnapshot {
             code: "LOCK".to_string(),
-            name: "LOCK // TRAIL".to_string(),
+            name: "LOCK".to_string(),
             hotkey: "4".to_string(),
             description: "ONCE PER ROUND · ARMS ONLY IN PROFIT · 25% TRAILING GIVEBACK AT REAL BBO".to_string(),
             status: lock_status,

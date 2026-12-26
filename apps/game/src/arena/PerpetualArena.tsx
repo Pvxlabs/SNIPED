@@ -66,10 +66,10 @@ const SNIPE_TARGET_MODES: readonly {
 ];
 
 const SKILL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  OVERDRIVE: 'PYRAMID // +50%',
-  AEGIS: 'TRIM // 50%',
-  FLIP: 'FLIP // 1.0x',
-  LOCK: 'LOCK // TRAIL',
+  OVERDRIVE: 'PYRAMID',
+  AEGIS: 'TRIM',
+  FLIP: 'FLIP',
+  LOCK: 'LOCK',
 };
 
 const FALLBACK_MARKETS: ArenaMarketSummary[] = [
@@ -178,6 +178,7 @@ export function PerpetualArena({
   const [marginChoice, setMarginChoice] = useState<1 | 5 | 10>(10);
   const [leverageChoice, setLeverageChoice] = useState<50 | 100 | 200>(100);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [triggeredSkills, setTriggeredSkills] = useState<Readonly<Record<string, number>>>({});
   const [arenaError, setArenaError] = useState<SystemErrorInfo | null>(null);
   const [sfxMuted, setSfxMuted] = useState<boolean>(() => arenaSfx.isMuted());
   const [agentPolicy, setAgentPolicy] = useState<ArenaAgentPolicy | null>(null);
@@ -232,6 +233,72 @@ export function PerpetualArena({
   const settledSfxKeyRef = useRef<string | null>(null);
   const roundRef = useRef<ArenaRoundSnapshot | null>(null);
   roundRef.current = round;
+  const skillStatusRef = useRef<{ roundId: string; statuses: Record<string, string> }>({
+    roundId: '',
+    statuses: {},
+  });
+  const skillPulseTimersRef = useRef<Record<string, number>>({});
+
+  const pulseSkill = useCallback((code: string) => {
+    const now = Date.now();
+    setTriggeredSkills((prev) => ({ ...prev, [code]: now }));
+    const existing = skillPulseTimersRef.current[code];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    skillPulseTimersRef.current[code] = window.setTimeout(() => {
+      delete skillPulseTimersRef.current[code];
+      setTriggeredSkills((prev) => {
+        if (prev[code] !== now) return prev;
+        const next = { ...prev };
+        delete next[code];
+        return next;
+      });
+    }, 1400);
+  }, []);
+
+  useEffect(() => {
+    const current = round;
+    if (!current) {
+      skillStatusRef.current = { roundId: '', statuses: {} };
+      return;
+    }
+    const prev = skillStatusRef.current;
+    const sameRound = prev.roundId === current.round_id;
+    const nextStatuses: Record<string, string> = {};
+    const activated: string[] = [];
+    for (const skill of current.skills ?? []) {
+      nextStatuses[skill.code] = skill.status;
+      if (
+        sameRound &&
+        prev.statuses[skill.code] === 'READY' &&
+        (skill.status === 'USED' || skill.status === 'ACTIVE')
+      ) {
+        activated.push(skill.code);
+      }
+    }
+    skillStatusRef.current = { roundId: current.round_id, statuses: nextStatuses };
+    if (!sameRound) {
+      for (const timer of Object.values(skillPulseTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      skillPulseTimersRef.current = {};
+      setTriggeredSkills({});
+      return;
+    }
+    for (const code of activated) {
+      pulseSkill(code);
+    }
+  }, [pulseSkill, round]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(skillPulseTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      skillPulseTimersRef.current = {};
+    };
+  }, []);
 
   const triggerLaserFx = useCallback((side: 'LONG' | 'SHORT' | 'FLIP') => {
     if (laserTimerRef.current !== null) {
@@ -604,6 +671,14 @@ export function PerpetualArena({
       } else {
         arenaSfx.playSkill(action);
       }
+      if (
+        action === 'OVERDRIVE' ||
+        action === 'AEGIS' ||
+        action === 'FLIP' ||
+        action === 'LOCK'
+      ) {
+        pulseSkill(action);
+      }
       setBusyAction(action);
       setArenaError(null);
       try {
@@ -616,7 +691,7 @@ export function PerpetualArena({
         setBusyAction(null);
       }
     },
-    [accessToken, client, handleApiError, marginChoice, onOpenLogin, pushCallout, triggerLaserFx],
+    [accessToken, client, handleApiError, marginChoice, onOpenLogin, pulseSkill, pushCallout, triggerLaserFx],
   );
 
   const activeTargetSpec =
@@ -1516,14 +1591,16 @@ export function PerpetualArena({
                     : skill.status === 'USED'
                       ? 'EXPENDED'
                       : compactSpec;
+                const isSkillActive =
+                  busyAction === skill.code ||
+                  skill.status === 'ACTIVE' ||
+                  triggeredSkills[skill.code] !== undefined;
                 return (
                   <button
                     key={skill.code}
                     type="button"
                     title={skill.description}
-                    className={`protocol-button${
-                      skill.code === 'LOCK' && fireControl.exitAlert?.recommendLock ? ' is-lock-rec' : ''
-                    }`}
+                    className={`protocol-button${isSkillActive ? ' is-active-skill' : ''}`}
                     data-availability={skill.status}
                     disabled={!clickable}
                     onClick={() => void sendAction(skill.code)}

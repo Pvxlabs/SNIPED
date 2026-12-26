@@ -288,14 +288,14 @@ fn five_stack_magazine_cap_and_50x_overdrive_metadata() {
     let user_id = uuid::Uuid::new_v4();
     let round = engine.start_round(user_id, "ETH-USDT", 10.0, 50, None);
     let overdrive = round.skills.iter().find(|s| s.code == "OVERDRIVE").unwrap();
-    assert_eq!(overdrive.name, "PYRAMID // +50%");
+    assert_eq!(overdrive.name, "PYRAMID");
     assert!(overdrive.description.contains("0.5x BASE NOTIONAL"));
     let aegis = round.skills.iter().find(|s| s.code == "AEGIS").unwrap();
-    assert_eq!(aegis.name, "TRIM // 50%");
+    assert_eq!(aegis.name, "TRIM");
     let flip = round.skills.iter().find(|s| s.code == "FLIP").unwrap();
-    assert_eq!(flip.name, "FLIP // 1.0x");
+    assert_eq!(flip.name, "FLIP");
     let lock = round.skills.iter().find(|s| s.code == "LOCK").unwrap();
-    assert_eq!(lock.name, "LOCK // TRAIL");
+    assert_eq!(lock.name, "LOCK");
 
     let mut round = engine
         .execute_action(

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ArenaApiClient, ArenaCandle, ArenaRoundSnapshot } from '../api/arena-client.ts';
@@ -266,10 +266,10 @@ describe('SNIPED arena upgrades', () => {
   it('renders concise tactical skill titles, hotkey brackets, and compact effect values', async () => {
     const snap = makeSnapshot({
       skills: [
-        { code: 'OVERDRIVE', name: 'PYRAMID // +50%', hotkey: '1', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'AEGIS', name: 'TRIM // 50%', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'FLIP', name: 'FLIP // 1.0x', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
-        { code: 'LOCK', name: 'LOCK // TRAIL', hotkey: '4', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'OVERDRIVE', name: 'PYRAMID', hotkey: '1', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'AEGIS', name: 'TRIM', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'FLIP', name: 'FLIP', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'LOCK', name: 'LOCK', hotkey: '4', description: '', status: 'READY', remaining_seconds: 0 },
       ],
     });
     const client = {
@@ -289,17 +289,93 @@ describe('SNIPED arena upgrades', () => {
     );
 
     const pyramid = await screen.findByRole('button', { name: /PYRAMID/i });
-    expect(pyramid.textContent).toContain('PYRAMID // +50%');
+    expect(pyramid.textContent).toContain('PYRAMID');
+    expect(pyramid.textContent).not.toContain('//');
     expect(pyramid.querySelector('.protocol-hotkey')?.textContent).toBe('[1]');
-    expect(screen.getByRole('button', { name: /TRIM/i }).textContent).toContain('TRIM // 50%');
-    expect(screen.getByRole('button', { name: /FLIP/i }).textContent).toContain('FLIP // 1.0x');
-    expect(screen.getByRole('button', { name: /^LOCK \/\/ TRAIL/ }).textContent).toContain('LOCK // TRAIL');
+    const trim = screen.getByRole('button', { name: /TRIM/i });
+    expect(trim.textContent).toContain('TRIM');
+    expect(trim.textContent).not.toContain('//');
+    const flip = screen.getByRole('button', { name: /FLIP/i });
+    expect(flip.textContent).toContain('FLIP');
+    expect(flip.textContent).not.toContain('//');
+    const lock = screen.getByRole('button', { name: /^LOCK/ });
+    expect(lock.textContent).toContain('LOCK');
+    expect(lock.textContent).not.toContain('//');
+    expect(pyramid).not.toHaveClass('is-active-skill');
+    expect(trim).not.toHaveClass('is-active-skill');
+    expect(flip).not.toHaveClass('is-active-skill');
+    expect(lock).not.toHaveClass('is-active-skill');
     expect(document.body.textContent).toContain('+50% ADD · REAL BBO');
     expect(document.body.textContent).not.toContain('2x UPSIDE');
     expect(document.body.textContent).not.toContain('LIQ IMMUNE');
     expect(document.body.textContent).not.toContain('-65%');
     expect(document.body.textContent).not.toContain('1.2x PIVOT');
     expect(document.body.textContent).not.toContain('0 SLIP');
+  });
+
+  it('highlights a skill card only while triggered or ACTIVE and keeps idle cards dark', async () => {
+    const readySnap = makeSnapshot({
+      skills: [
+        { code: 'OVERDRIVE', name: 'PYRAMID', hotkey: '1', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'AEGIS', name: 'TRIM', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'FLIP', name: 'FLIP', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'LOCK', name: 'LOCK', hotkey: '4', description: '', status: 'READY', remaining_seconds: 0 },
+      ],
+    });
+    const usedSnap = makeSnapshot({
+      skills: [
+        { code: 'OVERDRIVE', name: 'PYRAMID', hotkey: '1', description: '', status: 'USED', remaining_seconds: 0 },
+        { code: 'AEGIS', name: 'TRIM', hotkey: '2', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'FLIP', name: 'FLIP', hotkey: '3', description: '', status: 'READY', remaining_seconds: 0 },
+        { code: 'LOCK', name: 'LOCK', hotkey: '4', description: '', status: 'ACTIVE', remaining_seconds: 12 },
+      ],
+    });
+    let currentSnap = readySnap;
+    let resolveAction!: (snap: ArenaRoundSnapshot) => void;
+    const submitAction = vi.fn().mockImplementation(
+      () =>
+        new Promise<ArenaRoundSnapshot>((resolve) => {
+          resolveAction = resolve;
+        }),
+    );
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(readySnap),
+      getRound: vi.fn().mockImplementation(() => Promise.resolve(currentSnap)),
+      submitAction,
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-test"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    const pyramid = await screen.findByRole('button', { name: /PYRAMID/i });
+    const lock = screen.getByRole('button', { name: /^LOCK/ });
+    expect(pyramid).not.toHaveClass('is-active-skill');
+    expect(lock).not.toHaveClass('is-active-skill');
+
+    fireEvent.click(pyramid);
+    await waitFor(() => {
+      expect(submitAction).toHaveBeenCalledWith('round-upgrade-1', 'OVERDRIVE', 'tok-test');
+    });
+    expect(pyramid).toHaveClass('is-active-skill');
+    expect(lock).not.toHaveClass('is-active-skill');
+
+    currentSnap = usedSnap;
+    await act(async () => {
+      resolveAction(usedSnap);
+    });
+    await waitFor(() => {
+      expect(pyramid).toHaveAttribute('data-availability', 'USED');
+    });
+    expect(pyramid).toHaveClass('is-active-skill');
+    expect(lock).toHaveAttribute('data-availability', 'ACTIVE');
+    expect(lock).toHaveClass('is-active-skill');
   });
 
   it('arms AUTO-BE after safe ROE and auto-closes on pullback to +2%', async () => {

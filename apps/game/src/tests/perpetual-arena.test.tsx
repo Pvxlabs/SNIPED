@@ -46,7 +46,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
     skills: [
       {
         code: 'OVERDRIVE',
-        name: 'PYRAMID // +50%',
+        name: 'PYRAMID',
         hotkey: '1',
         description: 'Once per round add 0.5x base notional at real BBO with taker fee',
         status: 'READY',
@@ -54,7 +54,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
       },
       {
         code: 'AEGIS',
-        name: 'TRIM // 50%',
+        name: 'TRIM',
         hotkey: '2',
         description: 'Once per round close 50% at real BBO, settle PnL and taker fee',
         status: 'READY',
@@ -62,7 +62,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
       },
       {
         code: 'FLIP',
-        name: 'FLIP // 1.0x',
+        name: 'FLIP',
         hotkey: '3',
         description: 'Close at real BBO then reopen 1.0x reverse with taker fees',
         status: 'READY',
@@ -70,7 +70,7 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
       },
       {
         code: 'LOCK',
-        name: 'LOCK // TRAIL',
+        name: 'LOCK',
         hotkey: '4',
         description: 'Only arms in profit, trails peak profit and exits at real BBO',
         status: 'READY',
