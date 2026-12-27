@@ -942,4 +942,81 @@ describe('PerpetualArena', () => {
     expect(within(ethRow!).getByText('--')).toBeTruthy();
     expect(fetchSpy).toHaveBeenCalled();
   });
+
+  it('switches viewed symbol freely while a position is open without closing or restarting existing concurrent symbol rounds', async () => {
+    const ethOpenRound = makeSnapshot({
+      round_id: 'round-eth-live',
+      symbol: 'ETH-USDT',
+      position_side: 'LONG',
+      entry_price: 2500.5,
+      trade_count: 1,
+    });
+    const zecOpenRound = makeSnapshot({
+      round_id: 'round-zec-live',
+      symbol: 'ZEC-USDT',
+      position_side: 'SHORT',
+      entry_price: 510.0,
+      mark_price: 508.5,
+      trade_count: 1,
+    });
+
+    const getActiveRound = vi.fn().mockImplementation((_tok: string, _auto: boolean, sym?: string) => {
+      if (sym === 'ZEC-USDT') {
+        return Promise.resolve({ round: zecOpenRound, policy: null });
+      }
+      return Promise.resolve({ round: ethOpenRound, policy: null });
+    });
+    const startRound = vi.fn();
+    const submitAction = vi.fn();
+    const onSelectSymbol = vi.fn();
+
+    const client = {
+      baseUrl: '',
+      startRound,
+      getRound: vi.fn().mockResolvedValue(ethOpenRound),
+      getActiveRound,
+      submitAction,
+    } as unknown as ArenaApiClient;
+
+    const { rerender } = render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-multi"
+        symbol="ETH-USDT"
+        onSelectSymbol={onSelectSymbol}
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/LONG 100x/i).length).toBeGreaterThan(0);
+    });
+
+    // Open Market Modal while LONG position is active on ETH-USDT — switching is NOT locked!
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    expect(within(dialog).queryByText('CLOSE POSITION TO SWITCH')).toBeNull();
+    fireEvent.click(within(dialog).getByText('ZEC-USDT'));
+
+    expect(onSelectSymbol).toHaveBeenCalledWith('ZEC-USDT');
+    expect(submitAction).not.toHaveBeenCalled();
+
+    rerender(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-multi"
+        symbol="ZEC-USDT"
+        onSelectSymbol={onSelectSymbol}
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getActiveRound).toHaveBeenCalledWith('tok-multi', false, 'ZEC-USDT');
+    });
+    expect((await screen.findAllByText(/SHORT 100x/i)).length).toBeGreaterThan(0);
+    // Attaches directly to ZEC-USDT's running round without starting a new round or closing ETH-USDT!
+    expect(startRound).not.toHaveBeenCalled();
+    expect(submitAction).not.toHaveBeenCalled();
+  });
 });

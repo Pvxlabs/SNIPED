@@ -1164,7 +1164,7 @@ async fn arena_markets_computes_5m_and_60s_volatility_from_300s_window() {
 
 
 #[tokio::test]
-async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
+async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_survive_restart() {
     use sniped_server::persistence::build_persistent_arena_engine;
     use std::time::Duration;
 
@@ -1187,7 +1187,7 @@ async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
 
     let (_user_id, token) = register_and_login(&app1).await;
 
-    // 1. Scoreboard requires auth and starts at $1,000.00 equity with null shadow_fleet
+    // 1. Scoreboard requires auth and starts at $1,000.00 equity with all 10 unified arenas and NO shadow_fleet
     let (status, _, _) =
         request_full(&app1, Method::GET, "/api/v1/arena/scoreboard", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1205,7 +1205,12 @@ async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
     assert_eq!(initial_sb["account_equity_usdt"], 1000.0);
     assert_eq!(initial_sb["cumulative_pnl_usdt"], 0.0);
     assert_eq!(initial_sb["rounds_played"], 0);
-    assert!(initial_sb["shadow_fleet"].is_null());
+    assert!(initial_sb.get("shadow_fleet").is_none());
+    let initial_arenas = initial_sb["arenas"].as_array().unwrap();
+    assert_eq!(initial_arenas.len(), 10);
+    assert!(initial_arenas
+        .iter()
+        .all(|row| row["rounds"] == 0 && row["status"] == "NO-GO" && row["net_pnl_usdt"] == 0.0));
 
     // 2. Tune policy to v3 (must NOT be reset on restart!)
     for thresh in [0.66, 0.73] {
@@ -1226,8 +1231,8 @@ async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
         assert_eq!(status, StatusCode::OK);
     }
 
-    // 3. Open and settle a round on ETH-USDT
-    let (status, _, round) = request_full(
+    // 3. Concurrently run ETH-USDT, ZEC-USDT, and NVDA-USDT via REST & Agent symbol-routed endpoints!
+    let (status, _, eth_round) = request_full(
         &app1,
         Method::POST,
         "/api/v1/arena/rounds",
@@ -1236,100 +1241,137 @@ async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let round_id = round["round_id"].as_str().unwrap();
+    let eth_round_id = eth_round["round_id"].as_str().unwrap().to_string();
 
-    let (status, _, _) = request_full(
+    let (status, _, zec_round) = request_full(
         &app1,
         Method::POST,
-        &format!("/api/v1/arena/rounds/{round_id}/action"),
+        "/api/v1/arena/round/start",
+        Some(&token),
+        Some(json!({"symbol": "ZEC-USDT", "initial_margin": 5, "base_leverage": 50})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let zec_round_id = zec_round["round_id"].as_str().unwrap().to_string();
+    assert_ne!(eth_round_id, zec_round_id);
+
+    // Open LONG on ETH-USDT by symbol and SHORT on ZEC-USDT via agent/act with symbol
+    let (status, _, eth_acted) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/round/action?symbol=ETH-USDT",
         Some(&token),
         Some(json!({"action_type": "LONG"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(eth_acted["round_id"], eth_round_id);
+    assert_eq!(eth_acted["position_side"], "LONG");
 
+    let (status, _, zec_acted) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/agent/act",
+        Some(&token),
+        Some(json!({"action": "SHORT", "symbol": "ZEC-USDT", "actor": "S1 · MICROFM"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(zec_acted["observation"]["round"]["round_id"], zec_round_id);
+    assert_eq!(zec_acted["observation"]["round"]["position_side"], "SHORT");
+
+    // Observing NVDA-USDT with auto_start=true creates an NVDA-USDT round WITHOUT touching ETH or ZEC!
+    let (status, _, nvda_obs) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/observe?symbol=NVDA-USDT&auto_start=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nvda_obs["round"]["symbol"], "NVDA-USDT");
+    assert_eq!(nvda_obs["round"]["status"], "RUNNING");
+
+    // Verify ETH-USDT and ZEC-USDT are BOTH still RUNNING with their open positions intact!
+    let (status, _, active_eth) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/rounds/active?symbol=ETH-USDT",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active_eth["round"]["round_id"], eth_round_id);
+    assert_eq!(active_eth["round"]["position_side"], "LONG");
+
+    let (status, _, active_zec) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/rounds/active?symbol=ZEC-USDT",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active_zec["round"]["round_id"], zec_round_id);
+    assert_eq!(active_zec["round"]["position_side"], "SHORT");
+
+    // Close ETH-USDT and ZEC-USDT to settle both into the unified single ledger
     let (status, _, _) = request_full(
         &app1,
         Method::POST,
-        &format!("/api/v1/arena/rounds/{round_id}/action"),
+        &format!("/api/v1/arena/rounds/{eth_round_id}/action"),
         Some(&token),
         Some(json!({"action_type": "CLOSE"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 4. Mint an Agent API key and push 10-symbol Shadow Fleet via PUT and POST
+    let (status, _, _) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/action",
+        Some(&token),
+        Some(json!({"action": "CLOSE", "symbol": "ZEC-USDT", "actor": "S1 · MICROFM"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Retired shadow-scoreboard endpoint returns 410 Gone (harmless compatibility stub)
     let (status, _, key_resp) = request_full(
         &app1,
         Method::POST,
         "/api/v1/arena/agent/key",
         Some(&token),
-        Some(json!({"label": "P620_SHADOW_FLEET", "ttl_days": 30})),
+        Some(json!({"label": "P620_UNIFIED_AGENT", "ttl_days": 30})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let agent_key = key_resp["api_key"].as_str().unwrap().to_string();
-
-    let ten_symbols: Vec<Value> = [
-        ("BTC-USDT", "A", "GO"),
-        ("ETH-USDT", "A", "GO"),
-        ("SOL-USDT", "A", "NO-GO"),
-        ("SUI-USDT", "B", "NO-GO"),
-        ("HYPE-USDT", "B", "GO"),
-        ("ZEC-USDT", "B", "NO-GO"),
-        ("NVDA-USDT", "C", "GO"),
-        ("TSLA-USDT", "C", "NO-GO"),
-        ("MSTR-USDT", "C", "NO-GO"),
-        ("MU-USDT", "C", "NO-GO"),
-    ]
-    .into_iter()
-    .map(|(sym, fg, st)| {
-        json!({
-            "symbol": sym,
-            "fee_group": fg,
-            "trades": if st == "GO" { 215 } else { 90 },
-            "trading_days": if st == "GO" { 3.2 } else { 1.4 },
-            "win_rate_pct": 58.4,
-            "net_ev_usdt": if st == "GO" { 0.35 } else { -0.05 },
-            "net_ev_bp": if st == "GO" { 3.5 } else { -0.5 },
-            "bootstrap_p05_usdt": if st == "GO" { 0.12 } else { -0.18 },
-            "max_drawdown_pct": 4.5,
-            "total_net_pnl_usdt": if st == "GO" { 75.25 } else { -4.5 },
-            "gates": {"trades_200": st == "GO", "days_3": st == "GO"},
-            "status": st,
-        })
-    })
-    .collect();
-
-    let shadow_body = json!({
-        "updated_at": "2026-12-27T21:45:00Z",
-        "model": "MicroFM-v4r2-P620",
-        "symbols": ten_symbols,
-    });
 
     let (status, _, put_res) = request_full(
         &app1,
         Method::PUT,
         "/api/v1/arena/agent/shadow-scoreboard",
         Some(&agent_key),
-        Some(shadow_body.clone()),
+        Some(json!({"symbols": []})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(put_res["accepted"], true);
-    assert_eq!(put_res["symbol_count"], 10);
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(put_res["accepted"], false);
 
-    // Also verify POST compatibility
     let (status, _, post_res) = request_full(
         &app1,
         Method::POST,
         "/api/v1/arena/agent/shadow-scoreboard",
         Some(&agent_key),
-        Some(shadow_body),
+        Some(json!({"symbols": []})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(post_res["accepted"], true);
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(post_res["accepted"], false);
 
     // Flush & shut down persistence worker, then simulate server restart from disk
     persistence1.shutdown().await;
@@ -1368,23 +1410,32 @@ async fn scoreboard_shadow_fleet_and_async_json_persistence_survive_restart() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(restored_sb["starting_bankroll_usdt"], 1000.0);
-    assert_eq!(restored_sb["rounds_played"], 1);
+    assert_eq!(restored_sb["rounds_played"], 2);
+    assert!(restored_sb.get("shadow_fleet").is_none());
     let cum_pnl = restored_sb["cumulative_pnl_usdt"].as_f64().unwrap();
     let eq = restored_sb["account_equity_usdt"].as_f64().unwrap();
     assert!((eq - (1000.0 + cum_pnl)).abs() < 0.01);
-    assert_eq!(restored_sb["arenas"].as_array().unwrap().len(), 1);
-    assert_eq!(restored_sb["arenas"][0]["symbol"], "ETH-USDT");
-    assert_eq!(restored_sb["trade_history"].as_array().unwrap().len(), 1);
-    assert_eq!(restored_sb["trade_history"][0]["direction"], "LONG");
-    assert_eq!(restored_sb["trade_history"][0]["end_reason"], "MANUAL_CLOSE");
-    assert_eq!(
-        restored_sb["shadow_fleet"]["model"],
-        "MicroFM-v4r2-P620"
-    );
-    assert_eq!(
-        restored_sb["shadow_fleet"]["symbols"].as_array().unwrap().len(),
-        10
-    );
+
+    let arenas = restored_sb["arenas"].as_array().unwrap();
+    assert_eq!(arenas.len(), 10);
+    let sum_arena_pnl: f64 = arenas
+        .iter()
+        .map(|row| row["net_pnl_usdt"].as_f64().unwrap())
+        .sum();
+    assert!((sum_arena_pnl - cum_pnl).abs() < 1e-6);
+
+    let eth_row = arenas.iter().find(|r| r["symbol"] == "ETH-USDT").unwrap();
+    assert_eq!(eth_row["samples"], 1);
+    assert_eq!(eth_row["rounds"], 1);
+    assert_eq!(eth_row["fee_group"], "A");
+    assert_eq!(eth_row["status"], "NO-GO");
+
+    let zec_row = arenas.iter().find(|r| r["symbol"] == "ZEC-USDT").unwrap();
+    assert_eq!(zec_row["samples"], 1);
+    assert_eq!(zec_row["fee_group"], "B");
+    assert_eq!(zec_row["status"], "NO-GO");
+
+    assert_eq!(restored_sb["trade_history"].as_array().unwrap().len(), 2);
 
     persistence2.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);

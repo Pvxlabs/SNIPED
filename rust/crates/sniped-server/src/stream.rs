@@ -11,9 +11,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sniped_arena::{
-    compute_arena_features, policy_patch_from_value, ArenaAgentIndicatorSeries, ArenaEndReason,
-    ArenaEventItem, ArenaMarketDimensions, ArenaPlayerStats, ArenaPositionSide,
-    ArenaRoundSnapshot, ArenaRoundStatus, ArenaSkillSnapshot, ArenaTickPoint,
+    compute_arena_features, normalize_arena_symbol, policy_patch_from_value,
+    ArenaAgentIndicatorSeries, ArenaEndReason, ArenaEventItem, ArenaMarketDimensions,
+    ArenaPlayerStats, ArenaPositionSide, ArenaRoundSnapshot, ArenaRoundStatus, ArenaSkillSnapshot,
+    ArenaTickPoint,
 };
 use uuid::Uuid;
 
@@ -26,6 +27,8 @@ use crate::state::{
 #[derive(Debug, Default, Deserialize)]
 pub struct StreamQuery {
     token: Option<String>,
+    access_token: Option<String>,
+    api_key: Option<String>,
     symbol: Option<String>,
     round_id: Option<String>,
 }
@@ -157,6 +160,8 @@ fn resolve_stream_token(query: &StreamQuery, headers: &HeaderMap) -> Result<Stri
     if let Some(token) = query
         .token
         .as_deref()
+        .or(query.access_token.as_deref())
+        .or(query.api_key.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
@@ -197,7 +202,7 @@ pub async fn arena_stream(
     let symbol = query
         .symbol
         .as_deref()
-        .map(|value| value.trim().to_ascii_uppercase())
+        .map(normalize_arena_symbol)
         .filter(|value| !value.is_empty());
     ws.on_upgrade(move |socket| {
         arena_stream_task(
@@ -243,22 +248,15 @@ async fn arena_stream_task(
     let (mut sender, mut receiver) = socket.split();
 
     let initial = if let Some(round_id) = requested_round_id {
-        state.arena.get_round(user_id, round_id).map_err(|_| "Arena round not found.")
+        state
+            .arena
+            .get_round(user_id, round_id)
+            .map_err(|_| "Arena round not found.")
     } else {
-        match state.arena.get_active_round(user_id, false) {
-            Some(round) => Ok(round),
-            None => {
-                let policy = state.arena.get_policy(user_id);
-                let chosen_symbol = symbol.unwrap_or_else(|| policy.symbol.clone());
-                Ok(state.arena.start_round(
-                    user_id,
-                    &chosen_symbol,
-                    f64::from(policy.initial_margin),
-                    policy.base_leverage,
-                    Some("AGENT".to_string()),
-                ))
-            }
-        }
+        state
+            .arena
+            .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
+            .ok_or("Arena round not found.")
     };
     let initial = match initial {
         Ok(snapshot) => snapshot,
@@ -288,7 +286,7 @@ async fn arena_stream_task(
                 let current = if let Some(round_id) = requested_round_id {
                     state.arena.get_round(user_id, round_id)
                 } else {
-                    match state.arena.get_active_round(user_id, false) {
+                    match state.arena.get_active_round_for_symbol(user_id, symbol.as_deref(), false) {
                         Some(snapshot) => Ok(snapshot),
                         None => continue,
                     }
@@ -320,7 +318,7 @@ async fn arena_stream_task(
                             let snapshot = if let Some(round_id) = requested_round_id {
                                 state.arena.get_round(user_id, round_id).ok()
                             } else {
-                                state.arena.get_active_round(user_id, false)
+                                state.arena.get_active_round_for_symbol(user_id, symbol.as_deref(), false)
                             };
                             if let Some(snapshot) = snapshot {
                                 let frame = SnapshotFrame { kind: "snapshot", round: &snapshot };
@@ -401,6 +399,7 @@ pub struct AgentStreamQuery {
     access_token: Option<String>,
     token: Option<String>,
     api_key: Option<String>,
+    symbol: Option<String>,
 }
 
 fn resolve_agent_stream_token(
@@ -445,7 +444,12 @@ pub async fn agent_stream(
         Ok(principal) => principal,
         Err(_) => return authentication_required(),
     };
-    ws.on_upgrade(move |socket| agent_stream_task(socket, state, principal.user_id))
+    let symbol = query
+        .symbol
+        .as_deref()
+        .map(normalize_arena_symbol)
+        .filter(|value| !value.is_empty());
+    ws.on_upgrade(move |socket| agent_stream_task(socket, state, principal.user_id, symbol))
 }
 
 async fn send_init_frame<S>(
@@ -471,9 +475,17 @@ where
     send_json(sender, &frame).await
 }
 
-async fn agent_stream_task(socket: WebSocket, state: AppState, user_id: Uuid) {
+async fn agent_stream_task(
+    socket: WebSocket,
+    state: AppState,
+    user_id: Uuid,
+    symbol: Option<String>,
+) {
     let (mut sender, mut receiver) = socket.split();
-    let initial = match state.arena.get_active_round(user_id, true) {
+    let initial = match state
+        .arena
+        .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
+    {
         Some(snapshot) => snapshot,
         None => return,
     };
@@ -492,7 +504,12 @@ async fn agent_stream_task(socket: WebSocket, state: AppState, user_id: Uuid) {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let Some(current) = state.arena.get_active_round(user_id, true) else { continue; };
+                let Some(current) = state
+                    .arena
+                    .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
+                else {
+                    continue;
+                };
                 let policy = state.arena.get_policy(user_id);
                 let features = compute_arena_features(&current);
                 if current.round_id != last_round_id {
@@ -554,7 +571,10 @@ async fn agent_stream_task(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 }
                             }
                             "snapshot" => {
-                                if let Some(current) = state.arena.get_active_round(user_id, true) {
+                                if let Some(current) = state
+                                    .arena
+                                    .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
+                                {
                                     last_round_id = current.round_id;
                                     if send_init_frame(&mut sender, &state, user_id, &current, req_id).await.is_err() {
                                         break;
@@ -604,7 +624,7 @@ async fn agent_stream_task(socket: WebSocket, state: AppState, user_id: Uuid) {
                             }
                             "act" => {
                                 let raw_action = incoming.get("action").cloned().unwrap_or(Value::Null);
-                                let payload_value = build_act_payload_value(&incoming);
+                                let payload_value = build_act_payload_value(&incoming, symbol.as_deref());
                                 match parse_agent_act_payload(&payload_value) {
                                     Ok(payload) => {
                                         let action = payload.action.clone();
@@ -707,10 +727,11 @@ async fn agent_stream_task(socket: WebSocket, state: AppState, user_id: Uuid) {
     }
 }
 
-fn build_act_payload_value(incoming: &Value) -> Value {
+fn build_act_payload_value(incoming: &Value, default_symbol: Option<&str>) -> Value {
     let mut object = serde_json::Map::new();
     for key in [
         "action",
+        "symbol",
         "round_id",
         "actor",
         "confidence",
@@ -722,6 +743,11 @@ fn build_act_payload_value(incoming: &Value) -> Value {
             if !value.is_null() {
                 object.insert(key.to_string(), value.clone());
             }
+        }
+    }
+    if !object.contains_key("symbol") {
+        if let Some(sym) = default_symbol {
+            object.insert("symbol".to_string(), Value::String(sym.to_string()));
         }
     }
     Value::Object(object)

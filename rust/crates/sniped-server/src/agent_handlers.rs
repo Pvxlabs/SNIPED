@@ -11,9 +11,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sniped_arena::{
-    compute_arena_features, policy_patch_from_value, ActionOptions, ArenaActionType,
-    ArenaAgentMode, ArenaConditionalTriggers, ArenaError, ArenaPolicyPatch,
-    ArenaRoundAttribution, ArenaRoundSnapshot, ArenaRoundStatus, ShadowFleetScoreboard,
+    compute_arena_features, normalize_arena_symbol, policy_patch_from_value, ActionOptions,
+    ArenaActionType, ArenaAgentMode, ArenaConditionalTriggers, ArenaError, ArenaPolicyPatch,
+    ArenaRoundAttribution, ArenaRoundSnapshot, ArenaRoundStatus,
 };
 use uuid::Uuid;
 
@@ -31,6 +31,7 @@ const MCP_SERVER_VERSION: &str = "1.0.0";
 #[derive(Debug, Clone)]
 pub(crate) struct AgentActPayload {
     pub action: String,
+    pub symbol: Option<String>,
     pub round_id: Option<Uuid>,
     pub actor: String,
     pub confidence: Option<f64>,
@@ -43,6 +44,7 @@ pub(crate) struct AgentActPayload {
 pub struct ObservationQuery {
     auto_start: Option<String>,
     bars_limit: Option<i64>,
+    symbol: Option<String>,
 }
 
 pub async fn get_observation(
@@ -63,9 +65,15 @@ pub async fn get_observation(
         Some(value) if (1..=300).contains(&value) => value as usize,
         Some(_) => return validation_error("bars_limit must be between 1 and 300"),
     };
+    let symbol = query
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let observation = build_observation_value(
         &state,
         principal.user_id,
+        symbol,
         None,
         auto_start,
         bars_limit,
@@ -77,6 +85,7 @@ pub async fn get_observation(
 pub struct DigestQuery {
     recent_limit: Option<i64>,
     auto_start: Option<String>,
+    symbol: Option<String>,
 }
 
 pub async fn get_digest(
@@ -97,7 +106,12 @@ pub async fn get_digest(
         Some(value) if (1..=30).contains(&value) => value as usize,
         Some(_) => return validation_error("recent_limit must be between 1 and 30"),
     };
-    let digest = build_digest_value(&state, principal.user_id, auto_start, recent_limit);
+    let symbol = query
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let digest = build_digest_value(&state, principal.user_id, symbol, auto_start, recent_limit);
     Json(digest).into_response()
 }
 
@@ -232,40 +246,28 @@ pub async fn put_shadow_scoreboard(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ShadowScoreboardQuery>,
-    body: Bytes,
+    _body: Bytes,
 ) -> Response {
-    let principal = match require_agent_or_bearer_principal(
-        &state,
-        &headers,
-        query.api_key.as_deref(),
-    )
-    .await
+    if let Err(response) =
+        require_agent_or_bearer_principal(&state, &headers, query.api_key.as_deref()).await
     {
-        Ok(principal) => principal,
-        Err(response) => return response,
-    };
-    let value: Value = match parse_json_body(&body) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let board = match ShadowFleetScoreboard::parse_and_normalize(&value) {
-        Ok(board) => board,
-        Err(message) => return validation_error(message),
-    };
-    let stored = state.arena.set_shadow_scoreboard(principal.user_id, board);
-    Json(json!({
-        "accepted": true,
-        "updated_at": stored.updated_at,
-        "model": stored.model,
-        "symbol_count": stored.symbols.len(),
-        "shadow_fleet": stored,
-    }))
-    .into_response()
+        return response;
+    }
+    (
+        StatusCode::GONE,
+        Json(json!({
+            "accepted": false,
+            "deprecated": true,
+            "detail": "Offline shadow_fleet dual-ledger has been retired; 4-gate GO/NO-GO admission is computed directly from the unified live Arena ledger.",
+        })),
+    )
+        .into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ActQuery {
     bars_limit: Option<i64>,
+    symbol: Option<String>,
 }
 
 pub async fn post_act(
@@ -287,11 +289,20 @@ pub async fn post_act(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let payload = match parse_agent_act_payload(&value) {
+    let mut payload = match parse_agent_act_payload(&value) {
         Ok(payload) => payload,
         Err(message) => return validation_error(message),
     };
+    if payload.symbol.is_none() {
+        if let Some(raw_sym) = query.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_sym.chars().count() > 24 {
+                return validation_error("symbol must be between 1 and 24 characters");
+            }
+            payload.symbol = Some(normalize_arena_symbol(raw_sym));
+        }
+    }
     let applied_action = payload.action.clone();
+    let target_symbol = payload.symbol.clone();
     let snapshot = match execute_agent_command(&state, principal.user_id, &payload) {
         Ok(snapshot) => snapshot,
         Err(response) => return response,
@@ -299,6 +310,7 @@ pub async fn post_act(
     let observation = build_observation_value(
         &state,
         principal.user_id,
+        target_symbol.as_deref(),
         Some(snapshot),
         false,
         bars_limit,
@@ -438,6 +450,7 @@ pub(crate) fn parse_agent_act_payload(value: &Value) -> Result<AgentActPayload, 
     };
     let allowed = [
         "action",
+        "symbol",
         "round_id",
         "actor",
         "confidence",
@@ -462,6 +475,17 @@ pub(crate) fn parse_agent_act_payload(value: &Value) -> Result<AgentActPayload, 
     ) {
         return Err(format!("Invalid action: {action}"));
     }
+    let symbol = match object.get("symbol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 24 {
+                return Err("symbol must be between 1 and 24 characters".to_string());
+            }
+            Some(normalize_arena_symbol(trimmed))
+        }
+        Some(_) => return Err("symbol must be a string".to_string()),
+    };
     let round_id = match object.get("round_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(
@@ -507,6 +531,7 @@ pub(crate) fn parse_agent_act_payload(value: &Value) -> Result<AgentActPayload, 
     }
     Ok(AgentActPayload {
         action,
+        symbol,
         round_id,
         actor,
         confidence,
@@ -542,8 +567,13 @@ pub(crate) fn execute_agent_command(
             "Agent execution is paused by operator.",
         ));
     }
+    let explicit_symbol = payload.symbol.as_deref();
+    let target_symbol = explicit_symbol.unwrap_or(&policy.symbol);
+
     if payload.action == "NEXT_ROUND" {
-        let current = state.arena.get_active_round(user_id, false);
+        let current = state
+            .arena
+            .get_active_round_for_symbol(user_id, explicit_symbol, false);
         if let Some(round) = current {
             if round.status == ArenaRoundStatus::Running {
                 if round.position_side != sniped_arena::ArenaPositionSide::Flat {
@@ -562,7 +592,7 @@ pub(crate) fn execute_agent_command(
         }
         return Ok(state.arena.start_round(
             user_id,
-            &policy.symbol,
+            target_symbol,
             f64::from(policy.initial_margin),
             policy.base_leverage,
             Some(payload.actor.clone()),
@@ -577,7 +607,7 @@ pub(crate) fn execute_agent_command(
     } else {
         state
             .arena
-            .get_active_round(user_id, true)
+            .get_active_round_for_symbol(user_id, explicit_symbol, true)
             .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Arena round not found."))?
     };
     if payload.action == "HOLD" {
@@ -589,7 +619,7 @@ pub(crate) fn execute_agent_command(
     {
         state.arena.start_round(
             user_id,
-            &policy.symbol,
+            target_symbol,
             f64::from(policy.initial_margin),
             policy.base_leverage,
             Some(payload.actor.clone()),
@@ -619,13 +649,16 @@ pub(crate) fn execute_agent_command(
 pub(crate) fn build_observation_value(
     state: &AppState,
     user_id: Uuid,
+    symbol: Option<&str>,
     snapshot: Option<ArenaRoundSnapshot>,
     auto_start: bool,
     bars_limit: usize,
 ) -> Value {
     let snapshot = match snapshot {
         Some(snapshot) => Some(snapshot),
-        None => state.arena.get_active_round(user_id, auto_start),
+        None => state
+            .arena
+            .get_active_round_for_symbol(user_id, symbol, auto_start),
     };
     let features = snapshot
         .as_ref()
@@ -718,15 +751,20 @@ pub(crate) fn summarize_attributions(items: &[ArenaRoundAttribution]) -> Value {
 pub(crate) fn build_digest_value(
     state: &AppState,
     user_id: Uuid,
+    symbol: Option<&str>,
     auto_start: bool,
     recent_limit: usize,
 ) -> Value {
-    let snapshot = state.arena.get_active_round(user_id, auto_start);
+    let snapshot = state
+        .arena
+        .get_active_round_for_symbol(user_id, symbol, auto_start);
     let features = snapshot
         .as_ref()
         .map(compute_arena_features)
         .and_then(|features| serde_json::to_value(features).ok());
-    let recent = state.arena.get_recent_attributions(user_id, recent_limit);
+    let recent = state
+        .arena
+        .get_recent_attributions_for_symbol(user_id, symbol, recent_limit);
     json!({
         "server_time": sniped_auth::now_iso(),
         "policy": state.arena.get_policy(user_id),
@@ -782,6 +820,7 @@ fn mcp_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "symbol": {"type": "string", "description": "Optional target symbol (e.g. 'ZEC-USDT') for concurrent multi-symbol routing."},
                     "bars_limit": {"type": "integer", "default": 45},
                     "auto_start": {"type": "boolean", "default": true}
                 }
@@ -792,7 +831,10 @@ fn mcp_tools() -> Value {
             "description": "Audit recent settled rounds alongside live microstructure and current triggers.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"recent_limit": {"type": "integer", "default": 12}}
+                "properties": {
+                    "symbol": {"type": "string", "description": "Optional symbol filter for concurrent multi-symbol arena digest."},
+                    "recent_limit": {"type": "integer", "default": 12}
+                }
             }
         },
         {
@@ -802,6 +844,7 @@ fn mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["LONG", "SHORT", "CLOSE", "OVERDRIVE", "AEGIS", "FLIP", "LOCK", "NEXT_ROUND", "HOLD"]},
+                    "symbol": {"type": "string", "description": "Optional target symbol (e.g. 'ZEC-USDT') for concurrent multi-symbol routing."},
                     "actor": {"type": "string", "default": "EXTERNAL AI"},
                     "reason": {"type": "string"},
                     "confidence": {"type": "number"},
@@ -1093,8 +1136,13 @@ fn dispatch_mcp_tool(
                 .get("auto_start")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let symbol = object
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
             let mut out =
-                build_observation_value(state, user_id, None, auto_start, bars_limit);
+                build_observation_value(state, user_id, symbol, None, auto_start, bars_limit);
             if let Some(map) = out.as_object_mut() {
                 map.insert(
                     "triggers".to_string(),
@@ -1110,12 +1158,21 @@ fn dispatch_mcp_tool(
                 .and_then(Value::as_i64)
                 .unwrap_or(12)
                 .clamp(1, 30) as usize;
-            let snapshot = state.arena.get_active_round(user_id, false);
+            let symbol = object
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let snapshot = state
+                .arena
+                .get_active_round_for_symbol(user_id, symbol, false);
             let features = snapshot
                 .as_ref()
                 .map(compute_arena_features)
                 .and_then(|features| serde_json::to_value(features).ok());
-            let recent = state.arena.get_recent_attributions(user_id, recent_limit);
+            let recent = state
+                .arena
+                .get_recent_attributions_for_symbol(user_id, symbol, recent_limit);
             Ok(json!({
                 "server_time": sniped_auth::now_iso(),
                 "policy": state.arena.get_policy(user_id),
@@ -1135,10 +1192,17 @@ fn dispatch_mcp_tool(
                 .or_insert_with(|| json!("EXTERNAL AI"));
             let payload = parse_agent_act_payload(&Value::Object(payload_obj))?;
             let action = payload.action.clone();
+            let target_symbol = payload.symbol.clone();
             let snapshot = execute_agent_command(state, user_id, &payload)
                 .map_err(|_| "agent action failed".to_string())?;
-            let observation =
-                build_observation_value(state, user_id, Some(snapshot), false, 15);
+            let observation = build_observation_value(
+                state,
+                user_id,
+                target_symbol.as_deref(),
+                Some(snapshot),
+                false,
+                15,
+            );
             Ok(json!({
                 "accepted": true,
                 "applied_action": action,

@@ -2663,13 +2663,17 @@
   color: #6e7b83;
 }
 
-.sb-panel-head > div > span.sb-shadow-disambig {
-  margin-top: 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.sb-head-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sb-btn-compact {
+  height: 28px;
+  padding: 0 9px;
   font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: #4f5c64;
 }
 
 .sb-panel-meta {
@@ -2760,10 +2764,47 @@
 
 .sb-clickable-row {
   cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.sb-clickable-row.is-idle td {
+  color: #5d6971;
+}
+
+.sb-clickable-row.is-idle .sb-sym {
+  color: #7d8992;
+  font-weight: 700;
+}
+
+.sb-clickable-row.is-idle .sb-fee-tag {
+  border-color: #1a2228;
+  background: #0c1014;
+  color: #5f6c74;
+}
+
+.sb-clickable-row.is-idle .sb-status-badge.is-nogo {
+  border-color: #1d252c;
+  background: #0d1216;
+  color: #5c6870;
+}
+
+.sb-clickable-row.is-idle:hover td {
+  color: #93a0a8;
 }
 
 .sb-clickable-row.is-selected {
   background: rgba(200, 255, 61, 0.055);
+}
+
+.sb-clickable-row.is-selected .sb-sym {
+  color: #eef3f6;
+}
+
+.sb-sub-wl {
+  display: block;
+  margin-top: 2px;
+  font-size: 9.5px;
+  color: #5f6c74;
 }
 
 .sb-table th.is-num,

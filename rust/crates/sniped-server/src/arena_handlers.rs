@@ -290,10 +290,15 @@ pub async fn get_scoreboard(
     Json(scoreboard).into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct StartRoundQuery {
+    symbol: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StartArenaRoundRequest {
-    symbol: String,
+    symbol: Option<String>,
     initial_margin: i64,
     base_leverage: i64,
 }
@@ -301,7 +306,7 @@ struct StartArenaRoundRequest {
 impl Default for StartArenaRoundRequest {
     fn default() -> Self {
         Self {
-            symbol: "ETH-USDT".to_string(),
+            symbol: None,
             initial_margin: 10,
             base_leverage: 100,
         }
@@ -311,17 +316,26 @@ impl Default for StartArenaRoundRequest {
 pub async fn start_round(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<StartRoundQuery>,
     body: Bytes,
 ) -> Response {
     let principal = match require_principal(&state, &headers, true).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let payload: StartArenaRoundRequest = match parse_json_body(&body) {
-        Ok(payload) => payload,
-        Err(response) => return response,
+    let payload: StartArenaRoundRequest = if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        StartArenaRoundRequest::default()
+    } else {
+        match parse_json_body(&body) {
+            Ok(payload) => payload,
+            Err(response) => return response,
+        }
     };
-    let symbol_len = payload.symbol.chars().count();
+    let symbol = payload
+        .symbol
+        .or(query.symbol)
+        .unwrap_or_else(|| "ETH-USDT".to_string());
+    let symbol_len = symbol.trim().chars().count();
     if !(3..=24).contains(&symbol_len) {
         return validation_error("symbol must be between 3 and 24 characters");
     }
@@ -333,7 +347,7 @@ pub async fn start_round(
     }
     let snapshot = state.arena.start_round(
         principal.user_id,
-        &payload.symbol,
+        &symbol,
         payload.initial_margin as f64,
         payload.base_leverage as u32,
         None,
@@ -351,6 +365,7 @@ struct ActiveRoundResponse {
 #[derive(Debug, Default, Deserialize)]
 pub struct ActiveRoundQuery {
     auto_start: Option<String>,
+    symbol: Option<String>,
 }
 
 pub async fn get_active_round(
@@ -366,7 +381,14 @@ pub async fn get_active_round(
         Ok(value) => value,
         Err(message) => return validation_error(message),
     };
-    let round = state.arena.get_active_round(principal.user_id, auto_start);
+    let symbol = query
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let round = state
+        .arena
+        .get_active_round_for_symbol(principal.user_id, symbol, auto_start);
     let policy = state.arena.get_policy(principal.user_id);
     let triggers = state.arena.get_triggers(principal.user_id);
     Json(ActiveRoundResponse {
@@ -424,6 +446,69 @@ pub async fn submit_action(
         principal.user_id,
         round_id,
         payload.action_type,
+        ActionOptions::default(),
+    ) {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(error) => map_arena_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SymbolActionQuery {
+    symbol: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SymbolArenaActionRequest {
+    action_type: Option<ArenaActionType>,
+    action: Option<ArenaActionType>,
+    symbol: Option<String>,
+    round_id: Option<String>,
+}
+
+pub async fn submit_action_by_symbol(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SymbolActionQuery>,
+    body: Bytes,
+) -> Response {
+    let principal = match require_principal(&state, &headers, true).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let payload: SymbolArenaActionRequest = match parse_json_body(&body) {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let Some(action_type) = payload.action_type.or(payload.action) else {
+        return validation_error("action_type is required");
+    };
+    if let Some(raw_round_id) = payload.round_id.as_deref().filter(|v| !v.trim().is_empty()) {
+        let round_id = match parse_required_uuid(raw_round_id, "round_id") {
+            Ok(round_id) => round_id,
+            Err(response) => return response,
+        };
+        return match state.arena.execute_action(
+            principal.user_id,
+            round_id,
+            action_type,
+            ActionOptions::default(),
+        ) {
+            Ok(snapshot) => Json(snapshot).into_response(),
+            Err(error) => map_arena_error(error),
+        };
+    }
+    let symbol = payload
+        .symbol
+        .as_deref()
+        .or(query.symbol.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match state.arena.execute_action_for_symbol(
+        principal.user_id,
+        symbol,
+        action_type,
         ActionOptions::default(),
     ) {
         Ok(snapshot) => Json(snapshot).into_response(),

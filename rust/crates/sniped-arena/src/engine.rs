@@ -1,9 +1,10 @@
 //! Pure-Rust `PerpetualArenaEngine` mirroring the Python Arena service.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
@@ -37,6 +38,10 @@ impl std::error::Error for ArenaError {}
 
 pub trait ArenaClock: Send + Sync {
     fn now_secs(&self) -> f64;
+
+    fn now_utc_iso(&self) -> String {
+        now_iso()
+    }
 }
 
 #[derive(Debug)]
@@ -88,6 +93,18 @@ impl ManualArenaClock {
 impl ArenaClock for ManualArenaClock {
     fn now_secs(&self) -> f64 {
         *self.secs.lock()
+    }
+
+    fn now_utc_iso(&self) -> String {
+        let secs = *self.secs.lock();
+        if secs.is_finite() && secs >= 946_684_800.0 {
+            let whole = secs.floor() as i64;
+            let nanos = ((secs - (whole as f64)).clamp(0.0, 0.999_999_999) * 1_000_000_000.0) as u32;
+            if let Some(dt) = DateTime::<Utc>::from_timestamp(whole, nanos) {
+                return dt.to_rfc3339_opts(SecondsFormat::AutoSi, false);
+            }
+        }
+        now_iso()
     }
 }
 
@@ -164,7 +181,6 @@ struct UserState {
     attributions: Vec<ArenaRoundAttribution>,
     indicators: Vec<(String, IndicatorBuffer)>,
     triggers: Option<ArenaConditionalTriggers>,
-    shadow_scoreboard: Option<ShadowFleetScoreboard>,
     dirty_generation: u64,
 }
 
@@ -179,12 +195,53 @@ impl UserState {
     }
 }
 
+const MAX_RETAINED_SETTLED_ROUNDS_PER_USER: usize = 128;
+
 #[derive(Debug, Default)]
 struct InnerState {
     rounds: HashMap<Uuid, RoundRecord>,
-    active_round_by_user: HashMap<Uuid, Uuid>,
+    active_rounds_by_user_symbol: HashMap<(Uuid, String), Uuid>,
+    user_active_symbol: HashMap<Uuid, String>,
     users: HashMap<Uuid, UserState>,
-    latest_shadow_scoreboard: Option<ShadowFleetScoreboard>,
+}
+
+impl InnerState {
+    fn active_round_ids_for_user(&self, user_id: Uuid) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = self
+            .active_rounds_by_user_symbol
+            .iter()
+            .filter_map(|((uid, _), round_id)| (*uid == user_id).then_some(*round_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn prune_settled_rounds_for_user(&mut self, user_id: Uuid) {
+        let active_ids: HashSet<Uuid> = self
+            .active_rounds_by_user_symbol
+            .iter()
+            .filter_map(|((uid, _), round_id)| (*uid == user_id).then_some(*round_id))
+            .collect();
+        let mut inactive_settled: Vec<(u32, Uuid)> = self
+            .rounds
+            .iter()
+            .filter_map(|(round_id, rec)| {
+                (rec.user_id == user_id
+                    && rec.status != ArenaRoundStatus::Running
+                    && !active_ids.contains(round_id))
+                .then_some((rec.round_number, *round_id))
+            })
+            .collect();
+        if inactive_settled.len() <= MAX_RETAINED_SETTLED_ROUNDS_PER_USER {
+            return;
+        }
+        inactive_settled.sort_unstable_by_key(|(round_number, _)| *round_number);
+        let remove_count = inactive_settled.len() - MAX_RETAINED_SETTLED_ROUNDS_PER_USER;
+        for (_, round_id) in inactive_settled.into_iter().take(remove_count) {
+            self.rounds.remove(&round_id);
+        }
+    }
 }
 
 /// Shared server-authoritative Arena round engine.
@@ -259,17 +316,51 @@ impl ArenaEngine {
     }
 
     /// Hydrate user states on startup without ever resetting or clobbering tuned policies.
-    pub fn hydrate_persisted_states(
-        &self,
-        states: Vec<PersistedUserArenaState>,
-        explicit_latest_shadow: Option<ShadowFleetScoreboard>,
-    ) {
+    pub fn hydrate_persisted_states(&self, states: Vec<PersistedUserArenaState>) {
         let mut guard = self.state.lock();
-        let mut newest_shadow: Option<(String, ShadowFleetScoreboard)> = None;
         for mut item in states {
             if item.attributions.len() > MAX_STORED_ATTRIBUTIONS {
                 item.attributions.truncate(MAX_STORED_ATTRIBUTIONS);
             }
+            for attr in &mut item.attributions {
+                attr.symbol = normalize_arena_symbol(&attr.symbol);
+            }
+
+            if !item.stats.by_symbol.is_empty() {
+                let mut normalized_map: BTreeMap<String, ArenaSymbolStatsRecord> = BTreeMap::new();
+                for (raw_sym, rec) in std::mem::take(&mut item.stats.by_symbol) {
+                    let sym = normalize_arena_symbol(&raw_sym);
+                    let dst = normalized_map.entry(sym).or_default();
+                    dst.rounds += rec.rounds;
+                    dst.wins += rec.wins;
+                    dst.losses += rec.losses;
+                    dst.net_pnl_usdt = py_round(dst.net_pnl_usdt + rec.net_pnl_usdt, 2);
+                    dst.best_trade_usdt = match (dst.best_trade_usdt, rec.best_trade_usdt) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    dst.worst_trade_usdt = match (dst.worst_trade_usdt, rec.worst_trade_usdt) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    dst.notional_sum_usdt =
+                        py_round(dst.notional_sum_usdt + rec.notional_sum_usdt, 2);
+                    dst.settled_days.extend(rec.settled_days);
+                    dst.peak_equity_usdt = dst.peak_equity_usdt.max(rec.peak_equity_usdt);
+                    dst.max_drawdown_pct = dst.max_drawdown_pct.max(rec.max_drawdown_pct);
+                    dst.recent_pnls.extend(rec.recent_pnls);
+                    if dst.recent_pnls.len() > MAX_SYMBOL_RECENT_PNLS {
+                        let drop_n = dst.recent_pnls.len() - MAX_SYMBOL_RECENT_PNLS;
+                        dst.recent_pnls.drain(0..drop_n);
+                    }
+                }
+                item.stats.by_symbol = normalized_map;
+            }
+
             if item.stats.by_symbol.is_empty() && !item.attributions.is_empty() {
                 for attr in item.attributions.iter().rev() {
                     let entry = item
@@ -277,20 +368,87 @@ impl ArenaEngine {
                         .by_symbol
                         .entry(attr.symbol.clone())
                         .or_default();
-                    let pnl = py_round(attr.net_pnl, 2);
-                    entry.rounds += 1;
-                    if attr.outcome == "WIN" {
-                        entry.wins += 1;
-                    } else {
-                        entry.losses += 1;
+                    apply_settled_to_symbol_stats(
+                        entry,
+                        py_round(attr.net_pnl, 2),
+                        attr.outcome == "WIN",
+                        attr.initial_margin * f64::from(attr.base_leverage),
+                        &attr.settled_at,
+                    );
+                }
+            } else if !item.attributions.is_empty() {
+                // Backfill per-symbol recent_pnls / settled_days / drawdown for pre-upgrade records.
+                let mut by_sym_attrs: BTreeMap<String, Vec<&ArenaRoundAttribution>> =
+                    BTreeMap::new();
+                for attr in item.attributions.iter().rev() {
+                    by_sym_attrs
+                        .entry(attr.symbol.clone())
+                        .or_default()
+                        .push(attr);
+                }
+                for (sym, attrs) in by_sym_attrs {
+                    if let Some(entry) = item.stats.by_symbol.get_mut(&sym) {
+                        let need_pnls = entry.recent_pnls.is_empty();
+                        let need_days = entry.settled_days.is_empty();
+                        let need_notional = entry.notional_sum_usdt <= 0.0;
+                        let need_dd =
+                            entry.peak_equity_usdt <= 0.0 && entry.max_drawdown_pct <= 0.0;
+                        let mut running_cum = 0.0;
+                        let mut running_peak = STARTING_BANKROLL_USDT;
+                        for attr in attrs {
+                            let pnl = py_round(attr.net_pnl, 2);
+                            if need_pnls {
+                                entry.recent_pnls.push(pnl);
+                            }
+                            if need_days {
+                                if let Some(day) = extract_utc_day(&attr.settled_at) {
+                                    entry.settled_days.insert(day);
+                                }
+                            }
+                            if need_notional {
+                                entry.notional_sum_usdt = py_round(
+                                    entry.notional_sum_usdt
+                                        + (attr.initial_margin * f64::from(attr.base_leverage))
+                                            .max(0.0),
+                                    2,
+                                );
+                            }
+                            if need_dd {
+                                running_cum = py_round(running_cum + pnl, 2);
+                                let eq = STARTING_BANKROLL_USDT + running_cum;
+                                running_peak = running_peak.max(eq);
+                                if running_peak > 0.0 && eq < running_peak {
+                                    let dd = py_round(
+                                        ((running_peak - eq) / running_peak) * 100.0,
+                                        2,
+                                    );
+                                    entry.max_drawdown_pct = entry.max_drawdown_pct.max(dd);
+                                }
+                            }
+                        }
+                        if need_dd {
+                            entry.peak_equity_usdt = running_peak;
+                        }
+                        if entry.recent_pnls.len() > MAX_SYMBOL_RECENT_PNLS {
+                            let drop_n = entry.recent_pnls.len() - MAX_SYMBOL_RECENT_PNLS;
+                            entry.recent_pnls.drain(0..drop_n);
+                        }
                     }
-                    entry.net_pnl_usdt = py_round(entry.net_pnl_usdt + pnl, 2);
-                    entry.best_trade_usdt =
-                        Some(entry.best_trade_usdt.map_or(pnl, |best| best.max(pnl)));
-                    entry.worst_trade_usdt =
-                        Some(entry.worst_trade_usdt.map_or(pnl, |worst| worst.min(pnl)));
                 }
             }
+
+            let by_sym_rounds: u32 = item.stats.by_symbol.values().map(|s| s.rounds).sum();
+            if by_sym_rounds > 0 && by_sym_rounds == item.stats.rounds_played {
+                item.stats.cumulative_pnl = py_round(
+                    item.stats
+                        .by_symbol
+                        .values()
+                        .map(|s| s.net_pnl_usdt)
+                        .sum::<f64>(),
+                    2,
+                );
+            }
+
             let max_attr_round = item
                 .attributions
                 .iter()
@@ -303,14 +461,10 @@ impl ArenaEngine {
                 .max(item.stats.rounds_played)
                 .max(max_attr_round);
 
-            if let Some(shadow) = &item.shadow_scoreboard {
-                let candidate_ts = shadow.updated_at.clone();
-                let replace = match &newest_shadow {
-                    None => true,
-                    Some((best_ts, _)) => candidate_ts >= *best_ts,
-                };
-                if replace {
-                    newest_shadow = Some((candidate_ts, shadow.clone()));
+            if let Some(policy) = &item.policy {
+                let sym = normalize_arena_symbol(&policy.symbol);
+                if !sym.is_empty() {
+                    guard.user_active_symbol.entry(item.user_id).or_insert(sym);
                 }
             }
 
@@ -323,12 +477,7 @@ impl ArenaEngine {
             }
             user.stats = item.stats;
             user.attributions = item.attributions;
-            if item.shadow_scoreboard.is_some() {
-                user.shadow_scoreboard = item.shadow_scoreboard;
-            }
         }
-        guard.latest_shadow_scoreboard =
-            explicit_latest_shadow.or_else(|| newest_shadow.map(|(_, board)| board));
     }
 
     pub fn export_users_states(&self, user_ids: &[Uuid]) -> Vec<PersistedUserArenaState> {
@@ -344,7 +493,6 @@ impl ArenaEngine {
                     triggers: user.triggers.clone(),
                     stats: user.stats.clone(),
                     attributions: user.attributions.clone(),
-                    shadow_scoreboard: user.shadow_scoreboard.clone(),
                     updated_at: ts.clone(),
                 })
             })
@@ -364,7 +512,6 @@ impl ArenaEngine {
                     triggers: user.triggers.clone(),
                     stats: user.stats.clone(),
                     attributions: user.attributions.clone(),
-                    shadow_scoreboard: user.shadow_scoreboard.clone(),
                     updated_at: ts.clone(),
                 },
             );
@@ -373,30 +520,39 @@ impl ArenaEngine {
             version: 1,
             updated_at: ts,
             users,
-            latest_shadow_scoreboard: guard.latest_shadow_scoreboard.clone(),
         }
-    }
-
-    pub fn set_shadow_scoreboard(
-        &self,
-        user_id: Uuid,
-        scoreboard: ShadowFleetScoreboard,
-    ) -> ShadowFleetScoreboard {
-        {
-            let mut guard = self.state.lock();
-            let user = guard.users.entry(user_id).or_default();
-            user.shadow_scoreboard = Some(scoreboard.clone());
-            guard.latest_shadow_scoreboard = Some(scoreboard.clone());
-        }
-        self.notify_user_dirty(user_id);
-        scoreboard
     }
 
     pub fn get_scoreboard(&self, user_id: Uuid, history_limit: usize) -> ArenaScoreboardResponse {
         let guard = self.state.lock();
         let user = guard.users.get(&user_id);
         let stats = user.map(|u| &u.stats).cloned().unwrap_or_default();
-        let cumulative_pnl_usdt = py_round(stats.cumulative_pnl, 2);
+
+        let mut symbol_roster: Vec<String> = sniped_core::Symbol::ARENA_MARKETS
+            .iter()
+            .map(|sym| sym.as_str().to_string())
+            .collect();
+        for (extra_sym, rec) in &stats.by_symbol {
+            if rec.rounds > 0 && !symbol_roster.iter().any(|s| s == extra_sym) {
+                symbol_roster.push(extra_sym.clone());
+            }
+        }
+
+        let arenas: Vec<ArenaScoreboardSymbolRow> = symbol_roster
+            .into_iter()
+            .map(|symbol| {
+                let (fee_group_code, _) = resolve_fee_group(&symbol);
+                let record = stats.by_symbol.get(&symbol);
+                build_scoreboard_symbol_row(symbol, fee_group_code, record)
+            })
+            .collect();
+
+        let by_sym_rounds: u32 = arenas.iter().map(|row| row.rounds).sum();
+        let cumulative_pnl_usdt = if by_sym_rounds == stats.rounds_played {
+            py_round(arenas.iter().map(|row| row.net_pnl_usdt).sum::<f64>(), 2)
+        } else {
+            py_round(stats.cumulative_pnl, 2)
+        };
         let account_equity_usdt = py_round(STARTING_BANKROLL_USDT + cumulative_pnl_usdt, 2);
         let roi_pct = py_round((cumulative_pnl_usdt / STARTING_BANKROLL_USDT) * 100.0, 2);
         let win_rate_pct = if stats.rounds_played > 0 {
@@ -407,39 +563,6 @@ impl ArenaEngine {
         } else {
             0.0
         };
-
-        let mut arenas: Vec<ArenaScoreboardSymbolRow> = stats
-            .by_symbol
-            .iter()
-            .filter(|(_, record)| record.rounds > 0)
-            .map(|(symbol, record)| {
-                let sym_wr = py_round(
-                    (f64::from(record.wins) / f64::from(record.rounds)) * 100.0,
-                    1,
-                );
-                let net = py_round(record.net_pnl_usdt, 2);
-                let avg = py_round(record.net_pnl_usdt / f64::from(record.rounds), 2);
-                ArenaScoreboardSymbolRow {
-                    symbol: symbol.clone(),
-                    rounds: record.rounds,
-                    wins: record.wins,
-                    losses: record.losses,
-                    win_rate_pct: sym_wr,
-                    net_pnl_usdt: net,
-                    avg_pnl_usdt: avg,
-                    best_trade_usdt: py_round(record.best_trade_usdt.unwrap_or(0.0), 2),
-                    worst_trade_usdt: py_round(record.worst_trade_usdt.unwrap_or(0.0), 2),
-                }
-            })
-            .collect();
-        arenas.sort_by(|left, right| {
-            right
-                .net_pnl_usdt
-                .partial_cmp(&left.net_pnl_usdt)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| right.rounds.cmp(&left.rounds))
-                .then_with(|| left.symbol.cmp(&right.symbol))
-        });
 
         let limit = history_limit.clamp(1, MAX_STORED_ATTRIBUTIONS);
         let trade_history = user
@@ -464,10 +587,6 @@ impl ArenaEngine {
             })
             .unwrap_or_default();
 
-        let shadow_fleet = user
-            .and_then(|u| u.shadow_scoreboard.clone())
-            .or_else(|| guard.latest_shadow_scoreboard.clone());
-
         ArenaScoreboardResponse {
             starting_bankroll_usdt: STARTING_BANKROLL_USDT,
             account_equity_usdt,
@@ -480,7 +599,6 @@ impl ArenaEngine {
             win_streak: stats.win_streak,
             arenas,
             trade_history,
-            shadow_fleet,
         }
     }
 
@@ -503,7 +621,7 @@ impl ArenaEngine {
         base_leverage: u32,
         actor: Option<String>,
     ) -> ArenaRoundSnapshot {
-        let normalized_symbol = symbol.trim().to_ascii_uppercase();
+        let normalized_symbol = normalize_arena_symbol(symbol);
         let margin = if [1.0, 5.0, 10.0].contains(&initial_margin) {
             initial_margin
         } else {
@@ -533,7 +651,7 @@ impl ArenaEngine {
             }
         }
         let now_mono = self.clock.now_secs();
-        let now_text = now_iso();
+        let now_text = self.clock.now_utc_iso();
         if history.is_empty() {
             history.push(ArenaTickPoint {
                 price,
@@ -571,9 +689,9 @@ impl ArenaEngine {
         let mut guard = self.state.lock();
         let InnerState {
             rounds,
-            active_round_by_user,
+            active_rounds_by_user_symbol,
+            user_active_symbol,
             users,
-            ..
         } = &mut *guard;
         let user = users.entry(user_id).or_default();
         let policy_version = user.policy().policy_version;
@@ -627,7 +745,10 @@ impl ArenaEngine {
             last_tick_sec: Some(now_mono as i64),
             mfe_roe_pct: 0.0,
             mae_roe_pct: 0.0,
-            last_actor: actor.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| "HUMAN".to_string()),
+            last_actor: actor
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "HUMAN".to_string()),
             policy_version_at_entry: policy_version,
             events: Vec::new(),
             settled_in_stats: false,
@@ -648,7 +769,9 @@ impl ArenaEngine {
         let round_id = record.round_id;
         let snapshot = build_snapshot(&record, user, now_mono);
         rounds.insert(round_id, record);
-        active_round_by_user.insert(user_id, round_id);
+        active_rounds_by_user_symbol.insert((user_id, normalized_symbol.clone()), round_id);
+        user_active_symbol.insert(user_id, normalized_symbol);
+        guard.prune_settled_rounds_for_user(user_id);
         snapshot
     }
 
@@ -656,6 +779,7 @@ impl ArenaEngine {
         let (snapshot, settled_dirty) = {
             let mut guard = self.state.lock();
             let now_mono = self.clock.now_secs();
+            let now_utc = self.clock.now_utc_iso();
             let InnerState { rounds, users, .. } = &mut *guard;
             let user = users.entry(user_id).or_default();
             let prev_dirty = user.dirty_generation;
@@ -664,7 +788,7 @@ impl ArenaEngine {
                 .filter(|record| record.user_id == user_id)
                 .ok_or(ArenaError::RoundNotFound)?;
             if record.status == ArenaRoundStatus::Running {
-                tick_locked(record, user, self.market.as_ref(), now_mono);
+                tick_locked(record, user, self.market.as_ref(), now_mono, &now_utc);
             }
             let snapshot = build_snapshot(record, user, now_mono);
             let settled_dirty = user.dirty_generation != prev_dirty;
@@ -677,24 +801,41 @@ impl ArenaEngine {
     }
 
     pub fn get_active_round(&self, user_id: Uuid, auto_create: bool) -> Option<ArenaRoundSnapshot> {
+        self.get_active_round_for_symbol(user_id, None, auto_create)
+    }
+
+    pub fn get_active_round_for_symbol(
+        &self,
+        user_id: Uuid,
+        symbol: Option<&str>,
+        auto_create: bool,
+    ) -> Option<ArenaRoundSnapshot> {
+        let requested_symbol = symbol
+            .map(normalize_arena_symbol)
+            .filter(|sym| !sym.is_empty());
         let mut settled_dirty = false;
         let active_snapshot = {
             let mut guard = self.state.lock();
             let now_mono = self.clock.now_secs();
+            let now_utc = self.clock.now_utc_iso();
+            let target_symbol = requested_symbol
+                .clone()
+                .or_else(|| guard.user_active_symbol.get(&user_id).cloned());
             let InnerState {
                 rounds,
-                active_round_by_user,
+                active_rounds_by_user_symbol,
                 users,
                 ..
             } = &mut *guard;
-            let active_id = active_round_by_user.get(&user_id).copied();
+            let active_id = target_symbol
+                .and_then(|sym| active_rounds_by_user_symbol.get(&(user_id, sym)).copied());
             if let Some(round_id) = active_id {
                 if rounds.contains_key(&round_id) {
                     let user = users.entry(user_id).or_default();
                     let prev_dirty = user.dirty_generation;
                     let record = rounds.get_mut(&round_id)?;
                     if record.status == ArenaRoundStatus::Running {
-                        tick_locked(record, user, self.market.as_ref(), now_mono);
+                        tick_locked(record, user, self.market.as_ref(), now_mono, &now_utc);
                     }
                     let snap = build_snapshot(record, user, now_mono);
                     settled_dirty = user.dirty_generation != prev_dirty;
@@ -714,9 +855,10 @@ impl ArenaEngine {
         }
         if auto_create {
             let policy = self.get_policy(user_id);
+            let chosen_symbol = requested_symbol.unwrap_or_else(|| policy.symbol.clone());
             return Some(self.start_round(
                 user_id,
-                &policy.symbol,
+                &chosen_symbol,
                 f64::from(policy.initial_margin),
                 policy.base_leverage,
                 Some("AGENT".to_string()),
@@ -741,12 +883,8 @@ impl ArenaEngine {
         patch.validate().map_err(ArenaError::InvalidValue)?;
         let merged = {
             let mut guard = self.state.lock();
-            let InnerState {
-                rounds,
-                active_round_by_user,
-                users,
-                ..
-            } = &mut *guard;
+            let active_ids = guard.active_round_ids_for_user(user_id);
+            let InnerState { rounds, users, .. } = &mut *guard;
             let user = users.entry(user_id).or_default();
             let current = user.policy().clone();
             let bump =
@@ -763,26 +901,23 @@ impl ArenaEngine {
             apply_policy_patch(&mut merged, &patch);
             merged.policy_version = next_version;
             user.policy = Some(merged.clone());
-            if let Some(active_id) = active_round_by_user.get(&user_id).copied() {
+            let parts = patch.summary_parts();
+            let summary = if parts.is_empty() {
+                format!("MODE={}", merged.mode.as_str())
+            } else {
+                parts.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            };
+            let note_suffix = reason
+                .filter(|value| !value.is_empty())
+                .map(|value| format!(" · {}", truncate_chars(value, 120)))
+                .unwrap_or_default();
+            let msg = format!(
+                "[{actor}] POLICY v{} -> {summary}{note_suffix}",
+                merged.policy_version
+            );
+            for active_id in active_ids {
                 if let Some(record) = rounds.get_mut(&active_id) {
-                    let parts = patch.summary_parts();
-                    let summary = if parts.is_empty() {
-                        format!("MODE={}", merged.mode.as_str())
-                    } else {
-                        parts.into_iter().take(5).collect::<Vec<_>>().join(", ")
-                    };
-                    let note_suffix = reason
-                        .filter(|value| !value.is_empty())
-                        .map(|value| format!(" · {}", truncate_chars(value, 120)))
-                        .unwrap_or_default();
-                    append_event(
-                        record,
-                        &format!(
-                            "[{actor}] POLICY v{} -> {summary}{note_suffix}",
-                            merged.policy_version
-                        ),
-                        "warning",
-                    );
+                    append_event(record, &msg, "warning");
                 }
             }
             merged
@@ -805,12 +940,8 @@ impl ArenaEngine {
         triggers.validate().map_err(ArenaError::InvalidValue)?;
         let stored = {
             let mut guard = self.state.lock();
-            let InnerState {
-                rounds,
-                active_round_by_user,
-                users,
-                ..
-            } = &mut *guard;
+            let active_ids = guard.active_round_ids_for_user(user_id);
+            let InnerState { rounds, users, .. } = &mut *guard;
             let user = users.entry(user_id).or_default();
             let previous = user.triggers().clone();
             let next_version = previous.version + 1;
@@ -837,22 +968,19 @@ impl ArenaEngine {
                 last_fired_at: previous.last_fired_at.clone(),
             };
             user.triggers = Some(stored.clone());
-            if let Some(active_id) = active_round_by_user.get(&user_id).copied() {
+            let state_label = if stored.enabled { "ARMED" } else { "DISARMED" };
+            let note_suffix = if stored.note.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", truncate_chars(&stored.note, 90))
+            };
+            let msg = format!(
+                "[{}] TRIGGERS v{} {state_label}{note_suffix}",
+                stored.actor, stored.version
+            );
+            for active_id in active_ids {
                 if let Some(record) = rounds.get_mut(&active_id) {
-                    let state_label = if stored.enabled { "ARMED" } else { "DISARMED" };
-                    let note_suffix = if stored.note.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", truncate_chars(&stored.note, 90))
-                    };
-                    append_event(
-                        record,
-                        &format!(
-                            "[{}] TRIGGERS v{} {state_label}{note_suffix}",
-                            stored.actor, stored.version
-                        ),
-                        "warning",
-                    );
+                    append_event(record, &msg, "warning");
                 }
             }
             stored
@@ -864,12 +992,8 @@ impl ArenaEngine {
     pub fn clear_triggers(&self, user_id: Uuid, actor: &str) -> ArenaConditionalTriggers {
         let cleared = {
             let mut guard = self.state.lock();
-            let InnerState {
-                rounds,
-                active_round_by_user,
-                users,
-                ..
-            } = &mut *guard;
+            let active_ids = guard.active_round_ids_for_user(user_id);
+            let InnerState { rounds, users, .. } = &mut *guard;
             let user = users.entry(user_id).or_default();
             let previous = user.triggers().clone();
             let cleared = ArenaConditionalTriggers {
@@ -881,13 +1005,10 @@ impl ArenaEngine {
                 ..ArenaConditionalTriggers::default()
             };
             user.triggers = Some(cleared.clone());
-            if let Some(active_id) = active_round_by_user.get(&user_id).copied() {
+            let msg = format!("[{actor}] CONDITIONAL TRIGGERS CLEARED");
+            for active_id in active_ids {
                 if let Some(record) = rounds.get_mut(&active_id) {
-                    append_event(
-                        record,
-                        &format!("[{actor}] CONDITIONAL TRIGGERS CLEARED"),
-                        "info",
-                    );
+                    append_event(record, &msg, "info");
                 }
             }
             cleared
@@ -901,12 +1022,28 @@ impl ArenaEngine {
         user_id: Uuid,
         limit: usize,
     ) -> Vec<ArenaRoundAttribution> {
+        self.get_recent_attributions_for_symbol(user_id, None, limit)
+    }
+
+    pub fn get_recent_attributions_for_symbol(
+        &self,
+        user_id: Uuid,
+        symbol: Option<&str>,
+        limit: usize,
+    ) -> Vec<ArenaRoundAttribution> {
+        let target_symbol = symbol
+            .map(normalize_arena_symbol)
+            .filter(|sym| !sym.is_empty());
         let guard = self.state.lock();
         let Some(user) = guard.users.get(&user_id) else {
             return Vec::new();
         };
         user.attributions
             .iter()
+            .filter(|attr| match target_symbol.as_deref() {
+                Some(sym) => attr.symbol == sym,
+                None => true,
+            })
             .take(limit.max(1))
             .cloned()
             .collect()
@@ -921,7 +1058,7 @@ impl ArenaEngine {
         timestamp: Option<String>,
     ) -> Vec<ArenaAgentIndicatorSeries> {
         let now_mono = self.clock.now_secs();
-        let ts_iso = timestamp.unwrap_or_else(now_iso);
+        let ts_iso = timestamp.unwrap_or_else(|| self.clock.now_utc_iso());
         let trimmed_actor = actor.trim();
         let clean_actor = if trimmed_actor.is_empty() {
             "CUSTOM AGENT".to_string()
@@ -931,12 +1068,13 @@ impl ArenaEngine {
         let mut guard = self.state.lock();
         let InnerState {
             rounds,
-            active_round_by_user,
+            active_rounds_by_user_symbol,
+            user_active_symbol,
             users,
-            ..
         } = &mut *guard;
-        let reference_price = active_round_by_user
+        let reference_price = user_active_symbol
             .get(&user_id)
+            .and_then(|sym| active_rounds_by_user_symbol.get(&(user_id, sym.clone())))
             .and_then(|round_id| rounds.get(round_id))
             .map(|record| record.last_price)
             .unwrap_or(0.0);
@@ -1034,6 +1172,29 @@ impl ArenaEngine {
         build_agent_indicators_locked(&mut user.indicators, now_mono)
     }
 
+    pub fn execute_action_for_symbol(
+        &self,
+        user_id: Uuid,
+        symbol: Option<&str>,
+        action_type: ArenaActionType,
+        options: ActionOptions,
+    ) -> Result<ArenaRoundSnapshot, ArenaError> {
+        let round_id = {
+            let guard = self.state.lock();
+            let target_symbol = symbol
+                .map(normalize_arena_symbol)
+                .filter(|sym| !sym.is_empty())
+                .or_else(|| guard.user_active_symbol.get(&user_id).cloned())
+                .ok_or(ArenaError::RoundNotFound)?;
+            guard
+                .active_rounds_by_user_symbol
+                .get(&(user_id, target_symbol))
+                .copied()
+                .ok_or(ArenaError::RoundNotFound)?
+        };
+        self.execute_action(user_id, round_id, action_type, options)
+    }
+
     pub fn execute_action(
         &self,
         user_id: Uuid,
@@ -1043,6 +1204,7 @@ impl ArenaEngine {
     ) -> Result<ArenaRoundSnapshot, ArenaError> {
         let mut guard = self.state.lock();
         let now_mono = self.clock.now_secs();
+        let now_utc = self.clock.now_utc_iso();
         let InnerState { rounds, users, .. } = &mut *guard;
         let user = users.entry(user_id).or_default();
         let prev_dirty = user.dirty_generation;
@@ -1061,7 +1223,7 @@ impl ArenaEngine {
             .filter(|record| record.user_id == user_id)
             .ok_or(ArenaError::RoundNotFound)?;
         if record.status == ArenaRoundStatus::Running {
-            tick_locked(record, user, self.market.as_ref(), now_mono);
+            tick_locked(record, user, self.market.as_ref(), now_mono, &now_utc);
         }
         if record.status != ArenaRoundStatus::Running {
             let settled_dirty = user.dirty_generation != prev_dirty;
@@ -1197,6 +1359,7 @@ impl ArenaEngine {
                             hold_seconds: py_round(record.hold_elapsed_seconds, 1),
                             actor: record.last_actor.clone(),
                             policy_version: record.policy_version_at_entry,
+                            settled_at: now_utc.clone(),
                         },
                     );
                     record_settled_stats_locked(
@@ -1205,6 +1368,8 @@ impl ArenaEngine {
                         realized_net,
                         record.fees_paid,
                         is_win,
+                        pre_margin * f64::from(pre_lev),
+                        &now_utc,
                     );
                     record.round_number += 1;
                     user.stats.rounds_started = user.stats.rounds_started.max(record.round_number);
@@ -1350,7 +1515,7 @@ impl ArenaEngine {
                 }
             }
         }
-        evaluate_settlement(record, user, now_mono);
+        evaluate_settlement(record, user, now_mono, &now_utc);
         let snapshot = build_snapshot(record, user, now_mono);
         let settled_dirty = user.dirty_generation != prev_dirty;
         drop(guard);
@@ -1369,7 +1534,7 @@ fn apply_policy_patch(policy: &mut ArenaAgentPolicy, patch: &ArenaPolicyPatch) {
         policy.paused = value;
     }
     if let Some(value) = patch.symbol.as_ref() {
-        policy.symbol = value.trim().to_ascii_uppercase();
+        policy.symbol = normalize_arena_symbol(value);
     }
     if let Some(value) = patch.initial_margin {
         policy.initial_margin = value;
@@ -1429,26 +1594,13 @@ fn to_stats(stats: &PersistedPlayerStats) -> ArenaPlayerStats {
     }
 }
 
-fn record_settled_stats_locked(
-    user: &mut UserState,
-    symbol: &str,
-    net_pnl: f64,
-    fees_paid: f64,
+fn apply_settled_to_symbol_stats(
+    sym_stats: &mut ArenaSymbolStatsRecord,
+    rounded_pnl: f64,
     is_win: bool,
+    base_notional_usdt: f64,
+    settled_at: &str,
 ) {
-    user.stats.rounds_played += 1;
-    user.stats.cumulative_pnl = py_round(user.stats.cumulative_pnl + net_pnl, 2);
-    user.stats.cumulative_fees = py_round(user.stats.cumulative_fees + fees_paid, 2);
-    if is_win {
-        user.stats.wins += 1;
-        user.stats.win_streak += 1;
-    } else {
-        user.stats.losses += 1;
-        user.stats.win_streak = 0;
-    }
-
-    let rounded_pnl = py_round(net_pnl, 2);
-    let sym_stats = user.stats.by_symbol.entry(symbol.to_string()).or_default();
     sym_stats.rounds += 1;
     if is_win {
         sym_stats.wins += 1;
@@ -1466,6 +1618,168 @@ fn record_settled_stats_locked(
             .worst_trade_usdt
             .map_or(rounded_pnl, |worst| worst.min(rounded_pnl)),
     );
+    sym_stats.notional_sum_usdt = py_round(
+        sym_stats.notional_sum_usdt + base_notional_usdt.max(0.0),
+        2,
+    );
+    if let Some(day) = extract_utc_day(settled_at) {
+        sym_stats.settled_days.insert(day);
+    }
+
+    let prev_peak = if sym_stats.peak_equity_usdt > 0.0 {
+        sym_stats.peak_equity_usdt
+    } else {
+        STARTING_BANKROLL_USDT
+    };
+    let sym_equity = STARTING_BANKROLL_USDT + sym_stats.net_pnl_usdt;
+    let peak = prev_peak.max(sym_equity);
+    sym_stats.peak_equity_usdt = peak;
+    if peak > 0.0 && sym_equity < peak {
+        let dd_pct = py_round(((peak - sym_equity) / peak) * 100.0, 2);
+        if dd_pct > sym_stats.max_drawdown_pct {
+            sym_stats.max_drawdown_pct = dd_pct;
+        }
+    }
+
+    sym_stats.recent_pnls.push(rounded_pnl);
+    if sym_stats.recent_pnls.len() > MAX_SYMBOL_RECENT_PNLS {
+        let drop_n = sym_stats.recent_pnls.len() - MAX_SYMBOL_RECENT_PNLS;
+        sym_stats.recent_pnls.drain(0..drop_n);
+    }
+}
+
+fn build_scoreboard_symbol_row(
+    symbol: String,
+    fee_group_code: &str,
+    record: Option<&ArenaSymbolStatsRecord>,
+) -> ArenaScoreboardSymbolRow {
+    let Some(record) = record.filter(|rec| rec.rounds > 0) else {
+        return ArenaScoreboardSymbolRow {
+            symbol,
+            fee_group: fee_group_code.to_string(),
+            samples: 0,
+            target_samples: ADMISSION_TARGET_SAMPLES,
+            rounds: 0,
+            wins: 0,
+            losses: 0,
+            trading_days: 0.0,
+            target_trading_days: ADMISSION_TARGET_TRADING_DAYS,
+            win_rate_pct: 0.0,
+            net_ev_usdt: 0.0,
+            net_ev_bp: 0.0,
+            bootstrap_p05_usdt: None,
+            max_drawdown_pct: 0.0,
+            net_pnl_usdt: 0.0,
+            avg_pnl_usdt: 0.0,
+            best_trade_usdt: 0.0,
+            worst_trade_usdt: 0.0,
+            gates: ArenaScoreboardGates::default(),
+            status: "NO-GO".to_string(),
+        };
+    };
+
+    let samples = record.rounds;
+    let trading_days = (record.settled_days.len().max(1)) as f64;
+    let win_rate_pct = py_round(
+        (f64::from(record.wins) / f64::from(record.rounds)) * 100.0,
+        1,
+    );
+    let net_pnl_usdt = py_round(record.net_pnl_usdt, 2);
+    let raw_ev = record.net_pnl_usdt / f64::from(record.rounds);
+    let net_ev_usdt = py_round(raw_ev, 2);
+    let avg_notional = if record.notional_sum_usdt > 0.0 {
+        record.notional_sum_usdt / f64::from(record.rounds)
+    } else {
+        DEFAULT_MARGIN_USDT * f64::from(DEFAULT_LEVERAGE)
+    };
+    let net_ev_bp = if avg_notional > 0.0 {
+        py_round((raw_ev / avg_notional) * 10_000.0, 2)
+    } else {
+        0.0
+    };
+    let bootstrap_p05_usdt = compute_bootstrap_p05_usdt(&record.recent_pnls);
+    let max_drawdown_pct = py_round(record.max_drawdown_pct, 2);
+
+    let gates = ArenaScoreboardGates {
+        samples_200: samples >= ADMISSION_TARGET_SAMPLES,
+        days_3: trading_days >= f64::from(ADMISSION_TARGET_TRADING_DAYS),
+        positive_ev: net_ev_usdt > 0.0,
+        positive_p05: bootstrap_p05_usdt.is_some_and(|p05| p05 > 0.0),
+    };
+    let is_go = gates.samples_200 && gates.days_3 && gates.positive_ev && gates.positive_p05;
+
+    ArenaScoreboardSymbolRow {
+        symbol,
+        fee_group: fee_group_code.to_string(),
+        samples,
+        target_samples: ADMISSION_TARGET_SAMPLES,
+        rounds: samples,
+        wins: record.wins,
+        losses: record.losses,
+        trading_days,
+        target_trading_days: ADMISSION_TARGET_TRADING_DAYS,
+        win_rate_pct,
+        net_ev_usdt,
+        net_ev_bp,
+        bootstrap_p05_usdt,
+        max_drawdown_pct,
+        net_pnl_usdt,
+        avg_pnl_usdt: net_ev_usdt,
+        best_trade_usdt: py_round(record.best_trade_usdt.unwrap_or(0.0), 2),
+        worst_trade_usdt: py_round(record.worst_trade_usdt.unwrap_or(0.0), 2),
+        gates,
+        status: if is_go { "GO" } else { "NO-GO" }.to_string(),
+    }
+}
+
+fn record_settled_stats_locked(
+    user: &mut UserState,
+    symbol: &str,
+    net_pnl: f64,
+    fees_paid: f64,
+    is_win: bool,
+    base_notional_usdt: f64,
+    settled_at: &str,
+) {
+    let normalized_symbol = normalize_arena_symbol(symbol);
+    let rounded_pnl = py_round(net_pnl, 2);
+
+    user.stats.rounds_played += 1;
+    user.stats.cumulative_fees = py_round(user.stats.cumulative_fees + fees_paid, 2);
+    if is_win {
+        user.stats.wins += 1;
+        user.stats.win_streak += 1;
+    } else {
+        user.stats.losses += 1;
+        user.stats.win_streak = 0;
+    }
+
+    let sym_stats = user
+        .stats
+        .by_symbol
+        .entry(normalized_symbol)
+        .or_default();
+    apply_settled_to_symbol_stats(
+        sym_stats,
+        rounded_pnl,
+        is_win,
+        base_notional_usdt,
+        settled_at,
+    );
+
+    let by_sym_rounds: u32 = user.stats.by_symbol.values().map(|s| s.rounds).sum();
+    if by_sym_rounds == user.stats.rounds_played {
+        user.stats.cumulative_pnl = py_round(
+            user.stats
+                .by_symbol
+                .values()
+                .map(|s| s.net_pnl_usdt)
+                .sum::<f64>(),
+            2,
+        );
+    } else {
+        user.stats.cumulative_pnl = py_round(user.stats.cumulative_pnl + rounded_pnl, 2);
+    }
     user.dirty_generation = user.dirty_generation.wrapping_add(1);
 }
 
@@ -1729,6 +2043,7 @@ struct AttributionInput {
     hold_seconds: f64,
     actor: String,
     policy_version: u32,
+    settled_at: String,
 }
 
 fn record_attribution_locked(user: &mut UserState, input: AttributionInput) {
@@ -1736,7 +2051,7 @@ fn record_attribution_locked(user: &mut UserState, input: AttributionInput) {
         0,
         ArenaRoundAttribution {
             round_number: input.round_number,
-            symbol: input.symbol,
+            symbol: normalize_arena_symbol(&input.symbol),
             direction: input.direction,
             outcome: input.outcome,
             end_reason: input.end_reason,
@@ -1750,7 +2065,7 @@ fn record_attribution_locked(user: &mut UserState, input: AttributionInput) {
             hold_seconds: input.hold_seconds,
             actor: input.actor,
             policy_version: input.policy_version,
-            settled_at: now_iso(),
+            settled_at: input.settled_at,
         },
     );
     if user.attributions.len() > MAX_STORED_ATTRIBUTIONS {
@@ -1764,6 +2079,7 @@ fn finalize(
     status: ArenaRoundStatus,
     reason: ArenaEndReason,
     remaining: f64,
+    settled_at: &str,
 ) {
     record.status = status;
     record.end_reason = Some(reason);
@@ -1816,6 +2132,7 @@ fn finalize(
             hold_seconds: py_round((MAX_HOLD_SECONDS - remaining).max(0.0), 1),
             actor: record.last_actor.clone(),
             policy_version: record.policy_version_at_entry,
+            settled_at: settled_at.to_string(),
         },
     );
     record_settled_stats_locked(
@@ -1824,10 +2141,17 @@ fn finalize(
         net_pnl,
         record.fees_paid,
         status == ArenaRoundStatus::Win,
+        record.initial_margin * f64::from(record.base_leverage),
+        settled_at,
     );
 }
 
-fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono: f64) {
+fn evaluate_settlement(
+    record: &mut RoundRecord,
+    user: &mut UserState,
+    now_mono: f64,
+    now_utc: &str,
+) {
     if record.status != ArenaRoundStatus::Running {
         return;
     }
@@ -1858,6 +2182,7 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
             ArenaRoundStatus::Win,
             ArenaEndReason::TargetHit,
             remaining,
+            now_utc,
         );
         return;
     }
@@ -1880,6 +2205,7 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
             ArenaRoundStatus::Loss,
             ArenaEndReason::Liquidated,
             remaining,
+            now_utc,
         );
         return;
     }
@@ -1892,7 +2218,7 @@ fn evaluate_settlement(record: &mut RoundRecord, user: &mut UserState, now_mono:
         } else {
             ArenaRoundStatus::Loss
         };
-        finalize(record, user, outcome, ArenaEndReason::TimeUp, 0.0);
+        finalize(record, user, outcome, ArenaEndReason::TimeUp, 0.0, now_utc);
     }
 }
 
@@ -1901,6 +2227,7 @@ fn tick_locked(
     user: &mut UserState,
     market: &dyn ArenaMarket,
     now_mono: f64,
+    now_utc: &str,
 ) {
     let sample = market.sample(&record.symbol);
     let price = sample.price;
@@ -1908,7 +2235,7 @@ fn tick_locked(
     record.last_price = price;
     record.last_flow = flow;
     record.dimensions = sample.dimensions;
-    let now_text = now_iso();
+    let now_text = now_utc.to_string();
     let latest_candle = market.latest_candle(&record.symbol);
     let live_bbo = market
         .bbo(&record.symbol)
@@ -2051,7 +2378,7 @@ fn tick_locked(
             close_position(record, now_mono, "TRAIL LOCK", "");
         }
     }
-    evaluate_settlement(record, user, now_mono);
+    evaluate_settlement(record, user, now_mono, now_utc);
 }
 
 fn build_agent_indicators_locked(

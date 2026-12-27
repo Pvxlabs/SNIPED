@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -53,11 +53,11 @@ function makeRound(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSnaps
     ],
     events: [],
     stats: {
-      rounds_played: 3,
-      wins: 2,
-      losses: 1,
+      rounds_played: 243,
+      wins: 150,
+      losses: 93,
       win_streak: 2,
-      cumulative_pnl: 42.5,
+      cumulative_pnl: 85.7,
       cumulative_fees: 1.35,
     },
     ...overrides,
@@ -69,41 +69,73 @@ function makeScoreboard(
 ): ArenaScoreboardResponse {
   return {
     starting_bankroll_usdt: 1000.0,
-    account_equity_usdt: 1042.5,
-    cumulative_pnl_usdt: 42.5,
-    roi_pct: 4.25,
-    rounds_played: 3,
-    wins: 2,
-    losses: 1,
-    win_rate_pct: 66.7,
+    account_equity_usdt: 1085.7,
+    cumulative_pnl_usdt: 85.7,
+    roi_pct: 8.57,
+    rounds_played: 243,
+    wins: 150,
+    losses: 93,
+    win_rate_pct: 61.7,
     win_streak: 2,
     arenas: [
       {
         symbol: 'NVDA-USDT',
-        rounds: 2,
-        wins: 2,
-        losses: 0,
-        win_rate_pct: 100.0,
-        net_pnl_usdt: 48.0,
-        avg_pnl_usdt: 24.0,
+        fee_group: 'C',
+        samples: 240,
+        target_samples: 200,
+        rounds: 240,
+        wins: 149,
+        losses: 91,
+        trading_days: 3.5,
+        target_trading_days: 3,
+        win_rate_pct: 62.1,
+        net_ev_usdt: 0.38,
+        net_ev_bp: 3.8,
+        bootstrap_p05_usdt: 0.14,
+        max_drawdown_pct: 4.2,
+        net_pnl_usdt: 91.2,
+        avg_pnl_usdt: 0.38,
         best_trade_usdt: 30.0,
-        worst_trade_usdt: 18.0,
+        worst_trade_usdt: -8.0,
+        gates: {
+          samples_200: true,
+          days_3: true,
+          positive_ev: true,
+          positive_p05: true,
+        },
+        status: 'GO',
       },
       {
         symbol: 'ETH-USDT',
-        rounds: 1,
-        wins: 0,
-        losses: 1,
-        win_rate_pct: 0.0,
+        fee_group: 'A',
+        samples: 3,
+        target_samples: 200,
+        rounds: 3,
+        wins: 1,
+        losses: 2,
+        trading_days: 1,
+        target_trading_days: 3,
+        win_rate_pct: 33.3,
+        net_ev_usdt: -1.83,
+        net_ev_bp: -18.3,
+        bootstrap_p05_usdt: -4.1,
+        max_drawdown_pct: 0.6,
         net_pnl_usdt: -5.5,
-        avg_pnl_usdt: -5.5,
-        best_trade_usdt: -5.5,
+        avg_pnl_usdt: -1.83,
+        best_trade_usdt: 2.0,
         worst_trade_usdt: -5.5,
+        gates: {
+          samples_200: false,
+          days_3: false,
+          positive_ev: false,
+          positive_p05: false,
+        },
+        status: 'NO-GO',
       },
     ],
     trade_history: [
       {
-        round_number: 3,
+        round_number: 243,
         settled_at: '2026-12-27T11:58:00Z',
         symbol: 'NVDA-USDT',
         direction: 'LONG',
@@ -116,7 +148,7 @@ function makeScoreboard(
         actor: 'S1 · MICROFM',
       },
       {
-        round_number: 2,
+        round_number: 242,
         settled_at: '2026-12-27T11:55:00Z',
         symbol: 'NVDA-USDT',
         direction: 'SHORT',
@@ -142,18 +174,18 @@ function makeScoreboard(
         actor: 'HUMAN',
       },
     ],
-    shadow_fleet: null,
     ...overrides,
   };
 }
 
-describe('ScoreboardView & SESSION NET PnL Taker Fees Removal', () => {
+describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it('removes standalone TAKER FEES row from right-rail SESSION NET PnL panel while retaining NET PnL and win stats', async () => {
+  it('labels right-rail global cumulative panel as ACCOUNT NET PnL without standalone TAKER FEES row', async () => {
     const snap = makeRound();
     const client = {
       baseUrl: '',
@@ -172,53 +204,30 @@ describe('ScoreboardView & SESSION NET PnL Taker Fees Removal', () => {
       />,
     );
 
-    const sessionPanel = await screen.findByLabelText('Session Net PnL');
-    expect(within(sessionPanel).getByText('NET PnL')).toBeTruthy();
-    expect(within(sessionPanel).getByText('+$42.50')).toBeTruthy();
-    expect(within(sessionPanel).getByText('WIN RATE')).toBeTruthy();
-    expect(within(sessionPanel).getByText('ROUNDS')).toBeTruthy();
-    expect(within(sessionPanel).queryByText('TAKER FEES')).toBeNull();
-    expect(within(sessionPanel).queryByText('-$1.35')).toBeNull();
+    const accountPanel = await screen.findByLabelText('Account Net PnL');
+    expect(within(accountPanel).getByText('ACCOUNT NET PnL')).toBeTruthy();
+    expect(within(accountPanel).queryByText('SESSION NET PnL')).toBeNull();
+    expect(within(accountPanel).getByText('NET PnL')).toBeTruthy();
+    expect(within(accountPanel).getByText('+$85.70')).toBeTruthy();
+    expect(within(accountPanel).getByText('WIN RATE')).toBeTruthy();
+    expect(within(accountPanel).getByText('ROUNDS')).toBeTruthy();
+    expect(within(accountPanel).queryByText('TAKER FEES')).toBeNull();
   });
 
-  it('switches to Scoreboard from topbar, displays KPIs, per-arena breakdown, filterable trade history, and Shadow Fleet GO/NO-GO states', async () => {
+  it('renders unified 10-symbol PER-ARENA BREAKDOWN with 4-gate GO/NO-GO admission, removes offline Shadow Fleet, filters history by row click, and auto-refreshes every 10s', async () => {
+    vi.useFakeTimers();
     const snap = makeRound();
-    const populatedShadow = makeScoreboard({
-      shadow_fleet: {
-        updated_at: '2026-12-27T21:40:00Z',
-        model: 'MicroFM-v4r2',
-        symbols: [
-          'BTC-USDT',
-          'ETH-USDT',
-          'SOL-USDT',
-          'SUI-USDT',
-          'HYPE-USDT',
-          'ZEC-USDT',
-          'NVDA-USDT',
-          'TSLA-USDT',
-          'MSTR-USDT',
-          'MU-USDT',
-        ].map((sym, idx) => ({
-          symbol: sym,
-          fee_group: idx < 3 ? 'A' : idx < 6 ? 'B' : 'C',
-          trades: idx === 6 ? 240 : 85,
-          trading_days: idx === 6 ? 3.5 : 1.5,
-          win_rate_pct: idx === 6 ? 61.2 : 49.4,
-          net_ev_usdt: idx === 6 ? 0.38 : -0.04,
-          net_ev_bp: idx === 6 ? 3.8 : -0.4,
-          bootstrap_p05_usdt: idx === 6 ? 0.14 : -0.19,
-          max_drawdown_pct: idx === 6 ? 4.2 : 11.5,
-          total_net_pnl_usdt: idx === 6 ? 91.2 : -3.4,
-          gates: { trades_200: idx === 6, days_3: idx === 6, p05_pos: idx === 6 },
-          status: idx === 6 ? 'GO' : 'NO-GO',
-        })),
-      },
+    const updatedScoreboard = makeScoreboard({
+      cumulative_pnl_usdt: 95.7,
+      account_equity_usdt: 1095.7,
+      roi_pct: 9.57,
+      rounds_played: 244,
     });
 
     const getScoreboard = vi
       .fn()
-      .mockResolvedValueOnce(makeScoreboard({ shadow_fleet: null }))
-      .mockResolvedValueOnce(populatedShadow);
+      .mockResolvedValueOnce(makeScoreboard())
+      .mockResolvedValueOnce(updatedScoreboard);
 
     const client = {
       baseUrl: '',
@@ -237,65 +246,105 @@ describe('ScoreboardView & SESSION NET PnL Taker Fees Removal', () => {
       />,
     );
 
-    const topbarBtn = await screen.findByTestId('topbar-scoreboard-btn');
-    expect(topbarBtn.textContent).toContain('SCOREBOARD');
-    fireEvent.click(topbarBtn);
-
-    const view = await screen.findByTestId('arena-scoreboard-view');
-    await waitFor(() => {
-      expect(getScoreboard).toHaveBeenCalledWith('tok-test', 500);
+    await act(async () => {
+      await Promise.resolve();
     });
 
-    // 1. Account Overview KPIs ($1,000.00 starting + $42.50 Net PnL = $1,042.50)
+    const topbarBtn = screen.getByTestId('topbar-scoreboard-btn');
+    fireEvent.click(topbarBtn);
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const view = screen.getByTestId('arena-scoreboard-view');
+    expect(getScoreboard).toHaveBeenCalledTimes(1);
+    expect(getScoreboard).toHaveBeenCalledWith('tok-test', 500);
+
+    // Offline Shadow Fleet dual-ledger module is completely removed
+    expect(within(view).queryByTestId('scoreboard-shadow-fleet')).toBeNull();
+    expect(within(view).queryByText(/MICROFM SHADOW FLEET/i)).toBeNull();
+    expect(within(view).queryByText(/SHADOW PNL/i)).toBeNull();
+
+    // 1. Account Overview KPIs ($1,000.00 + $85.70 = $1,085.70; equals sum of per-arena Net PnL: +$91.20 - $5.50 = +$85.70)
     const kpi = within(view).getByTestId('scoreboard-kpi-strip');
     expect(kpi.textContent).toContain('$1,000.00');
-    expect(kpi.textContent).toContain('$1,042.50');
-    expect(kpi.textContent).toContain('+$42.50');
-    expect(kpi.textContent).toContain('+4.25%');
-    expect(kpi.textContent).toContain('66.7%');
+    expect(kpi.textContent).toContain('$1,085.70');
+    expect(kpi.textContent).toContain('+$85.70');
+    expect(kpi.textContent).toContain('+8.57%');
 
-    // 2. Per-Arena Breakdown
+    // 2. Unified 10-symbol PER-ARENA BREAKDOWN with 4-gate admission columns
     const arenasTable = within(view).getByTestId('scoreboard-arenas-table');
-    expect(arenasTable.textContent).toContain('NVDA-USDT');
-    expect(arenasTable.textContent).toContain('+$48.00');
-    expect(arenasTable.textContent).toContain('ETH-USDT');
-    expect(arenasTable.textContent).toContain('-$5.50');
+    const headers = within(arenasTable).getAllByRole('columnheader').map((th) => th.textContent);
+    expect(headers).toEqual([
+      'SYMBOL',
+      'FEE GRP',
+      'ROUNDS / 200',
+      'DAYS / 3',
+      'WIN RATE',
+      'NET EV',
+      '95% P05',
+      'MAX DD',
+      'NET PnL',
+      'ADMISSION',
+    ]);
+    // Header + all 10 SNIPED symbols shown by default
+    expect(within(arenasTable).getAllByRole('row')).toHaveLength(11);
+    expect(within(view).getByTestId('scoreboard-go-summary').textContent).toContain('1 / 10 GO');
 
-    // 3. Trade History + Symbol Filter
+    const nvdaRow = within(view).getByTestId('arena-row-NVDA-USDT');
+    expect(nvdaRow.textContent).toContain('GRP C');
+    expect(nvdaRow.textContent).toContain('240');
+    expect(nvdaRow.textContent).toContain('3.5');
+    expect(nvdaRow.textContent).toContain('+$0.38');
+    expect(nvdaRow.textContent).toContain('+$0.14');
+    expect(nvdaRow.textContent).toContain('+$91.20');
+    expect(nvdaRow.textContent).toContain('GO');
+
+    // 0-round symbol renders in restrained idle state with NO-GO
+    const zecRow = within(view).getByTestId('arena-row-ZEC-USDT');
+    expect(zecRow.classList.contains('is-idle')).toBe(true);
+    expect(zecRow.textContent).toContain('GRP B');
+    expect(zecRow.textContent).toContain('0 / 200');
+    expect(zecRow.textContent).toContain('$0.00');
+    expect(zecRow.textContent).toContain('NO-GO');
+
+    // 3. Clicking an active or 0-round symbol row filters Trade History
     const historyTable = within(view).getByTestId('scoreboard-history-table');
     expect(within(historyTable).getAllByRole('row')).toHaveLength(4); // header + 3 rows
 
-    const filterSelect = within(view).getByTestId('scoreboard-symbol-filter');
-    fireEvent.change(filterSelect, { target: { value: 'NVDA-USDT' } });
+    fireEvent.click(nvdaRow);
     expect(within(historyTable).getAllByRole('row')).toHaveLength(3); // header + 2 NVDA rows
     expect(historyTable.textContent).not.toContain('MANUAL_CLOSE');
 
-    // 4. Waiting state before P620 push, then manual REFRESH loads 10-symbol Shadow Fleet board
-    expect(within(view).getByTestId('shadow-fleet-waiting')).toBeTruthy();
+    // Clicking a 0-round symbol row shows empty filtered message cleanly
+    fireEvent.click(zecRow);
+    expect(within(view).getByText('No settled rounds matching ZEC-USDT.')).toBeTruthy();
 
-    fireEvent.click(within(view).getByTestId('scoreboard-refresh-btn'));
-    const fleetTable = await within(view).findByTestId('shadow-fleet-table');
+    // Clicking the same row again resets filter to ALL
+    fireEvent.click(zecRow);
+    expect(within(view).getByTestId('scoreboard-history-table')).toBeTruthy();
+
+    // 4. Silent 10-second auto-refresh updates KPIs without button flicker, and cleans up on unmount
+    const refreshBtn = within(view).getByTestId('scoreboard-refresh-btn');
+    expect(refreshBtn.textContent).toBe('REFRESH');
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
     expect(getScoreboard).toHaveBeenCalledTimes(2);
-    expect(within(fleetTable).getAllByRole('row')).toHaveLength(11); // header + 10 symbols
-    expect(fleetTable.textContent).toContain('240');
-    expect(fleetTable.textContent).toContain('3.5');
-    expect(fleetTable.textContent).toContain('+$0.38');
-    expect(fleetTable.textContent).toContain('+$0.14');
-    expect(fleetTable.textContent).toContain('GO');
-    expect(fleetTable.textContent).toContain('NO-GO');
+    expect(kpi.textContent).toContain('$1,095.70');
+    expect(kpi.textContent).toContain('+$95.70');
 
-    // Shadow Fleet scope disambiguation: SHADOW PNL column + offline sim subtitle
-    const shadowPanel = within(view).getByTestId('scoreboard-shadow-fleet');
-    const fleetHeaders = within(fleetTable).getAllByRole('columnheader');
-    expect(fleetHeaders.some((th) => th.textContent === 'SHADOW PNL')).toBe(true);
-    expect(fleetHeaders.some((th) => th.textContent === 'TOTAL NET PNL')).toBe(false);
-    expect(shadowPanel.textContent).toContain(
-      'OFFLINE 10-SYMBOL SIM · INDEPENDENT FROM $1,000 ARENA BANKROLL',
-    );
-
-    // Return to Arena
+    // Return to Arena -> unmounts ScoreboardView and clears the 10s interval
     fireEvent.click(within(view).getByTestId('scoreboard-back-btn'));
     expect(screen.queryByTestId('arena-scoreboard-view')).toBeNull();
-    expect(document.querySelector('.arena-workspace')).not.toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+      await Promise.resolve();
+    });
+    expect(getScoreboard).toHaveBeenCalledTimes(2);
   });
 });

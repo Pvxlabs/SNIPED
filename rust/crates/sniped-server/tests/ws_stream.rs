@@ -319,3 +319,112 @@ async fn arena_stream_rejects_missing_or_invalid_token() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn ws_arena_supports_concurrent_multi_symbol_streams_without_cross_talk() {
+    let base_ms = 1_700_000_000_000i64;
+    let clock = Arc::new(ManualClock::new(base_ms));
+    let market = MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock);
+    feed_history(&market, base_ms);
+
+    let arena_clock = Arc::new(ManualArenaClock::new((base_ms / 1000) as f64));
+    let adapter = Arc::new(MarketEngineAdapter::new(market.clone()));
+    let arena = ArenaEngine::with_clock(arena_clock, adapter);
+    let auth = AuthService::memory(settings());
+    let state = AppState::new(market, arena, auth);
+    let app = build_router(state);
+
+    let (status, _) = post_json(
+        &app,
+        "/auth/register",
+        json!({"email": "multi@example.com", "username": "multi_pilot", "password": "SecurePilot123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, login) = post_json(
+        &app,
+        "/auth/login",
+        json!({"email": "multi@example.com", "password": "SecurePilot123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = login["access_token"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Connect two concurrent WS views on /ws/arena: ZEC-USDT and BTC-USDT
+    let zec_url = format!("ws://{addr}/ws/arena?token={token}&symbol=ZEC-USDT");
+    let btc_url = format!("ws://{addr}/ws/arena?token={token}&symbol=BTC-USDT");
+    let (mut zec_ws, _) = tokio_tungstenite::connect_async(zec_url).await.unwrap();
+    let (mut btc_ws, _) = tokio_tungstenite::connect_async(btc_url).await.unwrap();
+
+    let zec_snap = recv_json(&mut zec_ws, 3000).await;
+    let btc_snap = recv_json(&mut btc_ws, 3000).await;
+    assert_eq!(zec_snap["type"], "snapshot");
+    assert_eq!(btc_snap["type"], "snapshot");
+    assert_eq!(zec_snap["round"]["symbol"], "ZEC-USDT");
+    assert_eq!(btc_snap["round"]["symbol"], "BTC-USDT");
+    let zec_round_id = zec_snap["round"]["round_id"].as_str().unwrap().to_string();
+    let btc_round_id = btc_snap["round"]["round_id"].as_str().unwrap().to_string();
+    assert_ne!(zec_round_id, btc_round_id);
+
+    // Connect an agent WS stream pinned to ZEC-USDT and open LONG on ZEC-USDT
+    let agent_zec_url =
+        format!("ws://{addr}/ws/arena/agent?access_token={token}&symbol=ZEC-USDT");
+    let (mut agent_zec_ws, _) = tokio_tungstenite::connect_async(agent_zec_url).await.unwrap();
+    let agent_init = recv_json(&mut agent_zec_ws, 3000).await;
+    assert_eq!(agent_init["type"], "init");
+    assert_eq!(agent_init["round"]["round_id"], zec_round_id);
+
+    agent_zec_ws
+        .send(Message::Text(
+            json!({
+                "type": "act",
+                "req_id": "zec-long",
+                "action": "LONG",
+                "actor": "S1 · MICROFM",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let act_res = loop {
+        let frame = recv_json(&mut agent_zec_ws, 2000).await;
+        if frame["type"] == "act_result" {
+            break frame;
+        }
+    };
+    assert_eq!(act_res["ok"], true);
+    assert_eq!(act_res["round_summary"]["symbol"], "ZEC-USDT");
+    assert_eq!(act_res["round_summary"]["position_side"], "LONG");
+
+    // Verify ZEC-USDT delta reflects LONG while BTC-USDT delta stays FLAT on its own round_id!
+    let zec_delta = loop {
+        let frame = recv_json(&mut zec_ws, 2000).await;
+        if frame["type"] == "delta" && frame["state"]["position_side"] == "LONG" {
+            break frame;
+        }
+    };
+    assert_eq!(zec_delta["round_id"], zec_round_id);
+    assert_eq!(zec_delta["state"]["symbol"], "ZEC-USDT");
+
+    let btc_delta = loop {
+        let frame = recv_json(&mut btc_ws, 2000).await;
+        if frame["type"] == "delta" {
+            break frame;
+        }
+    };
+    assert_eq!(btc_delta["round_id"], btc_round_id);
+    assert_eq!(btc_delta["state"]["symbol"], "BTC-USDT");
+    assert_eq!(btc_delta["state"]["position_side"], "FLAT");
+
+    let _ = zec_ws.close(None).await;
+    let _ = btc_ws.close(None).await;
+    let _ = agent_zec_ws.close(None).await;
+    server.abort();
+}

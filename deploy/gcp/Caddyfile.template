@@ -6,9 +6,9 @@
 {$SNIPED_DOMAIN} {
 	encode zstd gzip
 
-	# REST API + WebSocket upgrades (Caddy reverse_proxy forwards Upgrade transparently).
-	@api path /api/*
-	handle @api {
+	# REST API, auth endpoints, health check, and WebSocket upgrades (Caddy forwards Upgrade transparently).
+	@backend path /api/* /auth/* /health /ws/*
+	handle @backend {
 		reverse_proxy 127.0.0.1:8000
 	}
 

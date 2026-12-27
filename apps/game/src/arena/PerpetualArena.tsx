@@ -210,12 +210,19 @@ export function PerpetualArena({
   const [marketModalOpen, setMarketModalOpen] = useState(false);
   const [markets, setMarkets] = useState<ArenaMarketSummary[]>([]);
   const [marketsLoading, setMarketsLoading] = useState(false);
+  const [internalSymbol, setInternalSymbol] = useState<string>(symbol);
+  const [switchingSymbol, setSwitchingSymbol] = useState<boolean>(false);
+  useEffect(() => {
+    setInternalSymbol(symbol);
+  }, [symbol]);
+  const effectiveSymbol = onSelectSymbol ? symbol : internalSymbol;
+  const hasBootstrappedRef = useRef(false);
   const [toolbarRightEl, setToolbarRightEl] = useState<HTMLDivElement | null>(null);
   const marketsRef = useRef<ArenaMarketSummary[]>(markets);
   marketsRef.current = markets;
   const marketsReqSeqRef = useRef(0);
   const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
-  const activeFee = resolveActiveFee(symbol, round, displayMarkets);
+  const activeFee = resolveActiveFee(effectiveSymbol, round, displayMarkets);
   const activeFeeGrp = activeFee.feeGroup;
   const activeFeeRate = activeFee.takerFeeRate;
   const activeFeeBp = activeFee.feeBp;
@@ -419,59 +426,92 @@ export function PerpetualArena({
 
   const isAuthenticated = Boolean(accessToken);
 
-  // Attach to active agent round if running, otherwise start a fresh round.
-  // Depend on `accessToken` (not just `isAuthenticated`) so that when an
-  // expired JWT fails with 401 and refreshes to a new token while `round === null`,
-  // bootstrap retries automatically without restarting an already-loaded round.
+  // Attach to active symbol round if running, otherwise start a fresh round.
+  // Switching symbols in the UI only switches the viewed symbol without
+  // interrupting or destroying any of the other 9 symbols' running rounds.
   useEffect(() => {
     if (!isAuthenticated || !accessToken) {
+      hasBootstrappedRef.current = false;
+      setSwitchingSymbol(false);
       setRound(null);
       setAgentPolicy(null);
       setAgentTriggers(null);
       return;
     }
-    if (roundRef.current && roundRef.current.symbol === symbol) {
+    if (roundRef.current && roundRef.current.symbol === effectiveSymbol) {
+      hasBootstrappedRef.current = true;
+      setSwitchingSymbol(false);
       return;
+    }
+    const isInitialAttach = !hasBootstrappedRef.current && roundRef.current === null;
+    if (!isInitialAttach) {
+      setSwitchingSymbol(true);
     }
     if (typeof client.getActiveRound === 'function') {
       let cancelled = false;
-      void client
-        .getActiveRound(accessToken, false)
-        .then((res) => {
+      const activePromise = isInitialAttach
+        ? client.getActiveRound(accessToken, false)
+        : client.getActiveRound(accessToken, false, effectiveSymbol);
+      void activePromise
+        .then(async (res) => {
           if (cancelled) return;
           setArenaError(null);
           setAgentPolicy(res.policy);
           if (res.triggers) setAgentTriggers(res.triggers);
-          const isInitialAttach = roundRef.current === null;
           if (
             res.round &&
             res.round.status === 'RUNNING' &&
-            (isInitialAttach || res.round.symbol === symbol)
+            (isInitialAttach || res.round.symbol === effectiveSymbol)
           ) {
+            hasBootstrappedRef.current = true;
             roundRef.current = res.round;
             setRound(res.round);
-            if (res.round.symbol !== symbol) {
-              onSelectSymbol?.(res.round.symbol);
+            if (isInitialAttach && res.round.symbol !== effectiveSymbol) {
+              if (onSelectSymbol) {
+                onSelectSymbol(res.round.symbol);
+              } else {
+                setInternalSymbol(res.round.symbol);
+              }
             }
           } else {
-            void startFreshRound(symbol, marginChoice, leverageChoice);
+            await startFreshRound(effectiveSymbol, marginChoice, leverageChoice);
+            if (!cancelled) {
+              hasBootstrappedRef.current = true;
+            }
           }
         })
-        .catch((err) => {
+        .catch(async (err) => {
           if (cancelled) return;
           if (err instanceof ArenaApiError && err.status === 401) {
             handleApiError(err);
             return;
           }
-          void startFreshRound(symbol, marginChoice, leverageChoice);
+          await startFreshRound(effectiveSymbol, marginChoice, leverageChoice);
+          if (!cancelled) {
+            hasBootstrappedRef.current = true;
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setSwitchingSymbol(false);
+          }
         });
       return () => {
         cancelled = true;
       };
     }
-    void startFreshRound(symbol, marginChoice, leverageChoice);
+    let cancelled = false;
+    void startFreshRound(effectiveSymbol, marginChoice, leverageChoice).finally(() => {
+      if (!cancelled) {
+        hasBootstrappedRef.current = true;
+        setSwitchingSymbol(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, isAuthenticated, accessToken]);
+  }, [effectiveSymbol, isAuthenticated, accessToken]);
 
   const detectRemoteFx = useCallback(
     (prev: ArenaRoundSnapshot | null, next: ArenaRoundSnapshot) => {
@@ -512,7 +552,7 @@ export function PerpetualArena({
   // Once the first snapshot frame lands, the 250ms HTTP poll below pauses; if
   // the socket closes/errors (legacy Python backend or offline unit test), it
   // silently falls back to HTTP polling with zero user-visible interruption.
-  const hasRound = Boolean(round?.round_id);
+  const hasRound = Boolean(round?.round_id) && !switchingSymbol;
 
   useEffect(() => {
     if (!accessToken || !hasRound) {
@@ -528,7 +568,7 @@ export function PerpetualArena({
       const streamClient = new ArenaStreamClient({
         realtimeBaseUrl: resolveRealtimeBaseUrl(client.baseUrl),
         accessToken,
-        symbol,
+        symbol: effectiveSymbol,
       });
       connection = streamClient.connect({
         onConnectionState: (state) => {
@@ -543,7 +583,7 @@ export function PerpetualArena({
           }
           roundRef.current = snapshot;
           setRound(snapshot);
-          if (snapshot.symbol && snapshot.symbol !== symbol) {
+          if (snapshot.symbol && snapshot.symbol !== effectiveSymbol) {
             onSelectSymbol?.(snapshot.symbol);
           }
           setArenaError(null);
@@ -570,11 +610,11 @@ export function PerpetualArena({
       connection?.disconnect();
       setWsStreamLive(false);
     };
-  }, [accessToken, client.baseUrl, detectRemoteFx, hasRound, symbol]);
+  }, [accessToken, client.baseUrl, detectRemoteFx, effectiveSymbol, hasRound]);
 
   // 250ms HTTP fallback polling (automatically paused while WS stream is live).
   useEffect(() => {
-    if (!accessToken || !round) {
+    if (!accessToken || !round || switchingSymbol) {
       return;
     }
     if (wsStreamLive) {
@@ -586,10 +626,11 @@ export function PerpetualArena({
     }
     let cancelled = false;
     const roundId = round.round_id;
+    const polledSymbol = round.symbol || effectiveSymbol;
     const timer = window.setInterval(() => {
       if (hasActiveEndpoint) {
         void client
-          .getActiveRound(accessToken, false)
+          .getActiveRound(accessToken, false, polledSymbol)
           .then((res) => {
             if (cancelled) return;
             setArenaError(null);
@@ -625,7 +666,18 @@ export function PerpetualArena({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [accessToken, client, detectRemoteFx, handleApiError, round?.round_id, round?.status, wsStreamLive]);
+  }, [
+    accessToken,
+    client,
+    detectRemoteFx,
+    effectiveSymbol,
+    handleApiError,
+    round?.round_id,
+    round?.status,
+    round?.symbol,
+    switchingSymbol,
+    wsStreamLive,
+  ]);
 
   const sendAction = useCallback(
     async (action: ArenaActionType) => {
@@ -644,7 +696,7 @@ export function PerpetualArena({
         ) {
           const preCandles = normalizeArenaChartCandles(active.history ?? []);
           const activeFeeNow = resolveActiveFee(
-            symbol,
+            effectiveSymbol,
             active,
             marketsRef.current.length > 0 ? marketsRef.current : FALLBACK_MARKETS,
           );
@@ -766,7 +818,7 @@ export function PerpetualArena({
         setBusyAction(null);
       }
     },
-    [accessToken, client, handleApiError, leverageChoice, marginChoice, onOpenLogin, pulseSkill, pushCallout, smcConfig, symbol, triggerLaserFx],
+    [accessToken, client, effectiveSymbol, handleApiError, leverageChoice, marginChoice, onOpenLogin, pulseSkill, pushCallout, smcConfig, triggerLaserFx],
   );
 
   const activeTargetSpec =
@@ -792,7 +844,7 @@ export function PerpetualArena({
       }
       setMinuteLoading(true);
       try {
-        const rows = await candleClient.getCandles(symbol, '1m', 120);
+        const rows = await candleClient.getCandles(effectiveSymbol, '1m', 120);
         if (!cancelled) {
           setMinuteCandles(Array.isArray(rows) ? rows : []);
         }
@@ -816,7 +868,7 @@ export function PerpetualArena({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [accessToken, candleReloadNonce, chartTimeframe, client, handleApiError, symbol]);
+  }, [accessToken, candleReloadNonce, chartTimeframe, client, effectiveSymbol, handleApiError]);
 
   // Merge live 1s latest tick into latest 1M candle so chart stays realtime
   const mergedMinuteCandles = useMemo(() => {
@@ -934,7 +986,7 @@ export function PerpetualArena({
       if (active.status !== 'RUNNING') {
         if (event.key === 'Enter') {
           event.preventDefault();
-          void startFreshRound(symbol, marginChoice, leverageChoice);
+          void startFreshRound(effectiveSymbol, marginChoice, leverageChoice);
         }
         return;
       }
@@ -961,7 +1013,7 @@ export function PerpetualArena({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [arenaError, scoreboardOpen, sendAction, settingsTab, startFreshRound, symbol]);
+  }, [arenaError, effectiveSymbol, scoreboardOpen, sendAction, settingsTab, startFreshRound]);
 
   const isRunning = round?.status === 'RUNNING';
 
@@ -1095,14 +1147,14 @@ export function PerpetualArena({
   const handleSelectMargin = (nextMargin: 1 | 5 | 10) => {
     setMarginChoice(nextMargin);
     if (isRunning && side === 'FLAT') {
-      void startFreshRound(symbol, nextMargin, leverageChoice);
+      void startFreshRound(effectiveSymbol, nextMargin, leverageChoice);
     }
   };
 
   const handleSelectLeverage = (nextLev: 50 | 100 | 200) => {
     setLeverageChoice(nextLev);
     if (isRunning && side === 'FLAT') {
-      void startFreshRound(symbol, marginChoice, nextLev);
+      void startFreshRound(effectiveSymbol, marginChoice, nextLev);
     }
   };
 
@@ -1120,28 +1172,28 @@ export function PerpetualArena({
     void (async () => {
       try {
         if (typeof client.getActiveRound === 'function') {
-          const res = await client.getActiveRound(accessToken, false);
+          const res = await client.getActiveRound(accessToken, false, effectiveSymbol);
           setAgentPolicy(res.policy);
           if (res.triggers) setAgentTriggers(res.triggers);
-          if (res.round && res.round.symbol === symbol && res.round.status === 'RUNNING') {
+          if (res.round && res.round.symbol === effectiveSymbol && res.round.status === 'RUNNING') {
             setRound(res.round);
             setArenaError(null);
             return;
           }
         }
         const current = roundRef.current;
-        if (current && current.symbol === symbol && typeof client.getRound === 'function') {
+        if (current && current.symbol === effectiveSymbol && typeof client.getRound === 'function') {
           const refreshed = await client.getRound(current.round_id, accessToken);
           setRound(refreshed);
           setArenaError(null);
           return;
         }
-        await startFreshRound(symbol, marginChoice, leverageChoice);
+        await startFreshRound(effectiveSymbol, marginChoice, leverageChoice);
       } catch (err) {
         handleApiError(err);
       }
     })();
-  }, [accessToken, client, handleApiError, leverageChoice, marginChoice, startFreshRound, symbol]);
+  }, [accessToken, client, effectiveSymbol, handleApiError, leverageChoice, marginChoice, startFreshRound]);
 
   useEffect(() => {
     if (!marketModalOpen) return;
@@ -1212,12 +1264,12 @@ export function PerpetualArena({
   }, [marketModalOpen, accessToken, client.baseUrl]);
 
   const handleSelectSymbol = (nextSym: string) => {
-    if (isRunning && side !== 'FLAT') return;
     setMarketModalOpen(false);
-    if (nextSym === symbol) return;
-    onSelectSymbol?.(nextSym);
-    if (accessToken) {
-      void startFreshRound(nextSym, marginChoice, leverageChoice);
+    if (nextSym === effectiveSymbol) return;
+    if (onSelectSymbol) {
+      onSelectSymbol(nextSym);
+    } else {
+      setInternalSymbol(nextSym);
     }
   };
 
@@ -1227,8 +1279,6 @@ export function PerpetualArena({
     if (val >= 1_000) return `$${(val / 1_000).toFixed(1)}K`;
     return `$${val.toFixed(0)}`;
   };
-
-  const pairSwitchLocked = isRunning && side !== 'FLAT';
 
   return (
     <main className="arena-shell" data-testid="perpetual-arena">
@@ -1358,7 +1408,7 @@ export function PerpetualArena({
                   onClick={() => setMarketModalOpen(true)}
                   title="Select Arena Symbol"
                 >
-                  <span className="arena-symbol-name">{symbol}</span>
+                  <span className="arena-symbol-name">{effectiveSymbol}</span>
                   <span className="arena-fee-badge">{activeFeeBp}bp</span>
                   <span className="arena-symbol-caret" aria-hidden="true">▾</span>
                 </button>
@@ -1414,9 +1464,6 @@ export function PerpetualArena({
                       <h3>SELECT TRADING ARENA</h3>
                     </div>
                     <div className="arena-market-head-actions">
-                      {pairSwitchLocked && (
-                        <span className="arena-market-lock-note">CLOSE POSITION TO SWITCH</span>
-                      )}
                       <button
                         type="button"
                         className="arena-market-close"
@@ -1441,12 +1488,12 @@ export function PerpetualArena({
                       </thead>
                       <tbody>
                         {displayMarkets.map((m) => {
-                          const isCurrent = m.symbol === symbol;
+                          const isCurrent = m.symbol === effectiveSymbol;
                           const chg = m.change_60s_pct;
                           return (
                             <tr
                               key={m.symbol}
-                              className={`arena-market-row${isCurrent ? ' is-active' : ''}${pairSwitchLocked && !isCurrent ? ' is-locked' : ''}`}
+                              className={`arena-market-row${isCurrent ? ' is-active' : ''}`}
                               onClick={() => handleSelectSymbol(m.symbol)}
                             >
                               <td>
@@ -1565,7 +1612,7 @@ export function PerpetualArena({
                       type="button"
                       className="arena-next-btn"
                       disabled={busyAction !== null}
-                      onClick={() => void startFreshRound(symbol, marginChoice, leverageChoice)}
+                      onClick={() => void startFreshRound(effectiveSymbol, marginChoice, leverageChoice)}
                     >
                       {busyAction === 'START' ? 'LAUNCHING...' : 'NEXT ROUND'}
                     </button>
@@ -1948,9 +1995,9 @@ export function PerpetualArena({
             </div>
           </section>
 
-          <section className="arena-session-panel" aria-label="Session Net PnL">
+          <section className="arena-session-panel" aria-label="Account Net PnL">
             <div className="session-panel-head">
-              <strong>SESSION NET PnL</strong>
+              <strong>ACCOUNT NET PnL</strong>
               <span>GRP {activeFeeGrp} · {activeFeeBp}bp · {lev}x</span>
             </div>
             <div className="session-panel-rows">

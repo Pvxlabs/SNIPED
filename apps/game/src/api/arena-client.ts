@@ -190,16 +190,34 @@ export interface MintArenaAgentKeyResponse {
   readonly scope: string;
 }
 
+export interface ArenaScoreboardGates {
+  readonly samples_200: boolean;
+  readonly days_3: boolean;
+  readonly positive_ev: boolean;
+  readonly positive_p05: boolean;
+}
+
 export interface ArenaScoreboardSymbolRow {
   readonly symbol: string;
+  readonly fee_group?: string;
+  readonly samples?: number;
+  readonly target_samples?: number;
   readonly rounds: number;
   readonly wins: number;
   readonly losses: number;
+  readonly trading_days?: number;
+  readonly target_trading_days?: number;
   readonly win_rate_pct: number;
+  readonly net_ev_usdt?: number;
+  readonly net_ev_bp?: number;
+  readonly bootstrap_p05_usdt?: number | null;
+  readonly max_drawdown_pct?: number;
   readonly net_pnl_usdt: number;
   readonly avg_pnl_usdt: number;
   readonly best_trade_usdt: number;
   readonly worst_trade_usdt: number;
+  readonly gates?: ArenaScoreboardGates | Record<string, unknown> | null;
+  readonly status?: string;
 }
 
 export interface ArenaTradeHistoryRow {
@@ -216,27 +234,6 @@ export interface ArenaTradeHistoryRow {
   readonly actor: string;
 }
 
-export interface ShadowFleetSymbolEntry {
-  readonly symbol: string;
-  readonly fee_group: string;
-  readonly trades: number;
-  readonly trading_days: number;
-  readonly win_rate_pct: number;
-  readonly net_ev_usdt: number;
-  readonly net_ev_bp: number;
-  readonly bootstrap_p05_usdt: number | null;
-  readonly max_drawdown_pct: number;
-  readonly total_net_pnl_usdt: number;
-  readonly gates?: Record<string, unknown> | readonly unknown[] | null;
-  readonly status: string;
-}
-
-export interface ShadowFleetScoreboard {
-  readonly updated_at: string;
-  readonly model: string;
-  readonly symbols: readonly ShadowFleetSymbolEntry[];
-}
-
 export interface ArenaScoreboardResponse {
   readonly starting_bankroll_usdt: number;
   readonly account_equity_usdt: number;
@@ -249,7 +246,6 @@ export interface ArenaScoreboardResponse {
   readonly win_streak: number;
   readonly arenas: readonly ArenaScoreboardSymbolRow[];
   readonly trade_history: readonly ArenaTradeHistoryRow[];
-  readonly shadow_fleet: ShadowFleetScoreboard | null;
 }
 
 export interface ArenaAgentPolicyUpdateInput {
@@ -330,9 +326,20 @@ export class ArenaApiClient {
     return this.request<ArenaRoundSnapshot>(`/api/v1/arena/rounds/${roundId}`, accessToken);
   }
 
-  getActiveRound(accessToken: string, autoStart = false): Promise<ArenaActiveRoundResponse> {
+  getActiveRound(
+    accessToken: string,
+    autoStart = false,
+    symbol?: string,
+  ): Promise<ArenaActiveRoundResponse> {
+    const params = new URLSearchParams({
+      auto_start: autoStart ? 'true' : 'false',
+    });
+    const cleanSymbol = symbol?.trim();
+    if (cleanSymbol) {
+      params.set('symbol', cleanSymbol);
+    }
     return this.request<ArenaActiveRoundResponse>(
-      `/api/v1/arena/rounds/active?auto_start=${autoStart ? 'true' : 'false'}`,
+      `/api/v1/arena/rounds/active?${params.toString()}`,
       accessToken,
     );
   }

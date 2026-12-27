@@ -1,8 +1,8 @@
 //! Wire-compatible Arena models mirroring Python Pydantic schemas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -28,6 +28,84 @@ pub const AGENT_INDICATOR_TTL_SECONDS: f64 = 60.0;
 
 pub const STARTING_BANKROLL_USDT: f64 = 1000.0;
 pub const MAX_STORED_ATTRIBUTIONS: usize = 500;
+pub const MAX_SYMBOL_RECENT_PNLS: usize = 500;
+pub const ADMISSION_TARGET_SAMPLES: u32 = 200;
+pub const ADMISSION_TARGET_TRADING_DAYS: u32 = 3;
+
+pub fn normalize_arena_symbol(raw: &str) -> String {
+    sniped_core::Symbol::parse_symbol(raw)
+        .map(|sym| sym.as_str().to_string())
+        .unwrap_or_else(|_| raw.trim().to_ascii_uppercase())
+}
+
+pub fn extract_utc_day(iso_ts: &str) -> Option<String> {
+    let trimmed = iso_ts.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(parsed.with_timezone(&Utc).format("%Y-%m-%d").to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Some(trimmed[..10].to_string());
+    }
+    None
+}
+
+/// Deterministic 95% one-sided lower confidence bound (5th percentile of 1,000 bootstrap
+/// sample means) for per-round Net EV in USDT.
+pub fn compute_bootstrap_p05_usdt(pnls: &[f64]) -> Option<f64> {
+    let finite: Vec<f64> = pnls.iter().copied().filter(|v| v.is_finite()).collect();
+    let n = finite.len();
+    if n < 2 {
+        return None;
+    }
+    let first = finite[0];
+    if finite.iter().all(|v| (*v - first).abs() < 1e-12) {
+        return Some(py_round(first, 2));
+    }
+
+    // Seed SplitMix64 deterministically from sample count and quantized PnL stream.
+    let mut seed: u64 = 0x534E_4950_4544_5035 ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &val in &finite {
+        let cents = (val * 10_000.0).round() as i64 as u64;
+        seed ^= cents.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        seed = seed.rotate_left(13).wrapping_add(0x94D0_49BB_1331_11EB);
+    }
+
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    const B: usize = 1_000;
+    let n_u64 = n as u64;
+    let inv_n = 1.0 / (n as f64);
+    let mut means = Vec::with_capacity(B);
+    for _ in 0..B {
+        let mut sum = 0.0;
+        for _ in 0..n {
+            let idx = (((next_u64() >> 32) * n_u64) >> 32) as usize;
+            sum += finite[idx];
+        }
+        means.push(sum * inv_n);
+    }
+    means.sort_by(f64::total_cmp);
+
+    let pos = 0.05 * ((B - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(B - 1);
+    let frac = pos - (lo as f64);
+    let p05 = means[lo] * (1.0 - frac) + means[hi] * frac;
+    Some(py_round(p05, 2))
+}
 
 /// Python-compatible `round(value, decimals)`.
 ///
@@ -792,6 +870,16 @@ pub struct ArenaSymbolStatsRecord {
     pub net_pnl_usdt: f64,
     pub best_trade_usdt: Option<f64>,
     pub worst_trade_usdt: Option<f64>,
+    #[serde(default)]
+    pub notional_sum_usdt: f64,
+    #[serde(default)]
+    pub settled_days: BTreeSet<String>,
+    #[serde(default)]
+    pub peak_equity_usdt: f64,
+    #[serde(default)]
+    pub max_drawdown_pct: f64,
+    #[serde(default)]
+    pub recent_pnls: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -807,133 +895,37 @@ pub struct PersistedPlayerStats {
     pub by_symbol: BTreeMap<String, ArenaSymbolStatsRecord>,
 }
 
-fn empty_json_object() -> Value {
-    Value::Object(serde_json::Map::new())
-}
-
-fn default_shadow_status() -> String {
-    "NO-GO".to_string()
-}
-
-fn default_shadow_model() -> String {
-    "MicroFM".to_string()
-}
-
-fn deserialize_f64_or_null<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<f64>::deserialize(deserializer)?;
-    Ok(opt.filter(|value| value.is_finite()).unwrap_or(0.0))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ShadowFleetSymbolEntry {
-    pub symbol: String,
-    #[serde(default)]
-    pub fee_group: String,
-    #[serde(default)]
-    pub trades: u32,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub trading_days: f64,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub win_rate_pct: f64,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub net_ev_usdt: f64,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub net_ev_bp: f64,
-    #[serde(default)]
-    pub bootstrap_p05_usdt: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub max_drawdown_pct: f64,
-    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
-    pub total_net_pnl_usdt: f64,
-    #[serde(default = "empty_json_object")]
-    pub gates: Value,
-    #[serde(default = "default_shadow_status")]
-    pub status: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ShadowFleetScoreboard {
-    #[serde(default = "now_iso")]
-    pub updated_at: String,
-    #[serde(default = "default_shadow_model")]
-    pub model: String,
-    #[serde(default)]
-    pub symbols: Vec<ShadowFleetSymbolEntry>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-impl ShadowFleetScoreboard {
-    pub fn parse_and_normalize(value: &Value) -> Result<Self, String> {
-        let Some(object) = value.as_object() else {
-            return Err("shadow scoreboard payload must be a JSON object".to_string());
-        };
-        if let Some(symbols_val) = object.get("symbols") {
-            if !symbols_val.is_array() {
-                return Err("symbols must be an array".to_string());
-            }
-        } else {
-            return Err("symbols is required and must be an array".to_string());
-        }
-        let mut board: Self = serde_json::from_value(value.clone())
-            .map_err(|err| format!("invalid shadow scoreboard payload: {err}"))?;
-        if board.symbols.len() > 64 {
-            return Err("symbols must contain at most 64 entries".to_string());
-        }
-        let clean_updated = board.updated_at.trim();
-        board.updated_at = if clean_updated.is_empty() {
-            now_iso()
-        } else {
-            clean_updated.chars().take(64).collect()
-        };
-        let clean_model = board.model.trim();
-        if clean_model.is_empty() {
-            board.model = default_shadow_model();
-        } else if clean_model.chars().count() > 80 {
-            return Err("model must be at most 80 characters".to_string());
-        } else {
-            board.model = clean_model.to_string();
-        }
-        for entry in &mut board.symbols {
-            let sym = entry.symbol.trim().to_ascii_uppercase();
-            if sym.is_empty() || sym.chars().count() > 24 {
-                return Err("each symbol entry must have a symbol between 1 and 24 characters".to_string());
-            }
-            entry.symbol = sym;
-            let fg = entry.fee_group.trim().to_ascii_uppercase();
-            entry.fee_group = if fg.is_empty() {
-                resolve_fee_group(&entry.symbol).0.to_string()
-            } else {
-                fg.chars().take(8).collect()
-            };
-            entry.bootstrap_p05_usdt = entry.bootstrap_p05_usdt.filter(|v| v.is_finite());
-            let st = entry.status.trim().to_ascii_uppercase();
-            entry.status = if st.is_empty() {
-                default_shadow_status()
-            } else {
-                st.chars().take(24).collect()
-            };
-        }
-        Ok(board)
-    }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArenaScoreboardGates {
+    pub samples_200: bool,
+    pub days_3: bool,
+    pub positive_ev: bool,
+    pub positive_p05: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArenaScoreboardSymbolRow {
     pub symbol: String,
+    pub fee_group: String,
+    pub samples: u32,
+    pub target_samples: u32,
     pub rounds: u32,
     pub wins: u32,
     pub losses: u32,
+    pub trading_days: f64,
+    pub target_trading_days: u32,
     pub win_rate_pct: f64,
+    pub net_ev_usdt: f64,
+    pub net_ev_bp: f64,
+    pub bootstrap_p05_usdt: Option<f64>,
+    pub max_drawdown_pct: f64,
     pub net_pnl_usdt: f64,
     pub avg_pnl_usdt: f64,
     pub best_trade_usdt: f64,
     pub worst_trade_usdt: f64,
+    pub gates: ArenaScoreboardGates,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -964,7 +956,6 @@ pub struct ArenaScoreboardResponse {
     pub win_streak: u32,
     pub arenas: Vec<ArenaScoreboardSymbolRow>,
     pub trade_history: Vec<ArenaTradeHistoryRow>,
-    pub shadow_fleet: Option<ShadowFleetScoreboard>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -978,8 +969,6 @@ pub struct PersistedUserArenaState {
     pub stats: PersistedPlayerStats,
     #[serde(default)]
     pub attributions: Vec<ArenaRoundAttribution>,
-    #[serde(default)]
-    pub shadow_scoreboard: Option<ShadowFleetScoreboard>,
     #[serde(default = "now_iso")]
     pub updated_at: String,
 }
@@ -990,7 +979,6 @@ pub struct PersistedArenaSnapshot {
     pub version: u32,
     pub updated_at: String,
     pub users: BTreeMap<Uuid, PersistedUserArenaState>,
-    pub latest_shadow_scoreboard: Option<ShadowFleetScoreboard>,
 }
 
 /// Helper for server request deserialization of policy patch.

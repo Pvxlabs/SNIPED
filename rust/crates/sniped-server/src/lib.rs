@@ -74,9 +74,23 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
             get(arena_handlers::get_scoreboard),
         )
         .route("/api/v1/arena/rounds", post(arena_handlers::start_round))
+        .route("/api/v1/arena/round/start", post(arena_handlers::start_round))
+        .route("/api/v1/arena/rounds/start", post(arena_handlers::start_round))
         .route(
             "/api/v1/arena/rounds/active",
             get(arena_handlers::get_active_round),
+        )
+        .route(
+            "/api/v1/arena/round/active",
+            get(arena_handlers::get_active_round),
+        )
+        .route(
+            "/api/v1/arena/round/action",
+            post(arena_handlers::submit_action_by_symbol),
+        )
+        .route(
+            "/api/v1/arena/rounds/action",
+            post(arena_handlers::submit_action_by_symbol),
         )
         .route("/api/v1/arena/rounds/{round_id}", get(arena_handlers::get_round))
         .route(
@@ -84,7 +98,19 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
             post(arena_handlers::submit_action),
         )
         .route(
+            "/api/v1/arena/observe",
+            get(agent_handlers::get_observation),
+        )
+        .route(
+            "/api/v1/arena/action",
+            post(agent_handlers::post_act),
+        )
+        .route(
             "/api/v1/arena/agent/observation",
+            get(agent_handlers::get_observation),
+        )
+        .route(
+            "/api/v1/arena/agent/observe",
             get(agent_handlers::get_observation),
         )
         .route("/api/v1/arena/agent/digest", get(agent_handlers::get_digest))
@@ -93,6 +119,7 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
             get(agent_handlers::get_policy).put(agent_handlers::put_policy),
         )
         .route("/api/v1/arena/agent/act", post(agent_handlers::post_act))
+        .route("/api/v1/arena/agent/action", post(agent_handlers::post_act))
         .route(
             "/api/v1/arena/agent/indicators",
             post(agent_handlers::post_indicators),
@@ -113,6 +140,8 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/v1/arena/mcp",
             get(agent_handlers::get_mcp).post(agent_handlers::post_mcp),
         )
+        .route("/ws/arena", get(stream::arena_stream))
+        .route("/ws/arena/agent", get(stream::agent_stream))
         .route("/api/v1/arena/stream", get(stream::arena_stream))
         .route("/api/v1/arena/agent/stream", get(stream::agent_stream))
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 use sniped_arena::{
     ArenaAgentPolicy, ArenaConditionalTriggers, ArenaEngine, ArenaPersistenceNotifier,
     ArenaRoundAttribution, AtomicJsonArenaFile, MarketEngineAdapter, PersistedPlayerStats,
-    PersistedUserArenaState, ShadowFleetScoreboard, DEFAULT_ARENA_STATE_PATH,
+    PersistedUserArenaState, DEFAULT_ARENA_STATE_PATH,
 };
 use sniped_market::MarketEngine;
 use sqlx::types::Json;
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS arena_user_state (
 )";
 
 const LOAD_ARENA_USER_STATES_SQL: &str = "\
-SELECT user_id, policy, triggers, stats, attributions, shadow_scoreboard, updated_at
+SELECT user_id, policy, triggers, stats, attributions, updated_at
 FROM arena_user_state
 ORDER BY updated_at ASC";
 
@@ -41,13 +41,13 @@ const UPSERT_ARENA_USER_STATE_SQL: &str = "\
 INSERT INTO arena_user_state (
     user_id, policy, triggers, stats, attributions, shadow_scoreboard, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, now())
+VALUES ($1, $2, $3, $4, $5, NULL, now())
 ON CONFLICT (user_id) DO UPDATE SET
     policy = EXCLUDED.policy,
     triggers = EXCLUDED.triggers,
     stats = EXCLUDED.stats,
     attributions = EXCLUDED.attributions,
-    shadow_scoreboard = EXCLUDED.shadow_scoreboard,
+    shadow_scoreboard = NULL,
     updated_at = now()";
 
 /// Resolve `ARENA_STATE_PATH` from environment or `.env`, defaulting to `./data/arena_state.json`.
@@ -119,16 +119,6 @@ pub async fn load_postgres_states(
                     tracing::warn!("failed decoding persisted attributions for {user_id}: {err}");
                     Vec::new()
                 });
-        let raw_shadow: Option<Json<Value>> = row.try_get("shadow_scoreboard")?;
-        let shadow_scoreboard = raw_shadow.and_then(|json_val| {
-            serde_json::from_value::<ShadowFleetScoreboard>(json_val.0)
-                .map_err(|err| {
-                    tracing::warn!(
-                        "failed decoding persisted shadow_scoreboard for {user_id}: {err}"
-                    );
-                })
-                .ok()
-        });
         let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
         out.push(PersistedUserArenaState {
             user_id,
@@ -136,7 +126,6 @@ pub async fn load_postgres_states(
             triggers,
             stats,
             attributions,
-            shadow_scoreboard,
             updated_at: updated_at.to_rfc3339_opts(SecondsFormat::AutoSi, false),
         });
     }
@@ -154,7 +143,6 @@ pub async fn upsert_postgres_states(
             .bind(item.triggers.as_ref().map(Json))
             .bind(Json(&item.stats))
             .bind(Json(&item.attributions))
-            .bind(item.shadow_scoreboard.as_ref().map(Json))
             .execute(pool)
             .await?;
     }
@@ -277,7 +265,7 @@ async fn init_postgres_into_engine(
     let rows = load_postgres_states(pool).await?;
     let count = rows.len();
     if count > 0 {
-        arena.hydrate_persisted_states(rows, None);
+        arena.hydrate_persisted_states(rows);
     }
     Ok(count)
 }
@@ -288,7 +276,7 @@ fn init_json_into_engine(path: &Path, arena: &ArenaEngine) -> ArenaStorageBacken
         Ok(Some(snapshot)) => {
             let count = snapshot.users.len();
             let states: Vec<PersistedUserArenaState> = snapshot.users.into_values().collect();
-            arena.hydrate_persisted_states(states, snapshot.latest_shadow_scoreboard);
+            arena.hydrate_persisted_states(states);
             tracing::info!(
                 "arena persistence: atomic json ({}, loaded {count} users)",
                 path.display()
