@@ -758,8 +758,32 @@ fn mcp_tools() -> Value {
         },
         {
             "name": "arena_set_triggers",
-            "description": "Arm transparent conditional order triggers evaluated deterministically on every live tick.",
-            "inputSchema": {"type": "object"}
+            "description": "Arm transparent conditional order triggers evaluated deterministically on every live tick. Formula vars: close/c, open/o, high/h, low/l, volume/v, flow, hl2, hlc3, ohlc4, vwap, delta_15s, delta_1s, vol_15s_bps, vwap_diff_bps, fire_score, roe_pct, remaining_seconds, position_side, stacks. Funcs: ema(x,n), sma(x,n), rsi(x,n), stdev(x,n), highest(x,n), lowest(x,n), shift(x,n), abs(x), min(a,b), max(a,b), clamp(x,lo,hi). Ops: +, -, *, /, >, >=, <, <=, ==, !=, &&, ||, !.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "default": true, "description": "Whether the armed triggers are evaluated on live ticks."},
+                    "actor": {"type": "string", "default": "EXTERNAL AI", "description": "Actor label recorded in trigger events (1-40 characters)."},
+                    "note": {"type": "string", "description": "Short human-readable summary shown in the UI (at most 240 characters)."},
+                    "long_when": {"type": "string", "description": "Formula expression that opens LONG when FLAT (at most 400 characters)."},
+                    "short_when": {"type": "string", "description": "Formula expression that opens SHORT when FLAT (at most 400 characters)."},
+                    "close_when": {"type": "string", "description": "Optional formula expression to CLOSE an open position (at most 400 characters)."},
+                    "flip_when": {"type": "string", "description": "Optional formula expression to fire FLIP when in a position (at most 400 characters)."},
+                    "overdrive_roe_pct": {"type": "number", "description": "ROE % threshold to fire OVERDRIVE (range 1-200, e.g. 7.0)."},
+                    "lock_roe_pct": {"type": "number", "description": "ROE % threshold to arm LOCK (range 3-200, e.g. 18.0)."},
+                    "aegis_roe_pct": {"type": "number", "description": "Negative ROE % threshold to deploy AEGIS (range -98 to -2, e.g. -15.0)."},
+                    "tp_roe_pct": {"type": "number", "description": "Take-profit ROE % threshold (range 2-200, e.g. 40.0)."},
+                    "sl_roe_pct": {"type": "number", "description": "Negative stop-loss ROE % threshold (range -100 to -2, e.g. -28.0)."},
+                    "min_remaining_sec": {"type": "number", "default": 10.0, "description": "Minimum round time remaining in seconds before entries are allowed (range 0-59)."},
+                    "cooldown_sec": {"type": "number", "default": 8.0, "description": "Cooldown in seconds after a trigger fires (range 0.5-60)."},
+                    "auto_next_round": {"type": "boolean", "default": false, "description": "Automatically start the next round after settlement."},
+                    "indicator_formulas": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional formula indicators auto-plotted live on the player's chart, at most 8 entries (e.g. {'ema8': 'ema(close, 8)'})."
+                    }
+                }
+            }
         },
         {
             "name": "arena_get_triggers",

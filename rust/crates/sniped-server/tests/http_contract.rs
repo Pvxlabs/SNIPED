@@ -956,6 +956,56 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     }
     assert_eq!(tune_tool["inputSchema"]["required"], json!(["reason"]));
 
+    let triggers_tool = tool_list
+        .iter()
+        .find(|tool| tool["name"] == "arena_set_triggers")
+        .expect("arena_set_triggers must be listed");
+    assert_eq!(triggers_tool["inputSchema"]["type"], json!("object"));
+    let trigger_props = triggers_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("arena_set_triggers inputSchema.properties must be an object");
+    let expected_trigger_fields = [
+        ("enabled", "boolean"),
+        ("actor", "string"),
+        ("note", "string"),
+        ("long_when", "string"),
+        ("short_when", "string"),
+        ("close_when", "string"),
+        ("flip_when", "string"),
+        ("overdrive_roe_pct", "number"),
+        ("lock_roe_pct", "number"),
+        ("aegis_roe_pct", "number"),
+        ("tp_roe_pct", "number"),
+        ("sl_roe_pct", "number"),
+        ("min_remaining_sec", "number"),
+        ("cooldown_sec", "number"),
+        ("auto_next_round", "boolean"),
+        ("indicator_formulas", "object"),
+    ];
+    assert_eq!(trigger_props.len(), expected_trigger_fields.len());
+    for (key, expected_type) in expected_trigger_fields {
+        let prop = trigger_props
+            .get(key)
+            .unwrap_or_else(|| panic!("missing arena_set_triggers property {key}"));
+        let declared_type = prop["type"]
+            .as_str()
+            .unwrap_or_else(|| panic!("arena_set_triggers property {key} must declare a type"));
+        assert!(!declared_type.is_empty());
+        assert_eq!(
+            declared_type, expected_type,
+            "unexpected type for arena_set_triggers property {key}"
+        );
+    }
+    assert_eq!(trigger_props["enabled"]["default"], json!(true));
+    assert_eq!(trigger_props["actor"]["default"], json!("EXTERNAL AI"));
+    assert_eq!(trigger_props["min_remaining_sec"]["default"], json!(10.0));
+    assert_eq!(trigger_props["cooldown_sec"]["default"], json!(8.0));
+    assert_eq!(trigger_props["auto_next_round"]["default"], json!(false));
+    assert_eq!(
+        trigger_props["indicator_formulas"]["additionalProperties"]["type"],
+        json!("string")
+    );
+
     let (status, _, before_policy) = request_full(
         &app,
         Method::GET,
