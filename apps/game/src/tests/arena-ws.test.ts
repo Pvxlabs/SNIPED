@@ -106,6 +106,7 @@ class FakeSocket implements ArenaStreamSocket {
   onerror: (() => void) | null = null;
   onclose: ((event: { readonly code: number; readonly reason: string }) => void) | null = null;
   readonly sent: string[] = [];
+  readonly closeCalls: { readonly code?: number; readonly reason?: string }[] = [];
 
   constructor(readonly url: string) {}
 
@@ -113,8 +114,9 @@ class FakeSocket implements ArenaStreamSocket {
     this.sent.push(data);
   }
 
-  close(): void {
-    this.onclose?.({ code: 1000, reason: 'client-closed' });
+  close(code?: number, reason?: string): void {
+    this.closeCalls.push({ code, reason });
+    this.onclose?.({ code: code ?? 1000, reason: reason ?? 'client-closed' });
   }
 
   open(): void {
@@ -365,6 +367,140 @@ describe('ArenaStreamClient', () => {
 
     connection.disconnect();
     expect(onConnectionState).toHaveBeenLastCalledWith('DISCONNECTED');
+  });
+
+  it('actively closes a silent half-open socket and reconnects after the heartbeat watchdog threshold', () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const factory: ArenaStreamSocketFactory = (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    };
+    const onConnectionState = vi.fn();
+    const connection = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-watchdog',
+        symbol: 'ETH-USDT',
+        heartbeatIntervalMs: 1_000,
+        reconnectInitialDelayMs: 100,
+        reconnectMaximumDelayMs: 400,
+      },
+      factory,
+    ).connect({ onConnectionState });
+
+    expect(sockets).toHaveLength(1);
+    sockets[0].open();
+
+    vi.advanceTimersByTime(1_000);
+    expect(sockets[0].sent).toContain(JSON.stringify({ type: 'ping' }));
+    expect(sockets[0].closeCalls).toHaveLength(0);
+
+    vi.advanceTimersByTime(1_000);
+    expect(sockets[0].closeCalls).toHaveLength(1);
+    expect(sockets[0].closeCalls[0].code).toBe(4000);
+    expect(onConnectionState).toHaveBeenCalledWith('RECONNECTING');
+
+    vi.advanceTimersByTime(100);
+    expect(sockets).toHaveLength(2);
+
+    connection.disconnect();
+  });
+
+  it('resets the heartbeat watchdog on incoming frames and does not reconnect while pongs arrive', () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const factory: ArenaStreamSocketFactory = (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    };
+    const onConnectionState = vi.fn();
+    const connection = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-pong',
+        symbol: 'ETH-USDT',
+        heartbeatIntervalMs: 1_000,
+        reconnectInitialDelayMs: 100,
+        reconnectMaximumDelayMs: 400,
+      },
+      factory,
+    ).connect({ onConnectionState });
+
+    sockets[0].open();
+    for (let i = 0; i < 3; i += 1) {
+      vi.advanceTimersByTime(1_000);
+      sockets[0].receive({ type: 'pong' });
+    }
+
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].closeCalls).toHaveLength(0);
+    expect(onConnectionState).not.toHaveBeenCalledWith('RECONNECTING');
+    connection.disconnect();
+  });
+
+  it('never trips the watchdog after disconnect, while CONNECTING, or when heartbeats are disabled', () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const factory: ArenaStreamSocketFactory = (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    };
+
+    // Still CONNECTING: no watchdog until open.
+    const connectingState = vi.fn();
+    const connecting = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-connecting',
+        heartbeatIntervalMs: 1_000,
+        reconnectInitialDelayMs: 100,
+      },
+      factory,
+    ).connect({ onConnectionState: connectingState });
+    vi.advanceTimersByTime(10_000);
+    expect(sockets).toHaveLength(1);
+    expect(connectingState).not.toHaveBeenCalledWith('RECONNECTING');
+    connecting.disconnect();
+
+    // Opened then disconnected: watchdog timer is cleared.
+    const disconnectedState = vi.fn();
+    const disconnected = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-disconnect',
+        heartbeatIntervalMs: 1_000,
+        reconnectInitialDelayMs: 100,
+      },
+      factory,
+    ).connect({ onConnectionState: disconnectedState });
+    sockets[1].open();
+    disconnected.disconnect();
+    vi.advanceTimersByTime(10_000);
+    expect(sockets).toHaveLength(2);
+    expect(disconnectedState).not.toHaveBeenCalledWith('RECONNECTING');
+    expect(disconnectedState).toHaveBeenLastCalledWith('DISCONNECTED');
+
+    // heartbeatIntervalMs <= 0 disables both pings and the watchdog.
+    const disabledState = vi.fn();
+    const disabled = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-disabled',
+        heartbeatIntervalMs: 0,
+        reconnectInitialDelayMs: 100,
+      },
+      factory,
+    ).connect({ onConnectionState: disabledState });
+    sockets[2].open();
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[2].sent).toHaveLength(0);
+    expect(disabledState).not.toHaveBeenCalledWith('RECONNECTING');
+    disabled.disconnect();
   });
 });
 

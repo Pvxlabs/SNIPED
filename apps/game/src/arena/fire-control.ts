@@ -1,4 +1,5 @@
 import type { ArenaRoundSnapshot } from '../api/arena-client.ts';
+import { resolveTakerFeeRate } from './fee-groups.ts';
 
 export type VolRegime = 'CALM' | 'ACTIVE' | 'SPIKE';
 export type StrikeAction = 'STRIKE_LONG' | 'STRIKE_SHORT' | 'HOLD_FIRE' | 'WAIT';
@@ -36,6 +37,7 @@ export interface FireControlTelemetry {
 export function computeFireControl(
   round: ArenaRoundSnapshot | null,
   fallbackLeverage: number,
+  takerFeeRateOverride?: number,
 ): FireControlTelemetry {
   const history = round?.history ?? [];
   if (!round || history.length === 0) {
@@ -170,7 +172,7 @@ export function computeFireControl(
     { key: 'REG', active: regOk && candidateDir !== null, tone: regOk && candidateDir !== null ? dirTone : 'off' },
   ];
   const score = lamps.filter((l) => l.active).length;
-  const takerFeeRate = round.taker_fee_rate ?? 0.00015;
+  const takerFeeRate = resolveTakerFeeRate(round, takerFeeRateOverride);
   const rtFeeBps = Math.max(0, takerFeeRate) * 2 * 10000;
   const feeVolFloorBps = rtFeeBps * 1.6;
   const lowVolNoise = vol15sBps < feeVolFloorBps;

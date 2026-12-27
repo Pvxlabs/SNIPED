@@ -259,6 +259,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
   private socket: ArenaStreamSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private disconnected = false;
 
@@ -277,6 +278,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
     this.disconnected = true;
     this.clearReconnectTimer();
     this.clearHeartbeatTimer();
+    this.clearHeartbeatWatchdog();
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -317,6 +319,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
 
     socket.onmessage = (event) => {
       if (this.disconnected || socket !== this.socket) return;
+      this.armHeartbeatWatchdog();
       this.handleMessage(event.data);
     };
 
@@ -329,6 +332,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
       if (this.disconnected || socket !== this.socket) return;
       this.socket = null;
       this.clearHeartbeatTimer();
+      this.clearHeartbeatWatchdog();
       this.scheduleReconnect();
     };
   }
@@ -355,7 +359,9 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
 
   private startHeartbeat(): void {
     this.clearHeartbeatTimer();
+    this.clearHeartbeatWatchdog();
     if (this.heartbeatIntervalMs <= 0) return;
+    this.armHeartbeatWatchdog();
     this.heartbeatTimer = setInterval(() => {
       if (this.disconnected || !this.socket) return;
       try {
@@ -366,10 +372,49 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
     }, this.heartbeatIntervalMs);
   }
 
+  private armHeartbeatWatchdog(): void {
+    this.clearHeartbeatWatchdog();
+    if (
+      this.disconnected ||
+      !this.socket ||
+      this.heartbeatIntervalMs <= 0
+    ) {
+      return;
+    }
+    this.heartbeatWatchdogTimer = setTimeout(() => {
+      this.heartbeatWatchdogTimer = null;
+      if (this.disconnected || !this.socket) return;
+      const staleSocket = this.socket;
+      this.socket = null;
+      this.clearHeartbeatTimer();
+      this.detachAndCloseSocket(staleSocket, 'Heartbeat timeout.');
+      this.scheduleReconnect();
+    }, this.heartbeatIntervalMs * 2);
+  }
+
+  private detachAndCloseSocket(socket: ArenaStreamSocket, reason: string): void {
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try {
+      socket.close(4000, reason);
+    } catch {
+      // Socket may already be closed.
+    }
+  }
+
   private clearHeartbeatTimer(): void {
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+  }
+
+  private clearHeartbeatWatchdog(): void {
+    if (this.heartbeatWatchdogTimer !== null) {
+      clearTimeout(this.heartbeatWatchdogTimer);
+      this.heartbeatWatchdogTimer = null;
     }
   }
 

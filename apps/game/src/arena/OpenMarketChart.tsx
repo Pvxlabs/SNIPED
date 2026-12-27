@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ArenaCandle, ArenaRoundSnapshot } from '../api/arena-client.ts';
 import type { FireControlTelemetry } from './fire-control.ts';
+import { resolveTakerFeeRate } from './fee-groups.ts';
 import { arenaSfx } from './arena-sfx.ts';
 import {
   clampYAxisZoom,
@@ -346,6 +347,7 @@ export function OpenMarketChart({
   fireControl,
   smcConfig: externalSmcConfig,
   smcResult: externalSmcResult,
+  takerFeeRate,
   toolbarRightEl,
   candles: candlesOverride,
   timeframe = '1s',
@@ -357,6 +359,7 @@ export function OpenMarketChart({
   readonly fireControl?: FireControlTelemetry;
   readonly smcConfig?: SmcConfig;
   readonly smcResult?: SmcComputationResult | null;
+  readonly takerFeeRate?: number;
   readonly toolbarRightEl?: HTMLDivElement | null;
   readonly candles?: readonly ArenaCandle[];
   readonly timeframe?: '1s' | '1m' | string;
@@ -542,17 +545,19 @@ export function OpenMarketChart({
     [sourceHistory],
   );
 
+  const activeTakerFeeRate = resolveTakerFeeRate(round, takerFeeRate);
+
   const smcResult = useMemo(() => {
     if (!indicators.smc) return null;
     if (externalSmcResult !== undefined) return externalSmcResult;
     const feeBps =
       smcConfig.roundTripFeeBps ??
-      (round.taker_fee_rate ?? 0.00015) * 20_000;
+      activeTakerFeeRate * 20_000;
     return computeSmartMoneyConcepts(allCandles, {
       ...smcConfig,
       roundTripFeeBps: feeBps,
     });
-  }, [allCandles, externalSmcResult, indicators.smc, smcConfig, round.taker_fee_rate]);
+  }, [activeTakerFeeRate, allCandles, externalSmcResult, indicators.smc, smcConfig]);
 
   const smcPlaybook = useMemo(() => {
     if (!indicators.smc || !smcResult) return null;
@@ -713,8 +718,7 @@ export function OpenMarketChart({
   const displayCandle =
     hover && allCandles[hover.candleIndex] ? allCandles[hover.candleIndex] : latestCandle;
   const lastPrice = round.mark_price;
-  const takerFeeRate = round.taker_fee_rate ?? 0.00015;
-  const rtFeeRate = takerFeeRate * 2;
+  const rtFeeRate = activeTakerFeeRate * 2;
   const breakevenPrice =
     round.position_side !== 'FLAT' && round.entry_price !== null
       ? round.position_side === 'LONG'

@@ -553,7 +553,7 @@ describe('PerpetualArena', () => {
       await Promise.resolve();
     });
 
-    expect(within(dialog).getByText('$2512.75')).toBeTruthy();
+    expect(within(dialog).getByText('$2,512.75')).toBeTruthy();
     const hotVol = within(dialog).getByText('15.3 bp');
     expect(hotVol.classList.contains('txt-hot')).toBe(true);
     expect(within(dialog).getByText('5m 32.8 bp')).toBeTruthy();
@@ -588,10 +588,10 @@ describe('PerpetualArena', () => {
     fetchSpy.mockImplementationOnce(() => new Promise<Response>(() => {}));
     fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
     const reopened = screen.getByRole('dialog', { name: /Select Arena Market/i });
-    // Reopening with cached markets shows latest valid price ($2512.75, not stale $1999.00) and no loading flicker
+    // Reopening with cached markets shows latest valid price ($2,512.75, not stale $1,999.00) and no loading flicker
     expect(reopened.querySelector('.arena-market-loading')).toBeNull();
-    expect(within(reopened).getByText('$2512.75')).toBeTruthy();
-    expect(within(reopened).queryByText('$1999.00')).toBeNull();
+    expect(within(reopened).getByText('$2,512.75')).toBeTruthy();
+    expect(within(reopened).queryByText('$1,999.00')).toBeNull();
   });
 
   it('shows non-blocking Pre-Trade R:R Guard on LONG/SHORT hover and latches first-shot SMC snapshot (manual & remote Agent) for settlement grade', async () => {
@@ -837,5 +837,109 @@ describe('PerpetualArena', () => {
     expect(btcRow?.textContent).toContain('RT 3 bp');
     expect(zecRow?.textContent).toContain('2 bp');
     expect(zecRow?.textContent).toContain('RT 4 bp');
+  });
+
+  it('shows ZEC-USDT GRP B · 2bp in session panel when the round snapshot omits fee_group', async () => {
+    const snap = makeSnapshot({ symbol: 'ZEC-USDT' });
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockResolvedValue(snap),
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-zec"
+        symbol="ZEC-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('GRP B · 2bp · 100x')).toBeTruthy();
+    expect(screen.getAllByText('2bp').length).toBeGreaterThan(0);
+  });
+
+  it('formats market modal mark prices with thousands separators, ZEC precision, and null fallback', async () => {
+    const snap = makeSnapshot();
+    const client = {
+      baseUrl: 'https://sniped.test',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockResolvedValue(snap),
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+    const marketRows: ArenaMarketSummary[] = [
+      {
+        symbol: 'BTC-USDT',
+        category: 'CRYPTO',
+        fee_group: 'A',
+        taker_fee_rate: 0.00015,
+        taker_fee_bps: 1.5,
+        round_trip_fee_bps: 3.0,
+        mark_price: 104500.25,
+        change_60s_pct: 0.42,
+        vol_60s_bps: 12.5,
+        vol_5m_bps: 22.1,
+        volume_60s_usdt: 1250000,
+        available: true,
+      },
+      {
+        symbol: 'ZEC-USDT',
+        category: 'CRYPTO',
+        fee_group: 'B',
+        taker_fee_rate: 0.0002,
+        taker_fee_bps: 2.0,
+        round_trip_fee_bps: 4.0,
+        mark_price: 512.34,
+        change_60s_pct: -0.15,
+        vol_60s_bps: 9.4,
+        vol_5m_bps: 18.2,
+        volume_60s_usdt: 88000,
+        available: true,
+      },
+      {
+        symbol: 'ETH-USDT',
+        category: 'CRYPTO',
+        fee_group: 'A',
+        taker_fee_rate: 0.00015,
+        taker_fee_bps: 1.5,
+        round_trip_fee_bps: 3.0,
+        mark_price: null,
+        change_60s_pct: 0.1,
+        vol_60s_bps: 8.1,
+        vol_5m_bps: 19.4,
+        volume_60s_usdt: 145000,
+        available: true,
+      },
+    ];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ markets: marketRows }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-modal-px"
+        symbol="BTC-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    await waitFor(() => {
+      expect(within(dialog).getByText('$104,500.25')).toBeTruthy();
+    });
+    const btcRow = within(dialog).getByText('BTC-USDT').closest('tr');
+    const zecRow = within(dialog).getByText('ZEC-USDT').closest('tr');
+    const ethRow = within(dialog).getByText('ETH-USDT').closest('tr');
+    expect(btcRow?.textContent).toContain('$104,500.25');
+    expect(zecRow?.textContent).toContain('$512.34');
+    expect(within(ethRow!).getByText('--')).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalled();
   });
 });

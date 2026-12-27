@@ -34,9 +34,11 @@ import {
 import {
   captureSmcEntrySnapshot,
   evaluatePreTradeGuard,
+  fmtSmcPrice,
   gradeRoundSmcExecution,
   type SmcEntrySnapshot,
 } from './smc-playbook.ts';
+import { resolveActiveFee } from './fee-groups.ts';
 import {
   computeSmartMoneyConcepts,
   readStoredSmcConfig,
@@ -203,6 +205,18 @@ export function PerpetualArena({
   const [minuteCandles, setMinuteCandles] = useState<readonly ArenaCandle[]>([]);
   const [minuteLoading, setMinuteLoading] = useState(false);
   const [candleReloadNonce, setCandleReloadNonce] = useState(0);
+  const [marketModalOpen, setMarketModalOpen] = useState(false);
+  const [markets, setMarkets] = useState<ArenaMarketSummary[]>([]);
+  const [marketsLoading, setMarketsLoading] = useState(false);
+  const [toolbarRightEl, setToolbarRightEl] = useState<HTMLDivElement | null>(null);
+  const marketsRef = useRef<ArenaMarketSummary[]>(markets);
+  marketsRef.current = markets;
+  const marketsReqSeqRef = useRef(0);
+  const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
+  const activeFee = resolveActiveFee(symbol, round, displayMarkets);
+  const activeFeeGrp = activeFee.feeGroup;
+  const activeFeeRate = activeFee.takerFeeRate;
+  const activeFeeBp = activeFee.feeBp;
   const [targetMode, setTargetMode] = useState<SnipeTargetMode>('QUICK');
   const [autoBeEnabled, setAutoBeEnabled] = useState(true);
   const [hoveredSide, setHoveredSide] = useState<'LONG' | 'SHORT' | null>(null);
@@ -627,9 +641,14 @@ export function PerpetualArena({
           !firstEntrySnapshotsRef.current.has(active.round_id)
         ) {
           const preCandles = normalizeArenaChartCandles(active.history ?? []);
+          const activeFeeNow = resolveActiveFee(
+            symbol,
+            active,
+            marketsRef.current.length > 0 ? marketsRef.current : FALLBACK_MARKETS,
+          );
           const feeBps =
             smcConfig.roundTripFeeBps ??
-            (active.taker_fee_rate ?? 0.00015) * 20_000;
+            activeFeeNow.takerFeeRate * 20_000;
           const preSmc =
             preCandles.length > 0
               ? computeSmartMoneyConcepts(preCandles, {
@@ -637,7 +656,7 @@ export function PerpetualArena({
                   roundTripFeeBps: feeBps,
                 })
               : null;
-          const preFc = computeFireControl(active, leverageChoice);
+          const preFc = computeFireControl(active, leverageChoice, activeFeeNow.takerFeeRate);
           if (firstEntrySnapshotsRef.current.size >= 16) {
             const oldestKey = firstEntrySnapshotsRef.current.keys().next().value;
             if (oldestKey !== undefined) {
@@ -745,7 +764,7 @@ export function PerpetualArena({
         setBusyAction(null);
       }
     },
-    [accessToken, client, handleApiError, leverageChoice, marginChoice, onOpenLogin, pulseSkill, pushCallout, smcConfig, triggerLaserFx],
+    [accessToken, client, handleApiError, leverageChoice, marginChoice, onOpenLogin, pulseSkill, pushCallout, smcConfig, symbol, triggerLaserFx],
   );
 
   const activeTargetSpec =
@@ -867,7 +886,7 @@ export function PerpetualArena({
     const netUsd = inconsistentFixture ? active.unrealized_pnl : active.net_pnl;
     const roePct = (netUsd / marginBase) * 100;
     const effLev = Math.max(1, active.effective_leverage ?? leverageChoice);
-    const takerRate = active.taker_fee_rate ?? 0.00015;
+    const takerRate = activeFeeRate;
     const rtFeeBps = Math.max(0, takerRate) * 2 * 10000;
     const safeRoePct = Math.max(8, (rtFeeBps * effLev) / 100 * 2.5);
     const posKey = `${active.round_id}:${active.round_number}:${active.position_side}:${active.entry_price ?? 0}:${active.position_stacks ?? 1}`;
@@ -895,7 +914,7 @@ export function PerpetualArena({
     void sendAction('CLOSE').finally(() => {
       autoCloseInFlightRef.current = false;
     });
-  }, [autoBeEnabled, busyAction, leverageChoice, round, sendAction, targetMode]);
+  }, [activeFeeRate, autoBeEnabled, busyAction, leverageChoice, round, sendAction, targetMode]);
 
   // Instant keyboard controls (A/Up=LONG, S/Down=SHORT, X/Space=CLOSE, 1-4=Skills, Enter=Next Round)
   useEffect(() => {
@@ -945,8 +964,8 @@ export function PerpetualArena({
   const isRunning = round?.status === 'RUNNING';
 
   const fireControl = useMemo(
-    () => computeFireControl(round, leverageChoice),
-    [round, leverageChoice],
+    () => computeFireControl(round, leverageChoice, activeFeeRate),
+    [round, leverageChoice, activeFeeRate],
   );
 
   // Reuse a single Smart Money Concepts computation across chart HUD, Pre-Trade Guard,
@@ -963,12 +982,12 @@ export function PerpetualArena({
     if (arenaChartCandles.length === 0) return null;
     const feeBps =
       smcConfig.roundTripFeeBps ??
-      (round?.taker_fee_rate ?? 0.00015) * 20_000;
+      activeFeeRate * 20_000;
     return computeSmartMoneyConcepts(arenaChartCandles, {
       ...smcConfig,
       roundTripFeeBps: feeBps,
     });
-  }, [arenaChartCandles, round?.taker_fee_rate, smcConfig]);
+  }, [activeFeeRate, arenaChartCandles, smcConfig]);
 
   // Synchronously latch the first-entry SMC snapshot when position_side transitions
   // from FLAT -> LONG | SHORT (covers manual HTTP action and MICROFM-V4R2 WS pushes).
@@ -1084,14 +1103,6 @@ export function PerpetualArena({
       void startFreshRound(symbol, marginChoice, nextLev);
     }
   };
-
-  const [marketModalOpen, setMarketModalOpen] = useState(false);
-  const [markets, setMarkets] = useState<ArenaMarketSummary[]>([]);
-  const [marketsLoading, setMarketsLoading] = useState(false);
-  const [toolbarRightEl, setToolbarRightEl] = useState<HTMLDivElement | null>(null);
-  const marketsRef = useRef<ArenaMarketSummary[]>(markets);
-  marketsRef.current = markets;
-  const marketsReqSeqRef = useRef(0);
 
   const handleErrorReset = useCallback(() => {
     setArenaError(null);
@@ -1215,16 +1226,6 @@ export function PerpetualArena({
     return `$${val.toFixed(0)}`;
   };
 
-  const fmtMarkPx = (val: number | null): string => {
-    if (val === null || !Number.isFinite(val)) return '--';
-    if (val >= 100) return val.toFixed(2);
-    if (val >= 1) return val.toFixed(3);
-    return val.toFixed(4);
-  };
-
-  const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
-  const activeFeeGrp = round?.fee_group ?? (['ETH-USDT', 'SOL-USDT', 'BTC-USDT'].includes(symbol) ? 'A' : ['NVDA-USDT', 'TSLA-USDT', 'MSTR-USDT', 'MU-USDT'].includes(symbol) ? 'C' : 'B');
-  const activeFeeBp = ((round?.taker_fee_rate ?? (activeFeeGrp === 'A' ? 0.00015 : activeFeeGrp === 'C' ? 0.000065 : 0.0002)) * 10000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
   const pairSwitchLocked = isRunning && side !== 'FLAT';
 
   return (
@@ -1354,7 +1355,7 @@ export function PerpetualArena({
                 <div className="arena-toolbar-metrics">
                   <span className="arena-toolbar-chip">
                     <em>MARK</em>
-                    <strong>{round?.mark_price ? `$${fmtMarkPx(round.mark_price)}` : '--'}</strong>
+                    <strong>{fmtSmcPrice(round?.mark_price)}</strong>
                   </span>
                   <span className="arena-toolbar-chip">
                     <em>VOL 15S</em>
@@ -1423,7 +1424,7 @@ export function PerpetualArena({
                               </td>
                               <td>
                                 <div className="arena-mkt-px-cell">
-                                  <strong>{m.mark_price !== null ? `$${fmtMarkPx(m.mark_price)}` : '--'}</strong>
+                                  <strong>{fmtSmcPrice(m.mark_price)}</strong>
                                   {chg !== null && (
                                     <span className={chg >= 0 ? 'txt-up' : 'txt-dn'}>
                                       {chg >= 0 ? '+' : ''}{chg.toFixed(2)}%
@@ -1472,6 +1473,7 @@ export function PerpetualArena({
                   fireControl={fireControl}
                   smcConfig={smcConfig}
                   smcResult={arenaSmcResult}
+                  takerFeeRate={activeFeeRate}
                   toolbarRightEl={toolbarRightEl}
                   candles={mergedMinuteCandles}
                   timeframe={chartTimeframe}
@@ -1916,7 +1918,7 @@ export function PerpetualArena({
           <section className="arena-session-panel" aria-label="Session Net PnL">
             <div className="session-panel-head">
               <strong>SESSION NET PnL</strong>
-              <span>GRP {round?.fee_group ?? 'A'} · {((round?.taker_fee_rate ?? 0.00015) * 10000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}bp · {lev}x</span>
+              <span>GRP {activeFeeGrp} · {activeFeeBp}bp · {lev}x</span>
             </div>
             <div className="session-panel-rows">
               <div className="session-stat-row is-hero">
