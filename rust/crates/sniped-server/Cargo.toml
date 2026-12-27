@@ -12,12 +12,14 @@ path = "src/main.rs"
 axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sniped-arena = { path = "../sniped-arena" }
 sniped-auth = { path = "../sniped-auth" }
 sniped-core = { path = "../sniped-core" }
 sniped-market = { path = "../sniped-market" }
+sqlx.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

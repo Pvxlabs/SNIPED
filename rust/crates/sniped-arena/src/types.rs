@@ -26,6 +26,9 @@ pub const AGENT_INDICATOR_MAX_SERIES: usize = 12;
 pub const AGENT_INDICATOR_MAX_POINTS: usize = 120;
 pub const AGENT_INDICATOR_TTL_SECONDS: f64 = 60.0;
 
+pub const STARTING_BANKROLL_USDT: f64 = 1000.0;
+pub const MAX_STORED_ATTRIBUTIONS: usize = 500;
+
 /// Python-compatible `round(value, decimals)`.
 ///
 /// Python rounds the shortest decimal representation (half-to-even on the
@@ -384,6 +387,7 @@ impl ArenaSmcZoneGate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ArenaAgentPolicy {
     pub policy_version: u32,
     pub updated_at: String,
@@ -754,10 +758,16 @@ impl ArenaConditionalTriggers {
     }
 }
 
+fn default_attribution_direction() -> String {
+    "FLAT".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArenaRoundAttribution {
     pub round_number: u32,
     pub symbol: String,
+    #[serde(default = "default_attribution_direction")]
+    pub direction: String,
     pub outcome: String,
     pub end_reason: String,
     pub initial_margin: f64,
@@ -771,6 +781,216 @@ pub struct ArenaRoundAttribution {
     pub actor: String,
     pub policy_version: u32,
     pub settled_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ArenaSymbolStatsRecord {
+    pub rounds: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub net_pnl_usdt: f64,
+    pub best_trade_usdt: Option<f64>,
+    pub worst_trade_usdt: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PersistedPlayerStats {
+    pub rounds_started: u32,
+    pub rounds_played: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub win_streak: u32,
+    pub cumulative_pnl: f64,
+    pub cumulative_fees: f64,
+    pub by_symbol: BTreeMap<String, ArenaSymbolStatsRecord>,
+}
+
+fn empty_json_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+fn default_shadow_status() -> String {
+    "NO-GO".to_string()
+}
+
+fn default_shadow_model() -> String {
+    "MicroFM".to_string()
+}
+
+fn deserialize_f64_or_null<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f64>::deserialize(deserializer)?;
+    Ok(opt.filter(|value| value.is_finite()).unwrap_or(0.0))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShadowFleetSymbolEntry {
+    pub symbol: String,
+    #[serde(default)]
+    pub fee_group: String,
+    #[serde(default)]
+    pub trades: u32,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub trading_days: f64,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub win_rate_pct: f64,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub net_ev_usdt: f64,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub net_ev_bp: f64,
+    #[serde(default)]
+    pub bootstrap_p05_usdt: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub max_drawdown_pct: f64,
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
+    pub total_net_pnl_usdt: f64,
+    #[serde(default = "empty_json_object")]
+    pub gates: Value,
+    #[serde(default = "default_shadow_status")]
+    pub status: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShadowFleetScoreboard {
+    #[serde(default = "now_iso")]
+    pub updated_at: String,
+    #[serde(default = "default_shadow_model")]
+    pub model: String,
+    #[serde(default)]
+    pub symbols: Vec<ShadowFleetSymbolEntry>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ShadowFleetScoreboard {
+    pub fn parse_and_normalize(value: &Value) -> Result<Self, String> {
+        let Some(object) = value.as_object() else {
+            return Err("shadow scoreboard payload must be a JSON object".to_string());
+        };
+        if let Some(symbols_val) = object.get("symbols") {
+            if !symbols_val.is_array() {
+                return Err("symbols must be an array".to_string());
+            }
+        } else {
+            return Err("symbols is required and must be an array".to_string());
+        }
+        let mut board: Self = serde_json::from_value(value.clone())
+            .map_err(|err| format!("invalid shadow scoreboard payload: {err}"))?;
+        if board.symbols.len() > 64 {
+            return Err("symbols must contain at most 64 entries".to_string());
+        }
+        let clean_updated = board.updated_at.trim();
+        board.updated_at = if clean_updated.is_empty() {
+            now_iso()
+        } else {
+            clean_updated.chars().take(64).collect()
+        };
+        let clean_model = board.model.trim();
+        if clean_model.is_empty() {
+            board.model = default_shadow_model();
+        } else if clean_model.chars().count() > 80 {
+            return Err("model must be at most 80 characters".to_string());
+        } else {
+            board.model = clean_model.to_string();
+        }
+        for entry in &mut board.symbols {
+            let sym = entry.symbol.trim().to_ascii_uppercase();
+            if sym.is_empty() || sym.chars().count() > 24 {
+                return Err("each symbol entry must have a symbol between 1 and 24 characters".to_string());
+            }
+            entry.symbol = sym;
+            let fg = entry.fee_group.trim().to_ascii_uppercase();
+            entry.fee_group = if fg.is_empty() {
+                resolve_fee_group(&entry.symbol).0.to_string()
+            } else {
+                fg.chars().take(8).collect()
+            };
+            entry.bootstrap_p05_usdt = entry.bootstrap_p05_usdt.filter(|v| v.is_finite());
+            let st = entry.status.trim().to_ascii_uppercase();
+            entry.status = if st.is_empty() {
+                default_shadow_status()
+            } else {
+                st.chars().take(24).collect()
+            };
+        }
+        Ok(board)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaScoreboardSymbolRow {
+    pub symbol: String,
+    pub rounds: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub win_rate_pct: f64,
+    pub net_pnl_usdt: f64,
+    pub avg_pnl_usdt: f64,
+    pub best_trade_usdt: f64,
+    pub worst_trade_usdt: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaTradeHistoryRow {
+    pub round_number: u32,
+    pub settled_at: String,
+    pub symbol: String,
+    pub direction: String,
+    pub outcome: String,
+    pub end_reason: String,
+    pub hold_seconds: f64,
+    pub mfe_pct: f64,
+    pub mae_pct: f64,
+    pub net_pnl_usdt: f64,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaScoreboardResponse {
+    pub starting_bankroll_usdt: f64,
+    pub account_equity_usdt: f64,
+    pub cumulative_pnl_usdt: f64,
+    pub roi_pct: f64,
+    pub rounds_played: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub win_rate_pct: f64,
+    pub win_streak: u32,
+    pub arenas: Vec<ArenaScoreboardSymbolRow>,
+    pub trade_history: Vec<ArenaTradeHistoryRow>,
+    pub shadow_fleet: Option<ShadowFleetScoreboard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedUserArenaState {
+    pub user_id: Uuid,
+    #[serde(default)]
+    pub policy: Option<ArenaAgentPolicy>,
+    #[serde(default)]
+    pub triggers: Option<ArenaConditionalTriggers>,
+    #[serde(default)]
+    pub stats: PersistedPlayerStats,
+    #[serde(default)]
+    pub attributions: Vec<ArenaRoundAttribution>,
+    #[serde(default)]
+    pub shadow_scoreboard: Option<ShadowFleetScoreboard>,
+    #[serde(default = "now_iso")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PersistedArenaSnapshot {
+    pub version: u32,
+    pub updated_at: String,
+    pub users: BTreeMap<Uuid, PersistedUserArenaState>,
+    pub latest_shadow_scoreboard: Option<ShadowFleetScoreboard>,
 }
 
 /// Helper for server request deserialization of policy patch.

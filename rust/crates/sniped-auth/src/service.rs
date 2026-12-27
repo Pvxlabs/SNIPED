@@ -227,6 +227,13 @@ impl AuthService {
         }
     }
 
+    pub fn pg_pool(&self) -> Option<sqlx::PgPool> {
+        match &self.backend {
+            AuthBackend::Memory(_) => None,
+            AuthBackend::Postgres(backend) => Some(backend.pool().clone()),
+        }
+    }
+
     pub fn validate_registration(input: RegistrationInput) -> Result<RegistrationInput, AuthError> {
         let email = input.email.trim().to_lowercase();
         if !is_valid_email(&email) {

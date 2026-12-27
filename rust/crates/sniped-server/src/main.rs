@@ -8,7 +8,8 @@ use sniped_auth::{
 };
 use sniped_core::{MarketConfig, ServerConfig};
 use sniped_market::MarketEngine;
-use sniped_server::router_with_auth;
+use sniped_server::persistence::{build_persistent_arena_engine, DEFAULT_DEBOUNCE_DURATION};
+use sniped_server::router_with_arena_and_auth;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -24,16 +25,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_settings = AuthSettings::from_env()
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     let auth = build_auth_service(auth_settings).await;
+    let pg_pool = auth.pg_pool();
+    let (arena, persistence) = build_persistent_arena_engine(
+        (*engine).clone(),
+        pg_pool,
+        None,
+        DEFAULT_DEBOUNCE_DURATION,
+    )
+    .await;
 
-    let app = router_with_auth((*engine).clone(), auth);
+    let app = router_with_arena_and_auth((*engine).clone(), arena, auth);
     let listener = tokio::net::TcpListener::bind(&server_config.bind_addr).await?;
     tracing::info!(
-        "sniped-server (rust) listening on {}",
-        listener.local_addr()?
+        "sniped-server (rust) listening on {} (arena_persistence={})",
+        listener.local_addr()?,
+        persistence.backend_kind()
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    persistence.shutdown().await;
     handles.abort();
     Ok(())
 }
@@ -53,7 +64,9 @@ async fn build_auth_service(settings: AuthSettings) -> AuthService {
                 return AuthService::postgres(settings, backend);
             }
             Ok(Err(error)) => {
-                tracing::warn!("postgres auth unavailable ({error}); falling back to memory backend");
+                tracing::warn!(
+                    "postgres auth unavailable ({error}); falling back to memory backend"
+                );
             }
             Err(_) => {
                 tracing::warn!("postgres auth connect timed out; falling back to memory backend");
@@ -66,6 +79,25 @@ async fn build_auth_service(settings: AuthSettings) -> AuthService {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
     tracing::info!("shutdown signal received");
 }

@@ -940,3 +940,142 @@ fn policy_triggers_indicators_and_attribution_state_structures() {
     assert_eq!(attributions[0].end_reason, "AGENT_CLOSE");
     assert_eq!(attributions[0].actor, "S1 · MICROFM");
 }
+
+
+#[test]
+fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_tuned_policy() {
+    use sniped_arena::{AtomicJsonArenaFile, ShadowFleetScoreboard};
+
+    let tmp_dir = std::env::temp_dir().join(format!("sniped_arena_test_{}", uuid::Uuid::new_v4()));
+    let json_path = tmp_dir.join("arena_state.json");
+    let store = AtomicJsonArenaFile::new(&json_path);
+
+    let (engine, clock, market) = engine_with_clock(100.0, 0.3, 5000.0);
+    let user_id = uuid::Uuid::new_v4();
+
+    // Tune policy multiple times up to v4 — must NEVER reset to v1 or hardcoded v2 on reload.
+    for (bias, thresh, reason) in [
+        (sniped_arena::ArenaDirectionalBias::LongOnly, 0.64, "tune 1"),
+        (sniped_arena::ArenaDirectionalBias::ShortOnly, 0.71, "tune 2"),
+        (sniped_arena::ArenaDirectionalBias::Both, 0.77, "tune 3"),
+    ] {
+        engine
+            .update_policy(
+                user_id,
+                ArenaPolicyPatch {
+                    symbol: Some("NVDA-USDT".to_string()),
+                    directional_bias: Some(bias),
+                    microfm_threshold: Some(thresh),
+                    tp_roe_pct: Some(55.0),
+                    ..ArenaPolicyPatch::default()
+                },
+                "S2 · GEMINI",
+                Some(reason),
+            )
+            .unwrap();
+    }
+    assert_eq!(engine.get_policy(user_id).policy_version, 4);
+
+    // Arm conditional triggers
+    let mut triggers = engine.get_triggers(user_id);
+    triggers.enabled = true;
+    triggers.actor = "S2 · GEMINI".to_string();
+    triggers.long_when = Some("flow > 0.15".to_string());
+    engine.set_triggers(user_id, triggers).unwrap();
+
+    // Play 505 settled rounds across NVDA-USDT and ETH-USDT to verify 500-cap + lifetime per-symbol stats
+    for idx in 0..505 {
+        let sym = if idx % 2 == 0 { "NVDA-USDT" } else { "ETH-USDT" };
+        market.set_price(100.0);
+        let round = engine.start_round(user_id, sym, 10.0, 100, Some("S1 · MICROFM".to_string()));
+        let side = if idx % 3 == 0 {
+            ArenaActionType::Short
+        } else {
+            ArenaActionType::Long
+        };
+        engine
+            .execute_action(user_id, round.round_id, side, ActionOptions::default())
+            .unwrap();
+        clock.advance(2.0);
+        market.set_price(if side == ArenaActionType::Long { 100.4 } else { 99.6 });
+        engine
+            .execute_action(
+                user_id,
+                round.round_id,
+                ArenaActionType::Close,
+                ActionOptions {
+                    actor: Some("S1 · MICROFM".to_string()),
+                    ..ActionOptions::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let shadow_payload = json!({
+        "updated_at": "2026-12-27T21:00:00Z",
+        "model": "MicroFM-v4r2",
+        "symbols": [
+            {
+                "symbol": "NVDA-USDT",
+                "fee_group": "C",
+                "trades": 220,
+                "trading_days": 3.5,
+                "win_rate_pct": 62.5,
+                "net_ev_usdt": 0.42,
+                "net_ev_bp": 4.2,
+                "bootstrap_p05_usdt": 0.18,
+                "max_drawdown_pct": 3.8,
+                "total_net_pnl_usdt": 92.4,
+                "gates": {"samples_200": true, "days_3": true},
+                "status": "GO"
+            }
+        ]
+    });
+    let shadow = ShadowFleetScoreboard::parse_and_normalize(&shadow_payload).unwrap();
+    engine.set_shadow_scoreboard(user_id, shadow);
+
+    // Save atomically to disk and hydrate into a fresh ArenaEngine
+    let exported = engine.export_all_persisted_state();
+    store.save_atomic(exported).unwrap();
+    assert!(json_path.exists());
+
+    let loaded = store.load().unwrap().expect("snapshot must exist");
+    let (restarted, _clock2, _market2) = engine_with_clock(100.0, 0.1, 9000.0);
+    restarted.hydrate_persisted_states(
+        loaded.users.into_values().collect(),
+        loaded.latest_shadow_scoreboard,
+    );
+
+    let restored_policy = restarted.get_policy(user_id);
+    assert_eq!(restored_policy.policy_version, 4);
+    assert_eq!(restored_policy.symbol, "NVDA-USDT");
+    assert_eq!(restored_policy.microfm_threshold, 0.77);
+    assert_eq!(restored_policy.tp_roe_pct, 55.0);
+
+    let restored_triggers = restarted.get_triggers(user_id);
+    assert!(restored_triggers.enabled);
+    assert_eq!(restored_triggers.version, 1);
+    assert_eq!(restored_triggers.long_when.as_deref(), Some("flow > 0.15"));
+
+    let sb = restarted.get_scoreboard(user_id, 500);
+    assert_eq!(sb.starting_bankroll_usdt, 1000.0);
+    assert!((sb.account_equity_usdt - (1000.0 + sb.cumulative_pnl_usdt)).abs() < 0.01);
+    assert_eq!(sb.rounds_played, 505);
+    assert_eq!(sb.trade_history.len(), 500);
+    assert_eq!(sb.arenas.len(), 2);
+    assert_eq!(
+        sb.arenas.iter().map(|a| a.rounds).sum::<u32>(),
+        505,
+        "lifetime per-arena round counts must survive 500 attribution truncation"
+    );
+    assert!(sb.trade_history.iter().all(|row| row.direction == "LONG" || row.direction == "SHORT"));
+    let sf = sb.shadow_fleet.expect("shadow fleet restored");
+    assert_eq!(sf.model, "MicroFM-v4r2");
+    assert_eq!(sf.symbols[0].status, "GO");
+
+    // Next started round continues monotonically past 505
+    let next_round = restarted.start_round(user_id, "NVDA-USDT", 10.0, 100, None);
+    assert!(next_round.round_number > 505);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

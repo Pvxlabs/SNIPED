@@ -3,10 +3,11 @@
 pub mod agent_handlers;
 pub mod arena_handlers;
 pub mod auth_handlers;
+pub mod persistence;
 pub mod state;
 pub mod stream;
 
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 
 use sniped_arena::{ArenaEngine, MarketEngineAdapter};
@@ -26,6 +27,15 @@ pub fn router(engine: MarketEngine) -> Router {
 /// Build the full router with an injected auth service (PostgreSQL or memory).
 pub fn router_with_auth(engine: MarketEngine, auth: AuthService) -> Router {
     build_router(AppState::with_auth(engine, auth))
+}
+
+/// Build the full router with both an injected `ArenaEngine` (e.g. persistent) and `AuthService`.
+pub fn router_with_arena_and_auth(
+    engine: MarketEngine,
+    arena: ArenaEngine,
+    auth: AuthService,
+) -> Router {
+    build_router(AppState::new(engine, arena, auth))
 }
 
 /// Convenience builder for tests using explicit auth settings and memory backend.
@@ -59,6 +69,10 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/v1/arena/markets", get(arena_handlers::list_markets))
         .route("/api/v1/arena/candles", get(arena_handlers::get_candles))
         .route("/api/v1/arena/stats", get(arena_handlers::get_stats))
+        .route(
+            "/api/v1/arena/scoreboard",
+            get(arena_handlers::get_scoreboard),
+        )
         .route("/api/v1/arena/rounds", post(arena_handlers::start_round))
         .route(
             "/api/v1/arena/rounds/active",
@@ -82,6 +96,11 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/v1/arena/agent/indicators",
             post(agent_handlers::post_indicators),
+        )
+        .route(
+            "/api/v1/arena/agent/shadow-scoreboard",
+            put(agent_handlers::put_shadow_scoreboard)
+                .post(agent_handlers::put_shadow_scoreboard),
         )
         .route(
             "/api/v1/arena/agent/triggers",

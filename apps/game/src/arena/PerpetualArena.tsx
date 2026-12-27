@@ -20,6 +20,7 @@ import {
   SettingsModal,
   type SettingsTab,
 } from './SettingsModal.tsx';
+import { ScoreboardView } from './ScoreboardView.tsx';
 import { TopbarMenu } from './TopbarMenu.tsx';
 import {
   SystemErrorModal,
@@ -199,6 +200,7 @@ export function PerpetualArena({
   const [agentTriggers, setAgentTriggers] = useState<ArenaConditionalTriggers | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [lastSettingsTab, setLastSettingsTab] = useState<SettingsTab>('account');
+  const [scoreboardOpen, setScoreboardOpen] = useState(false);
   const [wsStreamLive, setWsStreamLive] = useState(false);
   const [smcConfig, setSmcConfig] = useState<SmcConfig>(() => readStoredSmcConfig());
   const [chartTimeframe, setChartTimeframe] = useState<'1s' | '1m'>('1s');
@@ -919,7 +921,7 @@ export function PerpetualArena({
   // Instant keyboard controls (A/Up=LONG, S/Down=SHORT, X/Space=CLOSE, 1-4=Skills, Enter=Next Round)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (settingsTab !== null || arenaError !== null) {
+      if (settingsTab !== null || arenaError !== null || scoreboardOpen) {
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -959,7 +961,7 @@ export function PerpetualArena({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [arenaError, sendAction, settingsTab, startFreshRound, symbol]);
+  }, [arenaError, scoreboardOpen, sendAction, settingsTab, startFreshRound, symbol]);
 
   const isRunning = round?.status === 'RUNNING';
 
@@ -1236,6 +1238,27 @@ export function PerpetualArena({
           <span>SNIPED</span>
         </div>
         <div className="arena-topbar-right">
+          <button
+            type="button"
+            className={`sniped-topbar-btn${scoreboardOpen ? ' is-active' : ''}`}
+            data-testid="topbar-scoreboard-btn"
+            aria-pressed={scoreboardOpen}
+            onClick={() => setScoreboardOpen((prev) => !prev)}
+          >
+            <svg
+              className="sniped-topbar-btn-icon"
+              width="12"
+              height="11"
+              viewBox="0 0 12 11"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect x="1" y="5.5" width="2.2" height="4.5" stroke="currentColor" strokeWidth="1.2" />
+              <rect x="4.9" y="1.5" width="2.2" height="8.5" stroke="currentColor" strokeWidth="1.2" />
+              <rect x="8.8" y="3.5" width="2.2" height="6.5" stroke="currentColor" strokeWidth="1.2" />
+            </svg>
+            <span>SCOREBOARD</span>
+          </button>
           <TopbarMenu
             isOpen={settingsTab !== null}
             onToggle={() =>
@@ -1245,6 +1268,16 @@ export function PerpetualArena({
         </div>
       </header>
 
+      {scoreboardOpen ? (
+        <ScoreboardView
+          client={client}
+          accessToken={accessToken}
+          fallbackStats={round?.stats ?? null}
+          onBack={() => setScoreboardOpen(false)}
+          onUnauthorized={onUnauthorized}
+          onOpenLogin={onOpenLogin}
+        />
+      ) : (
       <div className="arena-workspace">
         <section className="arena-left">
           {/* Core 10 USDT Equity Gauge + 60s Clock + Position Summary */}
@@ -1928,12 +1961,6 @@ export function PerpetualArena({
                 </strong>
               </div>
               <div className="session-stat-row">
-                <span>TAKER FEES</span>
-                <strong className="txt-amber">
-                  -${Math.abs(round?.stats.cumulative_fees ?? 0).toFixed(2)}
-                </strong>
-              </div>
-              <div className="session-stat-row">
                 <span>WIN RATE</span>
                 <strong className="session-wr-val">
                   {(round?.stats.rounds_played ?? 0) > 0
@@ -1964,6 +1991,7 @@ export function PerpetualArena({
 
         </aside>
       </div>
+      )}
 
       {settingsTab !== null && (
         <SettingsModal

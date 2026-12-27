@@ -190,6 +190,68 @@ export interface MintArenaAgentKeyResponse {
   readonly scope: string;
 }
 
+export interface ArenaScoreboardSymbolRow {
+  readonly symbol: string;
+  readonly rounds: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly win_rate_pct: number;
+  readonly net_pnl_usdt: number;
+  readonly avg_pnl_usdt: number;
+  readonly best_trade_usdt: number;
+  readonly worst_trade_usdt: number;
+}
+
+export interface ArenaTradeHistoryRow {
+  readonly round_number: number;
+  readonly settled_at: string;
+  readonly symbol: string;
+  readonly direction: string;
+  readonly outcome?: string;
+  readonly end_reason: string;
+  readonly hold_seconds: number;
+  readonly mfe_pct: number;
+  readonly mae_pct: number;
+  readonly net_pnl_usdt: number;
+  readonly actor: string;
+}
+
+export interface ShadowFleetSymbolEntry {
+  readonly symbol: string;
+  readonly fee_group: string;
+  readonly trades: number;
+  readonly trading_days: number;
+  readonly win_rate_pct: number;
+  readonly net_ev_usdt: number;
+  readonly net_ev_bp: number;
+  readonly bootstrap_p05_usdt: number | null;
+  readonly max_drawdown_pct: number;
+  readonly total_net_pnl_usdt: number;
+  readonly gates?: Record<string, unknown> | readonly unknown[] | null;
+  readonly status: string;
+}
+
+export interface ShadowFleetScoreboard {
+  readonly updated_at: string;
+  readonly model: string;
+  readonly symbols: readonly ShadowFleetSymbolEntry[];
+}
+
+export interface ArenaScoreboardResponse {
+  readonly starting_bankroll_usdt: number;
+  readonly account_equity_usdt: number;
+  readonly cumulative_pnl_usdt: number;
+  readonly roi_pct: number;
+  readonly rounds_played: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly win_rate_pct: number;
+  readonly win_streak: number;
+  readonly arenas: readonly ArenaScoreboardSymbolRow[];
+  readonly trade_history: readonly ArenaTradeHistoryRow[];
+  readonly shadow_fleet: ShadowFleetScoreboard | null;
+}
+
 export interface ArenaAgentPolicyUpdateInput {
   readonly actor?: string;
   readonly reason?: string;
@@ -292,6 +354,13 @@ export class ArenaApiClient {
 
   getStats(accessToken: string): Promise<ArenaPlayerStats> {
     return this.request<ArenaPlayerStats>('/api/v1/arena/stats', accessToken);
+  }
+
+  getScoreboard(accessToken: string, limit = 500): Promise<ArenaScoreboardResponse> {
+    return this.request<ArenaScoreboardResponse>(
+      `/api/v1/arena/scoreboard?limit=${limit}`,
+      accessToken,
+    );
   }
 
   getCandles(

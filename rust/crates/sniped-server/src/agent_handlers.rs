@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use sniped_arena::{
     compute_arena_features, policy_patch_from_value, ActionOptions, ArenaActionType,
     ArenaAgentMode, ArenaConditionalTriggers, ArenaError, ArenaPolicyPatch,
-    ArenaRoundAttribution, ArenaRoundSnapshot, ArenaRoundStatus,
+    ArenaRoundAttribution, ArenaRoundSnapshot, ArenaRoundStatus, ShadowFleetScoreboard,
 };
 use uuid::Uuid;
 
@@ -193,6 +193,74 @@ pub async fn delete_triggers(State(state): State<AppState>, headers: HeaderMap) 
         Err(response) => return response,
     };
     Json(state.arena.clear_triggers(principal.user_id, "HUMAN")).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ShadowScoreboardQuery {
+    api_key: Option<String>,
+}
+
+async fn require_agent_or_bearer_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    api_key_query: Option<&str>,
+) -> Result<sniped_auth::Principal, Response> {
+    if let Ok(token) = crate::state::extract_bearer_token(headers) {
+        return state
+            .auth
+            .authenticate_or_agent_key(&token, true)
+            .await
+            .map_err(|_| crate::state::authentication_required());
+    }
+    let fallback_token = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| api_key_query.map(str::trim).filter(|value| !value.is_empty()));
+    let Some(token) = fallback_token else {
+        return Err(crate::state::authentication_required());
+    };
+    state
+        .auth
+        .authenticate_or_agent_key(token, true)
+        .await
+        .map_err(|_| crate::state::authentication_required())
+}
+
+pub async fn put_shadow_scoreboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ShadowScoreboardQuery>,
+    body: Bytes,
+) -> Response {
+    let principal = match require_agent_or_bearer_principal(
+        &state,
+        &headers,
+        query.api_key.as_deref(),
+    )
+    .await
+    {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let value: Value = match parse_json_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let board = match ShadowFleetScoreboard::parse_and_normalize(&value) {
+        Ok(board) => board,
+        Err(message) => return validation_error(message),
+    };
+    let stored = state.arena.set_shadow_scoreboard(principal.user_id, board);
+    Json(json!({
+        "accepted": true,
+        "updated_at": stored.updated_at,
+        "model": stored.model,
+        "symbol_count": stored.symbols.len(),
+        "shadow_fleet": stored,
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]

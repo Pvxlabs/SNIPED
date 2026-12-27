@@ -26,3 +26,7 @@ __pycache__/
 # Rust MicroFM hot-path bridge local build artifacts
 tools/microfm-bridge/target/
 tools/microfm-bridge/Cargo.lock
+
+# Local Arena JSON persistence fallback
+data/arena_state.json*
+data/.arena_state.json*

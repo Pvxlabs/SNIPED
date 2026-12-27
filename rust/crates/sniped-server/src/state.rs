@@ -70,6 +70,7 @@ pub fn cors_layer() -> CorsLayer {
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-api-key"),
             header::HeaderName::from_static("x-request-id"),
         ])
         .expose_headers([header::HeaderName::from_static("x-request-id")]);
