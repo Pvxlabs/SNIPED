@@ -898,7 +898,12 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
         request_full(&app, Method::GET, "/api/v1/arena/mcp", Some(&api_key), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(mcp_info["protocol"], "mcp-streamable-http");
-    assert_eq!(mcp_info["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(mcp_info["tools"].as_array().unwrap().len(), 9);
+    assert!(mcp_info["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == "arena_tune_policy"));
 
     let (status, _, init) = request_full(
         &app,
@@ -920,7 +925,84 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
+    let tool_list = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tool_list.len(), 9);
+    let tune_tool = tool_list
+        .iter()
+        .find(|tool| tool["name"] == "arena_tune_policy")
+        .expect("arena_tune_policy must be listed");
+    let tune_props = tune_tool["inputSchema"]["properties"].as_object().unwrap();
+    for key in [
+        "symbol",
+        "initial_margin",
+        "base_leverage",
+        "directional_bias",
+        "microfm_threshold",
+        "min_fire_score",
+        "smc_zone_gate",
+        "max_vol_bps",
+        "combo_max_stacks",
+        "tp_roe_pct",
+        "sl_roe_pct",
+        "aegis_roe_pct",
+        "lock_arm_roe_pct",
+        "overdrive_on_bos",
+        "flip_on_choch",
+        "auto_next_round",
+        "actor",
+        "reason",
+    ] {
+        assert!(tune_props.contains_key(key), "missing tune_policy property {key}");
+    }
+    assert_eq!(tune_tool["inputSchema"]["required"], json!(["reason"]));
+
+    let (status, _, before_policy) = request_full(
+        &app,
+        Method::GET,
+        "/api/v1/arena/agent/policy",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before_version = before_policy["policy_version"].as_u64().unwrap();
+
+    let (status, _, tuned_mcp) = request_full(
+        &app,
+        Method::POST,
+        "/api/v1/arena/mcp",
+        Some(&api_key),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "arena_tune_policy",
+                "arguments": {
+                    "actor": "S2 · GEMINI",
+                    "reason": "Remote MCP hot tune: bearish CHoCH",
+                    "directional_bias": "SHORT_ONLY",
+                    "microfm_threshold": 0.72,
+                    "tp_roe_pct": 45.0,
+                    "sl_roe_pct": -35.0,
+                    "auto_next_round": true
+                }
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tuned_mcp["result"]["isError"], false);
+    let tuned_text = tuned_mcp["result"]["content"][0]["text"].as_str().unwrap();
+    let tuned_policy: Value = serde_json::from_str(tuned_text).unwrap();
+    assert_eq!(tuned_policy["policy_version"], before_version + 1);
+    assert_eq!(tuned_policy["directional_bias"], "SHORT_ONLY");
+    assert_eq!(tuned_policy["microfm_threshold"], 0.72);
+    assert_eq!(tuned_policy["tp_roe_pct"], 45.0);
+    assert_eq!(tuned_policy["sl_roe_pct"], -35.0);
+    assert_eq!(tuned_policy["auto_next_round"], true);
+    assert_eq!(tuned_policy["updated_by"], "S2 · GEMINI");
+    assert_eq!(tuned_policy["note"], "Remote MCP hot tune: bearish CHoCH");
 
     let (status, _, observe) = request_full(
         &app,
@@ -929,7 +1011,7 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
         Some(&api_key),
         Some(json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": 4,
             "method": "tools/call",
             "params": {"name": "arena_observe", "arguments": {"bars_limit": 10}},
         })),
@@ -939,8 +1021,17 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     assert_eq!(observe["result"]["isError"], false);
     let text = observe["result"]["content"][0]["text"].as_str().unwrap();
     let observed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(observed["policy"]["policy_version"], before_version + 1);
     assert!(observed["triggers"].is_object());
     assert!(observed["round"]["history"].as_array().unwrap().len() <= 10);
+    assert!(observed["round"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["message"]
+            .as_str()
+            .unwrap()
+            .contains("POLICY v")));
 }
 
 #[tokio::test]

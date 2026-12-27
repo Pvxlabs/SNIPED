@@ -775,6 +775,34 @@ fn mcp_tools() -> Value {
             }
         },
         {
+            "name": "arena_tune_policy",
+            "description": "Hot-reload tactical parameters for the System 1 millisecond MicroFM executor. Bumps policy_version immediately, broadcasts tuning rationale to the Web Execution Tape, and updates the live WebSocket runner within <250ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Target perpetual symbol for subsequent rounds (e.g. 'ETH-USDT', 'BTC-USDT', 'SOL-USDT')."},
+                    "initial_margin": {"type": "integer", "enum": [1, 5, 10]},
+                    "base_leverage": {"type": "integer", "enum": [50, 100, 200]},
+                    "directional_bias": {"type": "string", "enum": ["BOTH", "LONG_ONLY", "SHORT_ONLY"]},
+                    "microfm_threshold": {"type": "number", "description": "Minimum directional probability [0.50 - 0.95] required for S1 entry."},
+                    "min_fire_score": {"type": "integer", "description": "Minimum 4-lamp Fire-Control confluence score (0-4)."},
+                    "smc_zone_gate": {"type": "string", "enum": ["ANY", "DISCOUNT_PREMIUM", "OB_OR_FVG"], "description": "Require SMC Discount/Premium alignment or OB/FVG proximity."},
+                    "max_vol_bps": {"type": "number", "description": "Maximum 15s volatility in bps allowed for new entries."},
+                    "combo_max_stacks": {"type": "integer", "description": "Maximum pyramiding combo stacks per round (1-5)."},
+                    "tp_roe_pct": {"type": "number", "description": "Take-profit ROE % threshold (e.g. 35.0 to 95.0)."},
+                    "sl_roe_pct": {"type": "number", "description": "Stop-loss ROE % threshold (negative, e.g. -25.0 to -65.0)."},
+                    "aegis_roe_pct": {"type": "number", "description": "ROE % drawdown trigger to deploy AEGIS // BUNKER."},
+                    "lock_arm_roe_pct": {"type": "number", "description": "ROE % profit trigger to arm LOCK // RATCHET."},
+                    "overdrive_on_bos": {"type": "boolean", "description": "Deploy OVERDRIVE when aligned internal BOS fires in profit."},
+                    "flip_on_choch": {"type": "boolean", "description": "Deploy FLIP // PIVOT on opposite CHoCH + MicroFM reversal."},
+                    "auto_next_round": {"type": "boolean"},
+                    "actor": {"type": "string", "default": "S2 · GEMINI"},
+                    "reason": {"type": "string", "description": "Concise strategic rationale shown in the live Execution Tape."}
+                },
+                "required": ["reason"]
+            }
+        },
+        {
             "name": "arena_control",
             "description": "Switch operating mode or pause/resume agent execution.",
             "inputSchema": {
@@ -812,7 +840,8 @@ pub async fn get_mcp(
             "arena_set_triggers",
             "arena_get_triggers",
             "arena_clear_triggers",
-            "arena_control"
+            "arena_control",
+            "arena_tune_policy"
         ],
     }))
     .into_response()
@@ -1068,6 +1097,33 @@ fn dispatch_mcp_tool(
                 .unwrap_or("EXTERNAL AI");
             Ok(serde_json::to_value(state.arena.clear_triggers(user_id, actor))
                 .map_err(|error| error.to_string())?)
+        }
+        "arena_tune_policy" => {
+            let mut object = object;
+            let actor = match object.remove("actor") {
+                None | Some(Value::Null) => "S2 · GEMINI".to_string(),
+                Some(Value::String(text)) => text,
+                Some(_) => return Err("actor must be a string".to_string()),
+            };
+            if actor.is_empty() || actor.chars().count() > 40 {
+                return Err("actor must be between 1 and 40 characters".to_string());
+            }
+            let reason = match object.remove("reason") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    if text.chars().count() > 200 {
+                        return Err("reason must be at most 200 characters".to_string());
+                    }
+                    Some(text)
+                }
+                Some(_) => return Err("reason must be a string".to_string()),
+            };
+            let patch = policy_patch_from_value(&Value::Object(object))?;
+            let updated = state
+                .arena
+                .update_policy(user_id, patch, &actor, reason.as_deref())
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::to_value(updated).map_err(|error| error.to_string())?)
         }
         "arena_control" => {
             let mut patch = ArenaPolicyPatch::default();
