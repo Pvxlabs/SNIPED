@@ -485,6 +485,9 @@ export function ScoreboardView({
               <span>
                 10-symbol live shadow validation gate (Samples ≥ 200 · Days ≥ 3 · Positive Net EV &amp; 95% Bootstrap P05)
               </span>
+              <span className="sb-shadow-disambig">
+                OFFLINE 10-SYMBOL SIM · INDEPENDENT FROM $1,000 ARENA BANKROLL
+              </span>
             </div>
             <div className="sb-shadow-head-meta">
               {shadowFleet ? (
@@ -534,7 +537,7 @@ export function ScoreboardView({
                     <th className="is-num">NET EV</th>
                     <th className="is-num">95% BOOTSTRAP P05</th>
                     <th className="is-num">MAX DD</th>
-                    <th className="is-num">TOTAL NET PnL</th>
+                    <th className="is-num">SHADOW PNL</th>
                     <th className="is-right">ADMISSION</th>
                   </tr>
                 </thead>

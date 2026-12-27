@@ -284,6 +284,15 @@ describe('ScoreboardView & SESSION NET PnL Taker Fees Removal', () => {
     expect(fleetTable.textContent).toContain('GO');
     expect(fleetTable.textContent).toContain('NO-GO');
 
+    // Shadow Fleet scope disambiguation: SHADOW PNL column + offline sim subtitle
+    const shadowPanel = within(view).getByTestId('scoreboard-shadow-fleet');
+    const fleetHeaders = within(fleetTable).getAllByRole('columnheader');
+    expect(fleetHeaders.some((th) => th.textContent === 'SHADOW PNL')).toBe(true);
+    expect(fleetHeaders.some((th) => th.textContent === 'TOTAL NET PNL')).toBe(false);
+    expect(shadowPanel.textContent).toContain(
+      'OFFLINE 10-SYMBOL SIM · INDEPENDENT FROM $1,000 ARENA BANKROLL',
+    );
+
     // Return to Arena
     fireEvent.click(within(view).getByTestId('scoreboard-back-btn'));
     expect(screen.queryByTestId('arena-scoreboard-view')).toBeNull();
