@@ -914,7 +914,7 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
     let (status, _, tools) = request_full(
         &app,
