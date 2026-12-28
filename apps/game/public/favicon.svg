@@ -1,11 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <rect width="24" height="24" rx="4" fill="#0a0e10" />
-  <circle cx="12" cy="12" r="8.8" fill="none" stroke="#c8ff3d" stroke-width="2.0" />
-  <g stroke="#c8ff3d" stroke-width="2.0" stroke-linecap="butt">
-    <line x1="12" y1="2.4" x2="12" y2="6.2" />
-    <line x1="12" y1="17.8" x2="12" y2="21.6" />
-    <line x1="2.4" y1="12" x2="6.2" y2="12" />
-    <line x1="17.8" y1="12" x2="21.6" y2="12" />
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#101518" />
+      <stop offset="100%" stop-color="#080b0d" />
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6.35" fill="url(#bg)" />
+  <rect x="0.1" y="0.1" width="23.8" height="23.8" rx="6.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="0.2" />
+  <g transform="translate(12 12) scale(0.8556) translate(-12 -12)">
+    <circle cx="12" cy="12" r="8.8" fill="none" stroke="#c8ff3d" stroke-width="2.0" />
+    <g stroke="#c8ff3d" stroke-width="2.0" stroke-linecap="butt">
+      <line x1="12" y1="2.4" x2="12" y2="6.2" />
+      <line x1="12" y1="17.8" x2="12" y2="21.6" />
+      <line x1="2.4" y1="12" x2="6.2" y2="12" />
+      <line x1="17.8" y1="12" x2="21.6" y2="12" />
+    </g>
+    <circle cx="12" cy="12" r="1.45" fill="#c8ff3d" />
   </g>
-  <circle cx="12" cy="12" r="1.45" fill="#c8ff3d" />
 </svg>
