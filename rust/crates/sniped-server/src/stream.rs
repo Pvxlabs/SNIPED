@@ -1,6 +1,6 @@
 //! High-frequency incremental WebSocket stream: `WS /api/v1/arena/stream`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -131,24 +131,54 @@ impl DeltaState {
     }
 }
 
+const MAX_SEEN_EVENTS: usize = 256;
+
 struct StreamTracker {
     round_id: Uuid,
     last_bar_key: Option<String>,
     last_bar: Option<ArenaTickPoint>,
     seen_events: HashSet<String>,
+    seen_event_order: VecDeque<String>,
 }
 
 impl StreamTracker {
     fn from_snapshot(snapshot: &ArenaRoundSnapshot) -> Self {
         let last_bar = snapshot.history.last().cloned();
         let last_bar_key = last_bar.as_ref().map(bar_key);
-        let seen_events = snapshot.events.iter().map(|event| event.id.clone()).collect();
-        Self {
+        let mut tracker = Self {
             round_id: snapshot.round_id,
             last_bar_key,
             last_bar,
-            seen_events,
+            seen_events: HashSet::new(),
+            seen_event_order: VecDeque::new(),
+        };
+        tracker.record_snapshot_events(&snapshot.events);
+        tracker
+    }
+
+    /// Returns events not seen before and records the current frame's event ids
+    /// in a bounded sliding window. Oldest ids are evicted first, while ids that
+    /// are present in the current frame are never evicted ahead of stale ones.
+    fn record_snapshot_events(&mut self, events: &[ArenaEventItem]) -> Vec<ArenaEventItem> {
+        let current_ids: HashSet<&str> = events.iter().map(|event| event.id.as_str()).collect();
+        let mut new_events = Vec::new();
+        for event in events {
+            if self.seen_events.insert(event.id.clone()) {
+                self.seen_event_order.push_back(event.id.clone());
+                new_events.push(event.clone());
+            }
         }
+        while self.seen_event_order.len() > MAX_SEEN_EVENTS {
+            let evict_index = self
+                .seen_event_order
+                .iter()
+                .position(|id| !current_ids.contains(id.as_str()))
+                .unwrap_or(0);
+            if let Some(evicted) = self.seen_event_order.remove(evict_index) {
+                self.seen_events.remove(&evicted);
+            }
+        }
+        new_events
     }
 }
 
@@ -368,18 +398,7 @@ fn build_delta_frame(snapshot: &ArenaRoundSnapshot, tracker: &mut StreamTracker)
         None
     };
 
-    let mut new_events: Vec<ArenaEventItem> = Vec::new();
-    for event in &snapshot.events {
-        if !tracker.seen_events.contains(&event.id) {
-            new_events.push(event.clone());
-        }
-    }
-    if tracker.seen_events.len() > 256 {
-        tracker.seen_events.clear();
-    }
-    for event in &snapshot.events {
-        tracker.seen_events.insert(event.id.clone());
-    }
+    let new_events = tracker.record_snapshot_events(&snapshot.events);
 
     tracker.last_bar_key = current_key;
     tracker.last_bar = current_bar.clone();
@@ -791,4 +810,78 @@ fn handle_indicator_message(
         timestamp,
     );
     Ok(series.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_tracker() -> StreamTracker {
+        StreamTracker {
+            round_id: Uuid::nil(),
+            last_bar_key: None,
+            last_bar: None,
+            seen_events: HashSet::new(),
+            seen_event_order: VecDeque::new(),
+        }
+    }
+
+    fn event(id: &str) -> ArenaEventItem {
+        ArenaEventItem {
+            id: id.to_string(),
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            message: format!("event {id}"),
+            tone: "info".to_string(),
+        }
+    }
+
+    #[test]
+    fn sliding_event_window_never_duplicates_and_stays_bounded() {
+        let mut tracker = empty_tracker();
+        for index in 0..400 {
+            let id = format!("event-{index}");
+            let pushed = tracker.record_snapshot_events(&[event(&id)]);
+            assert_eq!(pushed.len(), 1, "fresh event {id} should be pushed once");
+            assert_eq!(pushed[0].id, id);
+            assert!(tracker.seen_events.len() <= 256);
+            assert_eq!(tracker.seen_events.len(), tracker.seen_event_order.len());
+        }
+        // The most recent 256 ids remain in the sliding window.
+        assert_eq!(tracker.seen_events.len(), 256);
+        for index in 144..400 {
+            let id = format!("event-{index}");
+            assert!(tracker.seen_events.contains(&id), "expected {id} in window");
+        }
+        for index in 0..144 {
+            let id = format!("event-{index}");
+            assert!(!tracker.seen_events.contains(&id), "{id} should be evicted");
+        }
+        // Replaying any retained event must not produce a duplicate push.
+        for index in 144..400 {
+            let id = format!("event-{index}");
+            let pushed = tracker.record_snapshot_events(&[event(&id)]);
+            assert!(pushed.is_empty(), "retained event {id} must not re-push");
+        }
+        assert_eq!(tracker.seen_events.len(), 256);
+        assert_eq!(tracker.seen_event_order.len(), 256);
+    }
+
+    #[test]
+    fn sliding_event_window_keeps_ids_present_in_current_frame() {
+        let mut tracker = empty_tracker();
+        let initial: Vec<ArenaEventItem> =
+            (0..256).map(|index| event(&format!("event-{index}"))).collect();
+        assert_eq!(tracker.record_snapshot_events(&initial).len(), 256);
+        assert_eq!(tracker.seen_events.len(), 256);
+
+        // Frame contains the oldest tracked id plus one brand-new id. The oldest
+        // id must survive because it is still present in the current frame.
+        let pushed = tracker.record_snapshot_events(&[event("event-0"), event("event-256")]);
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].id, "event-256");
+        assert_eq!(tracker.seen_events.len(), 256);
+        assert!(tracker.seen_events.contains("event-0"));
+        assert!(!tracker.seen_events.contains("event-1"));
+        assert!(tracker.seen_events.contains("event-256"));
+    }
 }
