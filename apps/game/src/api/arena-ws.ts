@@ -6,6 +6,7 @@ import type {
 } from './arena-client.ts';
 
 export const MAX_ARENA_HISTORY_BARS = 300;
+export const MAX_ARENA_EVENTS = 100;
 export const ARENA_STREAM_HEARTBEAT_MS = 15_000;
 
 export interface ArenaStreamDeltaState
@@ -41,7 +42,8 @@ export type ArenaStreamServerFrame =
  * - `prev_bar` finalizes/overwrites the previous 1s bar matched by timestamp.
  * - `bar` upserts the current 1s bar at the tail, trimming history to 300 bars.
  * - `state` merges position/timer/equity/skills/dimensions/stats fields.
- * - `state.new_events` is deduplicated by event id and appended to `events`.
+ * - `state.new_events` is deduplicated by event id and appended to `events`,
+ *   trimming the oldest entries so the newest tail stays within 100 events.
  */
 export function applyArenaStreamDelta(
   prev: ArenaRoundSnapshot,
@@ -75,12 +77,15 @@ export function applyArenaStreamDelta(
     history = history.slice(history.length - MAX_ARENA_HISTORY_BARS);
   }
 
-  const events = prev.events.slice();
+  let events = prev.events.slice();
   const seenEvents = new Set(events.map((event) => event.id));
   for (const event of delta.state.new_events ?? []) {
     if (seenEvents.has(event.id)) continue;
     seenEvents.add(event.id);
     events.push(event);
+  }
+  if (events.length > MAX_ARENA_EVENTS) {
+    events = events.slice(events.length - MAX_ARENA_EVENTS);
   }
 
   const merged: Record<string, unknown> = { ...prev };

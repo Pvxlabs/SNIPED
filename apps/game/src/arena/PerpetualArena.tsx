@@ -221,6 +221,8 @@ export function PerpetualArena({
   const marketsRef = useRef<ArenaMarketSummary[]>(markets);
   marketsRef.current = markets;
   const marketsReqSeqRef = useRef(0);
+  const minuteReqSeqRef = useRef(0);
+  const fallbackPollSeqRef = useRef(0);
   const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
   const activeFee = resolveActiveFee(effectiveSymbol, round, displayMarkets);
   const activeFeeGrp = activeFee.feeGroup;
@@ -615,24 +617,36 @@ export function PerpetualArena({
   // 250ms HTTP fallback polling (automatically paused while WS stream is live).
   useEffect(() => {
     if (!accessToken || !round || switchingSymbol) {
+      fallbackPollSeqRef.current += 1;
       return;
     }
     if (wsStreamLive) {
+      fallbackPollSeqRef.current += 1;
       return;
     }
     const hasActiveEndpoint = typeof client.getActiveRound === 'function';
     if (!hasActiveEndpoint && round.status !== 'RUNNING') {
+      fallbackPollSeqRef.current += 1;
       return;
     }
     let cancelled = false;
+    let inFlight = false;
     const roundId = round.round_id;
     const polledSymbol = round.symbol || effectiveSymbol;
+    const finishRequest = (reqSeq: number) => {
+      if (!cancelled && reqSeq === fallbackPollSeqRef.current) {
+        inFlight = false;
+      }
+    };
     const timer = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      const reqSeq = ++fallbackPollSeqRef.current;
+      inFlight = true;
       if (hasActiveEndpoint) {
         void client
           .getActiveRound(accessToken, false, polledSymbol)
           .then((res) => {
-            if (cancelled) return;
+            if (cancelled || reqSeq !== fallbackPollSeqRef.current) return;
             setArenaError(null);
             setAgentPolicy(res.policy);
             if (res.triggers) setAgentTriggers(res.triggers);
@@ -642,28 +656,30 @@ export function PerpetualArena({
             setRound(next);
           })
           .catch((err: unknown) => {
-            if (!cancelled) {
+            if (!cancelled && reqSeq === fallbackPollSeqRef.current) {
               handleApiError(err);
             }
-          });
+          })
+          .finally(() => finishRequest(reqSeq));
       } else {
         void client
           .getRound(roundId, accessToken)
           .then((next) => {
-            if (!cancelled) {
-              setRound(next);
-              setArenaError(null);
-            }
+            if (cancelled || reqSeq !== fallbackPollSeqRef.current) return;
+            setRound(next);
+            setArenaError(null);
           })
           .catch((err: unknown) => {
-            if (!cancelled) {
+            if (!cancelled && reqSeq === fallbackPollSeqRef.current) {
               handleApiError(err);
             }
-          });
+          })
+          .finally(() => finishRequest(reqSeq));
       }
     }, 250);
     return () => {
       cancelled = true;
+      fallbackPollSeqRef.current += 1;
       window.clearInterval(timer);
     };
   }, [
@@ -827,45 +843,54 @@ export function PerpetualArena({
   // 1M candles fetch for chart timeframe switch
   useEffect(() => {
     if (chartTimeframe !== '1m') {
+      minuteReqSeqRef.current += 1;
       setMinuteLoading(false);
       return;
     }
     if (!accessToken) {
+      minuteReqSeqRef.current += 1;
       setMinuteCandles([]);
+      setMinuteLoading(false);
+      return;
+    }
+    const candleClient = client as ArenaApiClient & {
+      getCandles?: (sym: string, tf?: string, limit?: number) => Promise<ArenaCandle[]>;
+    };
+    if (typeof candleClient.getCandles !== 'function') {
       return;
     }
     let cancelled = false;
-    const loadMinuteCandles = async () => {
-      const candleClient = client as ArenaApiClient & {
-        getCandles?: (sym: string, tf?: string, limit?: number) => Promise<ArenaCandle[]>;
-      };
-      if (typeof candleClient.getCandles !== 'function') {
-        return;
+    const loadMinuteCandles = async (silent: boolean) => {
+      const seq = ++minuteReqSeqRef.current;
+      if (!silent) {
+        setMinuteLoading(true);
       }
-      setMinuteLoading(true);
       try {
-        const rows = await candleClient.getCandles(effectiveSymbol, '1m', 120);
-        if (!cancelled) {
-          setMinuteCandles(Array.isArray(rows) ? rows : []);
+        const rows = await candleClient.getCandles!(effectiveSymbol, '1m', 120);
+        if (cancelled || seq !== minuteReqSeqRef.current) {
+          return;
         }
+        setMinuteCandles(Array.isArray(rows) ? rows : []);
       } catch (err) {
-        if (!cancelled) {
-          if (err instanceof ArenaApiError && err.status === 401) {
-            handleApiError(err);
-          }
+        if (cancelled || seq !== minuteReqSeqRef.current) {
+          return;
+        }
+        if (err instanceof ArenaApiError && err.status === 401) {
+          handleApiError(err);
         }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && seq === minuteReqSeqRef.current) {
           setMinuteLoading(false);
         }
       }
     };
-    void loadMinuteCandles();
+    void loadMinuteCandles(false);
     const timer = window.setInterval(() => {
-      void loadMinuteCandles();
+      void loadMinuteCandles(true);
     }, 30000);
     return () => {
       cancelled = true;
+      minuteReqSeqRef.current += 1;
       window.clearInterval(timer);
     };
   }, [accessToken, candleReloadNonce, chartTimeframe, client, effectiveSymbol, handleApiError]);

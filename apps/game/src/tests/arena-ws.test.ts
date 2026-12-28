@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ArenaApiClient, ArenaRoundSnapshot, ArenaTickPoint } from '../api/arena-client.ts';
 import {
+  MAX_ARENA_EVENTS,
   applyArenaStreamDelta,
   createArenaStreamClient,
   createArenaStreamUrl,
@@ -291,6 +292,32 @@ describe('applyArenaStreamDelta', () => {
       },
     });
     expect(next.events.map((event) => event.id)).toEqual(['ev-1', 'ev-2', 'ev-3']);
+    expect(prev.events).toHaveLength(1);
+  });
+
+  it('trims merged events to MAX_ARENA_EVENTS keeping the newest tail', () => {
+    const prev = makeSnapshot();
+    const incoming = Array.from({ length: MAX_ARENA_EVENTS + 5 }, (_, idx) => ({
+      id: `ev-new-${idx + 1}`,
+      timestamp: '2026-12-25T10:01:00Z',
+      message: `EVENT ${idx + 1}`,
+      tone: 'info',
+    }));
+    const next = applyArenaStreamDelta(prev, {
+      type: 'delta',
+      round_id: prev.round_id,
+      prev_bar: null,
+      bar: null,
+      state: {
+        new_events: [prev.events[0], ...incoming],
+      },
+    });
+    expect(MAX_ARENA_EVENTS).toBe(100);
+    expect(next.events).toHaveLength(MAX_ARENA_EVENTS);
+    expect(next.events[0].id).toBe('ev-new-6');
+    expect(next.events[next.events.length - 1].id).toBe(
+      `ev-new-${MAX_ARENA_EVENTS + 5}`,
+    );
     expect(prev.events).toHaveLength(1);
   });
 });
