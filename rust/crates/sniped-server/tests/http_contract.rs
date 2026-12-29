@@ -1835,3 +1835,105 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     persistence2.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn extend_action_works_over_http_round_and_agent_act_routes() {
+    let (state, clock, arena_clock) = test_state(2_000_000);
+    feed_eth_ticks(&state.market);
+    let app = build_router(state);
+    let (_uid, token) = register_and_login(&app).await;
+
+    let (status, _, started) = request_full(
+        &app,
+        Method::POST,
+        "/api/v1/arena/rounds",
+        Some(&token),
+        Some(json!({"symbol": "ETH-USDT", "initial_margin": 10, "base_leverage": 100})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let round_id = started["round_id"].as_str().unwrap().to_string();
+
+    let (status, _, opened) = request_full(
+        &app,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{round_id}/action"),
+        Some(&token),
+        Some(json!({"action_type": "LONG"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened["position_stacks"], 1);
+    assert_eq!(opened["fees_paid"], 0.15);
+
+    // Advance 51s -> remaining 9.0s -> EXTEND via /api/v1/arena/rounds/{id}/action
+    clock.set_ms(2_051_000);
+    arena_clock.set(2051.0);
+    let (status, _, ext1) = request_full(
+        &app,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{round_id}/action"),
+        Some(&token),
+        Some(json!({"action_type": "EXTEND"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ext1["remaining_seconds"], 60.0);
+    assert_eq!(ext1["position_stacks"], 1);
+    assert_eq!(ext1["fees_paid"], 0.15);
+    assert_eq!(ext1["trade_count"], 1);
+
+    // Advance another 54s (total 105s) -> EXTEND via /api/v1/arena/agent/act
+    clock.set_ms(2_105_000);
+    arena_clock.set(2105.0);
+    let (status, _, ext2) = request_full(
+        &app,
+        Method::POST,
+        "/api/v1/arena/agent/act",
+        Some(&token),
+        Some(json!({
+            "action": "EXTEND",
+            "symbol": "ETH-USDT",
+            "actor": "MESOMICRO-V2-ETH",
+            "confidence": 0.91,
+            "reason": "ARM5_EXTEND_60S",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ext2["accepted"], true);
+    assert_eq!(ext2["applied_action"], "EXTEND");
+    assert_eq!(ext2["observation"]["round"]["remaining_seconds"], 60.0);
+    assert_eq!(ext2["observation"]["round"]["position_stacks"], 1);
+    assert_eq!(ext2["observation"]["round"]["fees_paid"], 0.15);
+
+    // Advance another 40s (total 145.0s) and CLOSE -> scoreboard trade_history records hold_seconds == 145.0
+    clock.set_ms(2_145_000);
+    arena_clock.set(2145.0);
+    let (status, _, _) = request_full(
+        &app,
+        Method::POST,
+        "/api/v1/arena/agent/act",
+        Some(&token),
+        Some(json!({
+            "action": "CLOSE",
+            "symbol": "ETH-USDT",
+            "actor": "MESOMICRO-V2-ETH",
+            "confidence": 0.95,
+            "reason": "ARM5_MAX_HOLD_TEST",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, board) = request_full(
+        &app,
+        Method::GET,
+        "/api/v1/arena/scoreboard",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(board["trade_history"][0]["hold_seconds"], 145.0);
+}

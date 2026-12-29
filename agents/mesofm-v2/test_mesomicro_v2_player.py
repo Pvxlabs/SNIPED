@@ -548,10 +548,10 @@ def test_arm5_50bp_trail_activation_22bp_giveback_breakeven_floor_and_1800s_max_
 
 
 # ---------------------------------------------------------------------------
-# 6. Arm 2 RWA 180s Exit, Zeroed `lc_16[10:13]`, `phys_2atr_cap`, & Q-Socket v1
+# 6. Arm 2 RWA True `lc16` Distribution, Zero 0.5s Instant-Close (`>=30s`), `phys_2atr_cap`, & 1x EXTEND
 # ---------------------------------------------------------------------------
 
-def test_arm2_rwa_180s_exit_qsocket_lock_and_phys_2atr_sl(
+def test_arm2_rwa_true_lc16_zero_instant_close_min30s_qsocket_and_phys_2atr_sl(
     bundle: player.PureNumpyShadowBundle,
 ) -> None:
     lc = player.build_live_arm2_lc16(
@@ -559,90 +559,192 @@ def test_arm2_rwa_180s_exit_qsocket_lock_and_phys_2atr_sl(
         u_roe_100x_pct=8.5,
         mfe_roe_100x_pct=10.0,
         mae_roe_100x_pct=-1.0,
-        hold_elapsed_sec=45.0,
+        remaining_sec=59.5,
+        hold_elapsed_sec=0.5,
         stacks=1,
         fee_bp=0.65,
+        fee_group="C",
         curr_spread_bp=0.8,
         entry_spread_bp=0.7,
     )
     assert lc.shape == (16,)
-    assert np.all(lc[10:13] == 0.0), "lc_16[10:13] static group one-hot MUST be strictly 0.0"
+    assert lc[10] == 0.0 and lc[11] == 0.0 and lc[12] == 1.0, "Group C RWA one-hot MUST be [0, 0, 1]"
+    assert lc[5] == pytest.approx(59.5 / 180.0, rel=1e-4) and lc[5] <= (1.0 / 3.0)
 
     now_mono = [2000.0]
     now_wall = [1_798_544_200.0]
     meso_store = player.MesoStateStore()
     # atr15_bps = 15.0 -> phys_2atr_cap = -30.0% (100x equiv)
-    meso_store.set_packet("NVDA", make_meso_packet("NVDA", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, atr15_bps=15.0))
+    meso_store.set_packet("MU", make_meso_packet("MU", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, atr15_bps=15.0))
     coord = player.GroupAConcurrencyCoordinator()
-    bars = make_synthetic_bars(n=310, base_px=140.0, t0_epoch=int(now_wall[0]) - 310)
+    bars = make_synthetic_bars(n=310, base_px=713.0, t0_epoch=int(now_wall[0]) - 310)
 
-    # A. Q-Socket LOCK action when Q[ACTION_LOCK] is highest & profit clears lock buffer
-    st_rwa = player.MesoMicroV2Strategy("NVDA-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
+    # A. Even if Q-Socket aggressively favors CLOSE over HOLD, hold < 30s (0.5s, 5.0s, 29.5s) MUST NEVER instant-close!
+    st_rwa = player.MesoMicroV2Strategy("MU-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
+    q_favor_close = np.array([-0.48, -0.20, -1.50, -0.60, -1.10], dtype=np.float32)
+    with patch.object(bundle.micro_q_socket_v2, "predict_one_from_h2", return_value=q_favor_close):
+        assert st_rwa.on_tick(make_tick_ctx("MU-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-2.95, remaining_seconds=59.5)) is None
+        now_mono[0] = 2000.0 + 0.5
+        assert st_rwa.on_tick(make_tick_ctx("MU-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-3.20, remaining_seconds=59.5)) is None
+        now_mono[0] = 2000.0 + 29.5
+        assert st_rwa.on_tick(make_tick_ctx("MU-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-2.50, remaining_seconds=30.5)) is None
+        # Once hold >= 30.0s, Q-Socket is permitted to evaluate
+        now_mono[0] = 2000.0 + 30.5
+        dec_qclose = st_rwa.on_tick(make_tick_ctx("MU-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-2.50, remaining_seconds=29.5))
+        assert dec_qclose is not None and dec_qclose.action == "CLOSE"
+        assert "ARM2_QSOCKET_CLOSE" in dec_qclose.reason
+
+    # B. After >=30s, Q-Socket LOCK + pure 1x EXTEND bridge to 180s hard exit
+    now_mono[0] = 2500.0
+    meso_store.set_packet("NVDA", make_meso_packet("NVDA", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, atr15_bps=15.0))
+    st_nvda = player.MesoMicroV2Strategy("NVDA-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
+    assert st_nvda.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=4.0, remaining_seconds=59.0)) is None
+
     q_favor_lock = np.array([0.50, 0.20, 0.10, 1.25, -1.0], dtype=np.float32)
-    with patch.object(bundle.meso_q_socket_v1, "predict_one_from_h2", return_value=q_favor_lock):
-        dec_lock = st_rwa.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=12.0, remaining_seconds=45.0))
+    with patch.object(bundle.micro_q_socket_v2, "predict_one_from_h2", return_value=q_favor_lock):
+        now_mono[0] = 2500.0 + 35.0
+        dec_lock = st_nvda.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=12.0, remaining_seconds=25.0))
         assert dec_lock is not None and dec_lock.action == "LOCK"
         assert "ARM2_QSOCKET_LOCK" in dec_lock.reason
 
-    # B. Hard 180s exit when Q-Socket favors HOLD up to 180s
-    q_favor_hold = np.array([1.50, 0.10, -0.50, -0.50, -1.0], dtype=np.float32)
-    with patch.object(bundle.meso_q_socket_v1, "predict_one_from_h2", return_value=q_favor_hold):
-        now_mono[0] = 2000.0 + 179.0
-        assert st_rwa.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=3, pos_net_bp=9.0, remaining_seconds=40.0, trailing_lock_armed=True)) is None
-        now_mono[0] = 2000.0 + 180.0
-        dec_180 = st_rwa.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=3, pos_net_bp=9.0, remaining_seconds=39.0, trailing_lock_armed=True))
+    q_favor_hold = np.array([1.50, 0.10, 2.50, -0.50, -1.0], dtype=np.float32)
+    with patch.object(bundle.micro_q_socket_v2, "predict_one_from_h2", return_value=q_favor_hold):
+        # At remaining = 8.0s (hold = 52.0s), emits pure 1x EXTEND (NEVER COMBO x2 even though q_renew=2.50!)
+        now_mono[0] = 2500.0 + 52.0
+        dec_ext = st_nvda.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=14.0, remaining_seconds=8.0, trailing_lock_armed=True))
+        assert dec_ext is not None and dec_ext.action == "EXTEND"
+        assert "ARM2_EXTEND_60S 1x" in dec_ext.reason
+
+        now_mono[0] = 2500.0 + 179.0
+        assert st_nvda.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=9.0, remaining_seconds=40.0, trailing_lock_armed=True)) is None
+        now_mono[0] = 2500.0 + 180.0
+        dec_180 = st_nvda.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=9.0, remaining_seconds=39.0, trailing_lock_armed=True))
         assert dec_180 is not None and dec_180.action == "CLOSE"
         assert "ARM2_MAX_HOLD_180S" in dec_180.reason
 
-    # C. Physical 2*ATR15 stop (-30.0% u_roe_100x => pos_net_bp <= -30.65 bp)
+    # C. Physical 2*ATR15 stop (-30.0% u_roe_100x => pos_net_bp <= -30.65 bp) triggers immediately even at t < 30s!
     st_sl = player.MesoMicroV2Strategy("NVDA-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
-    with patch.object(bundle.meso_q_socket_v1, "predict_one_from_h2", return_value=q_favor_hold):
-        dec_phys = st_sl.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=-31.0, remaining_seconds=50.0))
-        assert dec_phys is not None and dec_phys.action == "CLOSE"
-        assert "ARM2_PHYS_2ATR_SL" in dec_phys.reason
+    dec_phys = st_sl.on_tick(make_tick_ctx("NVDA-USDT", bars, side="LONG", stacks=1, pos_net_bp=-31.0, remaining_seconds=58.0))
+    assert dec_phys is not None and dec_phys.action == "CLOSE"
+    assert "ARM2_PHYS_2ATR_SL" in dec_phys.reason
 
 
 # ---------------------------------------------------------------------------
-# 7. SNIPED 60s Countdown Renewal vs Strict Ban on Averaging Down in a Loss
+# 7. Native Zero-Fee 1x `EXTEND` Across Multiple 60s Cycles & Fallback Guard
 # ---------------------------------------------------------------------------
 
-def test_60s_countdown_combo_renewal_no_averaging_down_and_free_x5_reset(
+def test_crypto_1x_zero_fee_extend_across_60s_cycles_debounce_and_fallback_guard(
     bundle: player.PureNumpyShadowBundle,
 ) -> None:
     now_mono = [3000.0]
     now_wall = [1_798_544_200.0]
     meso_store = player.MesoStateStore()
-    meso_store.set_packet("BTC", make_meso_packet("BTC", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, z60=0.25, z180=0.35))
+    meso_store.set_packet("ZEC", make_meso_packet("ZEC", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, z60=0.25, z180=0.35))
     coord = player.GroupAConcurrencyCoordinator()
     bars = make_synthetic_bars(n=310, t0_epoch=int(now_wall[0]) - 310)
 
-    # 1. Losing position (`pos_net_bp = -5.0 bp`, stacks = 1): MUST NOT add COMBO x2 at remaining=5.0s!
-    st_lose = player.MesoMicroV2Strategy("BTC-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
-    dec_5s = st_lose.on_tick(make_tick_ctx("BTC-USDT", bars, side="LONG", stacks=1, pos_net_bp=-5.0, remaining_seconds=5.0))
-    assert dec_5s is None, "Must NEVER add COMBO stacks while in a loss!"
+    st = player.MesoMicroV2Strategy("ZEC-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
+    assert st.policy_version == 2
 
-    # At remaining = 2.0s (<= 2.5s pre-expiry guard), cleanly exits at 1 stack instead of averaging down
-    now_mono[0] += 3.0
-    dec_2s = st_lose.on_tick(make_tick_ctx("BTC-USDT", bars, side="LONG", stacks=1, pos_net_bp=-5.0, remaining_seconds=2.0))
-    assert dec_2s is not None and dec_2s.action == "CLOSE"
-    assert "ARM5_EXPIRY_NO_ADD_CUT" in dec_2s.reason
+    # 1. Open 1x in mild drawdown (-10.0 bp, above -22bp SL): at remaining=9.5s MUST send EXTEND (NOT cut at 57.5s and NOT COMBO x2!)
+    assert st.on_tick(make_tick_ctx("ZEC-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-10.0, remaining_seconds=50.0)) is None
+    now_mono[0] += 40.5
+    dec_ext1 = st.on_tick(make_tick_ctx("ZEC-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-10.0, remaining_seconds=9.5))
+    assert dec_ext1 is not None and dec_ext1.action == "EXTEND"
+    assert "ARM5_EXTEND_60S 1x" in dec_ext1.reason
 
-    # 2. Profitable & aligned position (`pos_net_bp = +14.0 bp >= 3.0 bp`, stacks = 2) at remaining = 5.0s -> renews COMBO x3!
-    now_mono[0] += 10.0
-    st_win = player.MesoMicroV2Strategy("BTC-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
-    dec_renew = st_win.on_tick(make_tick_ctx("BTC-USDT", bars, side="LONG", stacks=2, pos_net_bp=14.0, remaining_seconds=5.0))
-    assert dec_renew is not None and dec_renew.action == "LONG"
-    assert "ARM5_COMBO_RENEW x3" in dec_renew.reason
+    # 2. 5s debounce prevents spamming EXTEND on next 250ms tick before WS act_result resets remaining_seconds
+    now_mono[0] += 0.25
+    assert st.on_tick(make_tick_ctx("ZEC-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-10.0, remaining_seconds=9.25)) is None
 
-    # 3. At stacks == 5 (MAX_COMBO_STACKS), SNIPED Arena grants a FREE 60s timer reset ($0 fee, $0 added margin)
-    now_mono[0] += 60.0
-    dec_free = st_win.on_tick(make_tick_ctx("BTC-USDT", bars, side="LONG", stacks=5, pos_net_bp=-3.5, remaining_seconds=5.0))
-    assert dec_free is not None and dec_free.action == "LONG"
-    assert "ARM5_FREE_TIMER_RESET_X5" in dec_free.reason
+    # 3. Across 5 consecutive 60s cycles (up to ~300s) in profit (+18bp), ALWAYS renews via 1x EXTEND (never COMBO x2..x5)
+    for cycle in range(5):
+        now_mono[0] += 51.0
+        dec_ext = st.on_tick(make_tick_ctx("ZEC-USDT", bars, side="SHORT", stacks=1, pos_net_bp=18.0 + cycle, remaining_seconds=8.5))
+        assert dec_ext is not None and dec_ext.action == "EXTEND"
+        assert st.position_state is not None and st.position_state.stacks == 1
+
+    # 4. Fallback guard ONLY fires if EXTEND abnormally failed to take effect and remaining drops <= 1.5s
+    now_mono[0] += 7.5
+    dec_fb = st.on_tick(make_tick_ctx("ZEC-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-4.0, remaining_seconds=1.2))
+    assert dec_fb is not None and dec_fb.action == "CLOSE"
+    assert "ARM5_EXPIRY_FALLBACK_GUARD" in dec_fb.reason
 
 
 # ---------------------------------------------------------------------------
-# 8. NEXT_ROUND Auto-Flow, Monotonic 250ms Bar Merge, & WAL SQLite Persistence
+# 8. Post-Loss Same-Symbol Same-Direction Cooldown (>=30s & Next 1m Candle)
+# ---------------------------------------------------------------------------
+
+def test_post_loss_same_direction_cooldown_prevents_same_minute_fee_churning(
+    bundle: player.PureNumpyShadowBundle,
+) -> None:
+    # Start at :06 into a minute (1_798_544_226 == 2026-12-29T11:37:06Z -> next 1m candle is 1_798_544_280 = +54s)
+    t_minute_06 = (1_798_544_220 // 60) * 60 + 6
+    now_mono = [3500.0]
+    now_wall = [float(t_minute_06)]
+    meso_store = player.MesoStateStore()
+    meso_store.set_packet("MU", make_meso_packet("MU", bar_close_ts_ms=int(now_wall[0] * 1000) - 20_000, z60=-0.25, z180=-0.35, atr15_bps=15.0))
+    coord = player.GroupAConcurrencyCoordinator()
+    bars = make_synthetic_bars(n=310, base_px=713.0, trend_per_bar_bp=-0.2, t0_epoch=int(now_wall[0]) - 310)
+
+    fake_short_ev = {
+        "probs": np.array([0.20, 0.22, 0.58], dtype=np.float32),
+        "logits": np.array([-0.4, -0.3, 1.2], dtype=np.float32),
+        "h2_penult": np.zeros(64, dtype=np.float32),
+        "spread_bps": 1.0,
+        "arena_vol15": 12.0,
+        "arena_range60": 15.0,
+        "arena_pos60": 0.55,
+        "bid": 713.0,
+        "ask": 713.07,
+        "min_bid": 713.0,
+        "max_ask": 713.07,
+    }
+    fake_long_ev = dict(fake_short_ev, probs=np.array([0.20, 0.58, 0.22], dtype=np.float32), arena_pos60=0.45)
+
+    st = player.MesoMicroV2Strategy("MU-USDT", bundle=bundle, meso_store=meso_store, group_a_coord=coord, clock_mono=lambda: now_mono[0], clock_wall=lambda: now_wall[0])
+
+    with patch.object(player, "infer_micro_1hz_numpy", return_value=fake_short_ev), patch.object(bundle.ridge_scorer, "predict_one", return_value=0.18):
+        # 1. Open SHORT at :06
+        dec_open = st.on_tick(make_tick_ctx("MU-USDT", bars))
+        assert dec_open is not None and dec_open.action == "SHORT"
+
+        # 2. Active loss-making close (`ARM2_PHYS_2ATR_SL` at -31.0 bp) at :08 -> arms same-dir SHORT cooldown until max(:08+30s=:38, :60) = :60!
+        now_mono[0] += 2.0
+        now_wall[0] += 2.0
+        dec_sl = st.on_tick(make_tick_ctx("MU-USDT", bars, side="SHORT", stacks=1, pos_net_bp=-31.0, remaining_seconds=58.0))
+        assert dec_sl is not None and dec_sl.action == "CLOSE"
+
+        # 3. 7s later (:15, past 5s general cooldown) AND 35s later (:43, still inside same 1m candle!): SHORT re-entry MUST BE BLOCKED!
+        for dt in (7.0, 35.0):
+            now_mono[0] = 3502.0 + dt
+            now_wall[0] = float(t_minute_06 + 2) + dt
+            dec_retry = st.on_tick(make_tick_ctx("MU-USDT", bars, side="FLAT", stacks=0, seconds_since_last_close=dt))
+            assert dec_retry is None
+            assert "BLOCK:SAME_DIR_LOSS_COOLDOWN(SHORT" in st.last_gate_reason
+
+    # 4. Opposite direction (LONG) when Meso flips positive at :20 (>5s general cooldown) is NOT blocked by SHORT loss cooldown!
+    now_mono[0] = 3520.0
+    now_wall[0] = float(t_minute_06 + 14)
+    bars_long = make_synthetic_bars(n=310, base_px=713.0, trend_per_bar_bp=0.2, t0_epoch=int(now_wall[0]) - 310)
+    meso_store.set_packet("MU", make_meso_packet("MU", bar_close_ts_ms=int(now_wall[0] * 1000) - 5_000, z60=0.25, z180=0.35, atr15_bps=15.0))
+    with patch.object(player, "infer_micro_1hz_numpy", return_value=fake_long_ev), patch.object(bundle.ridge_scorer, "predict_one", return_value=0.18):
+        dec_opp = st.on_tick(make_tick_ctx("MU-USDT", bars_long, side="FLAT", stacks=0, seconds_since_last_close=12.0))
+        assert dec_opp is not None and dec_opp.action == "LONG"
+
+    # 5. Once new 1m candle opens AND >=30s has elapsed (t_minute_06 + 55s -> :01 of next minute), SHORT is permitted again!
+    st._close_and_cleanup_local_state(int(now_wall[0]))  # profitable/neutral cleanup
+    now_mono[0] = 3565.0
+    now_wall[0] = float(t_minute_06 + 55)
+    bars_next_min = make_synthetic_bars(n=310, base_px=713.0, trend_per_bar_bp=-0.2, t0_epoch=int(now_wall[0]) - 310)
+    meso_store.set_packet("MU", make_meso_packet("MU", bar_close_ts_ms=int(now_wall[0] * 1000) - 5_000, z60=-0.25, z180=-0.35, atr15_bps=15.0))
+    with patch.object(player, "infer_micro_1hz_numpy", return_value=fake_short_ev), patch.object(bundle.ridge_scorer, "predict_one", return_value=0.18):
+        dec_unblocked = st.on_tick(make_tick_ctx("MU-USDT", bars_next_min, side="FLAT", stacks=0, seconds_since_last_close=40.0))
+        assert dec_unblocked is not None and dec_unblocked.action == "SHORT"
+
+
+# ---------------------------------------------------------------------------
+# 9. NEXT_ROUND Auto-Flow, Monotonic 250ms Bar Merge, & WAL SQLite (`policy_version=2`)
 # ---------------------------------------------------------------------------
 
 def test_next_round_auto_transition_monotonic_bar_merge_and_wal_sqlite(
@@ -785,5 +887,6 @@ def test_next_round_auto_transition_monotonic_bar_merge_and_wal_sqlite(
         assert row["track"] == player.TRACK_ARM5_HIGH_RR
         assert row["symbol"] == "SOL-USDT"
         assert row["net_pnl_usdt"] == pytest.approx(9.85)
+        assert row["policy_version"] == 2
     finally:
         db.close()

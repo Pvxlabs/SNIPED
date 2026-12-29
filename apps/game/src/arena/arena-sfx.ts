@@ -145,7 +145,7 @@ class ArenaSfxEngine {
   }
 
   /** Futuristic skill activation cue. */
-  playSkill(code: 'OVERDRIVE' | 'AEGIS' | 'FLIP' | 'LOCK'): void {
+  playSkill(code: 'OVERDRIVE' | 'AEGIS' | 'FLIP' | 'LOCK' | 'EXTEND'): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -165,6 +165,10 @@ class ArenaSfxEngine {
       osc.frequency.setValueAtTime(980, now);
       osc.frequency.exponentialRampToValueAtTime(360, now + 0.09);
       osc.frequency.exponentialRampToValueAtTime(1180, now + 0.19);
+    } else if (code === 'EXTEND') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, now);
+      osc.frequency.exponentialRampToValueAtTime(990, now + 0.16);
     } else {
       osc.type = 'square';
       osc.frequency.setValueAtTime(880, now);

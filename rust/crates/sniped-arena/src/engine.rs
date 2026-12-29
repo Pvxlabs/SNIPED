@@ -131,8 +131,9 @@ struct RoundRecord {
     target_profit: f64,
     base_leverage: u32,
     balance: f64,
-    hold_elapsed_seconds: f64,
-    position_opened_mono: Option<f64>,
+    window_elapsed_seconds: f64,
+    window_started_mono: Option<f64>,
+    total_hold_elapsed_seconds: f64,
     position_side: ArenaPositionSide,
     last_traded_side: ArenaPositionSide,
     position_stacks: usize,
@@ -848,8 +849,9 @@ impl ArenaEngine {
             target_profit: margin,
             base_leverage: leverage,
             balance: margin,
-            hold_elapsed_seconds: 0.0,
-            position_opened_mono: None,
+            window_elapsed_seconds: 0.0,
+            window_started_mono: None,
+            total_hold_elapsed_seconds: 0.0,
             position_side: ArenaPositionSide::Flat,
             last_traded_side: ArenaPositionSide::Flat,
             position_stacks: 0,
@@ -1486,7 +1488,7 @@ impl ArenaEngine {
                             mfe_roe_pct: py_round(pre_mfe.max(roe_pct), 2),
                             mae_roe_pct: py_round(pre_mae.min(roe_pct), 2),
                             trade_count: pre_trades,
-                            hold_seconds: py_round(record.hold_elapsed_seconds, 1),
+                            hold_seconds: py_round(record.total_hold_elapsed_seconds, 1),
                             actor: record.last_actor.clone(),
                             policy_version: record.policy_version_at_entry,
                             settled_at: now_utc.clone(),
@@ -1511,8 +1513,9 @@ impl ArenaEngine {
                     record.mae_roe_pct = 0.0;
                     record.fees_paid = 0.0;
                     record.trade_count = 0;
-                    record.hold_elapsed_seconds = 0.0;
-                    record.position_opened_mono = None;
+                    record.window_elapsed_seconds = 0.0;
+                    record.window_started_mono = None;
+                    record.total_hold_elapsed_seconds = 0.0;
                     record.last_traded_side = ArenaPositionSide::Flat;
                     record.pyramid_used = false;
                     record.trim_used = false;
@@ -1521,6 +1524,24 @@ impl ArenaEngine {
                     record.trailing_lock_armed = false;
                     record.trailing_peak_pnl = None;
                     record.trailing_floor_pnl = None;
+                }
+            }
+            ArenaActionType::Extend => {
+                if record.position_side != ArenaPositionSide::Flat
+                    && record.entry_price.is_some()
+                    && record.entry_notional > 0.0
+                {
+                    flush_active_hold_span(record, now_mono);
+                    record.window_elapsed_seconds = 0.0;
+                    record.window_started_mono = Some(now_mono);
+                    let stacks = record.position_stacks;
+                    append_event(
+                        record,
+                        &format!(
+                            "{actor_label}EXTEND · HOLD TIMER RESET 60.0s ({stacks}x · $0.00 FEE){reason_sfx}"
+                        ),
+                        "protocol",
+                    );
                 }
             }
             ArenaActionType::Overdrive => {
@@ -2155,19 +2176,45 @@ fn effective_leverage(record: &RoundRecord) -> u32 {
     record.base_leverage.min(MAX_EXCHANGE_LEVERAGE)
 }
 
+fn flush_active_hold_span(record: &mut RoundRecord, now_mono: f64) {
+    if let Some(started) = record.window_started_mono.take() {
+        let raw_span = (now_mono - started).max(0.0);
+        let max_window_add = (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
+        let max_total_add = (MAX_TOTAL_HOLD_SECONDS - record.total_hold_elapsed_seconds).max(0.0);
+        let span = raw_span.min(max_window_add).min(max_total_add);
+        record.window_elapsed_seconds += span;
+        record.total_hold_elapsed_seconds += span;
+    }
+}
+
+fn current_total_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
+    if record.position_side == ArenaPositionSide::Flat {
+        return record.total_hold_elapsed_seconds;
+    }
+    let raw_span = record
+        .window_started_mono
+        .map(|started| (now_mono - started).max(0.0))
+        .unwrap_or(0.0);
+    let max_window_add = (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
+    let max_total_add = (MAX_TOTAL_HOLD_SECONDS - record.total_hold_elapsed_seconds).max(0.0);
+    record.total_hold_elapsed_seconds + raw_span.min(max_window_add).min(max_total_add)
+}
+
 fn remaining_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
     if let Some(finished) = record.finished_remaining_seconds {
         return finished;
     }
-    let active_span = if record.position_side != ArenaPositionSide::Flat {
-        record
-            .position_opened_mono
-            .map(|opened| (now_mono - opened).max(0.0))
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    (MAX_HOLD_SECONDS - (record.hold_elapsed_seconds + active_span)).max(0.0)
+    if record.position_side == ArenaPositionSide::Flat {
+        return (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
+    }
+    let active_span = record
+        .window_started_mono
+        .map(|started| (now_mono - started).max(0.0))
+        .unwrap_or(0.0);
+    let window_rem = (MAX_HOLD_SECONDS - (record.window_elapsed_seconds + active_span)).max(0.0);
+    let total_rem =
+        (MAX_TOTAL_HOLD_SECONDS - (record.total_hold_elapsed_seconds + active_span)).max(0.0);
+    window_rem.min(total_rem)
 }
 
 fn current_bbo(record: &RoundRecord) -> Option<(f64, f64)> {
@@ -2268,8 +2315,9 @@ fn enter_direction(
         && record.entry_price.is_some()
         && record.entry_notional > 0.0
     {
-        record.hold_elapsed_seconds = 0.0;
-        record.position_opened_mono = Some(now_mono);
+        flush_active_hold_span(record, now_mono);
+        record.window_elapsed_seconds = 0.0;
+        record.window_started_mono = Some(now_mono);
         if record.position_stacks < MAX_COMBO_STACKS {
             let add_margin = record.clip_margin;
             let add_notional = add_margin.max(0.01) * f64::from(leverage);
@@ -2323,8 +2371,8 @@ fn enter_direction(
     record.position_stacks = 1;
     record.entry_price = Some(fill_price);
     record.entry_notional = open_notional;
-    record.hold_elapsed_seconds = 0.0;
-    record.position_opened_mono = Some(now_mono);
+    record.window_elapsed_seconds = 0.0;
+    record.window_started_mono = Some(now_mono);
     record.trade_count += 1;
     if record.trailing_lock_armed {
         record.trailing_peak_pnl = Some(0.0);
@@ -2360,10 +2408,7 @@ fn close_position(
     let close_fee = charge_taker_fee(record, exit_notional);
     let net_close = upnl - close_fee;
     record.balance = py_round(record.balance + net_close, 4).max(0.0);
-    if let Some(opened) = record.position_opened_mono {
-        record.hold_elapsed_seconds += (now_mono - opened).max(0.0);
-        record.position_opened_mono = None;
-    }
+    flush_active_hold_span(record, now_mono);
     record.position_side = ArenaPositionSide::Flat;
     record.position_stacks = 0;
     record.entry_price = None;
@@ -2484,7 +2529,7 @@ fn finalize(
             mfe_roe_pct: py_round(record.mfe_roe_pct.max(roe_final), 2),
             mae_roe_pct: py_round(record.mae_roe_pct.min(roe_final), 2),
             trade_count: record.trade_count,
-            hold_seconds: py_round((MAX_HOLD_SECONDS - remaining).max(0.0), 1),
+            hold_seconds: py_round(record.total_hold_elapsed_seconds.max(0.0), 1),
             actor: record.last_actor.clone(),
             policy_version: record.policy_version_at_entry,
             settled_at: settled_at.to_string(),
@@ -2542,10 +2587,7 @@ fn evaluate_settlement(
         return;
     }
     if equity <= 0.0 {
-        if let Some(opened) = record.position_opened_mono {
-            record.hold_elapsed_seconds += (now_mono - opened).max(0.0);
-            record.position_opened_mono = None;
-        }
+        flush_active_hold_span(record, now_mono);
         record.balance = 0.0;
         record.position_side = ArenaPositionSide::Flat;
         record.position_stacks = 0;
@@ -2566,7 +2608,13 @@ fn evaluate_settlement(
     }
     if remaining <= 0.0 {
         if record.position_side != ArenaPositionSide::Flat {
-            close_position(record, now_mono, "MAX HOLD 60s", "");
+            let max_label =
+                if current_total_hold_seconds(record, now_mono) >= MAX_TOTAL_HOLD_SECONDS {
+                    "MAX HOLD 3600s"
+                } else {
+                    "MAX HOLD 60s"
+                };
+            close_position(record, now_mono, max_label, "");
         }
         let outcome = if (record.balance - record.initial_margin) > 0.0 {
             ArenaRoundStatus::Win

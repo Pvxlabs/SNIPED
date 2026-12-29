@@ -126,7 +126,7 @@ class TickContext:
 class ActionDecision:
     """Action returned by a strategy on a tick."""
 
-    action: str  # LONG | SHORT | CLOSE | OVERDRIVE | AEGIS | FLIP | LOCK | NEXT_ROUND
+    action: str  # LONG | SHORT | CLOSE | EXTEND | OVERDRIVE | AEGIS | FLIP | LOCK | NEXT_ROUND
     confidence: float = 0.75
     reason: str = ""
     max_slippage_bps: float = 12.0

@@ -83,6 +83,7 @@ const SKILL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   AEGIS: 'TRIM',
   FLIP: 'FLIP',
   LOCK: 'LOCK',
+  EXTEND: 'EXTEND',
 };
 
 const FALLBACK_MARKETS: ArenaMarketSummary[] = [
@@ -173,7 +174,11 @@ function splitActorPrefix(msg: string): { actor: string | null; kind: 's1' | 's2
   const kind: 's1' | 's2' | 'other' =
     upper.includes('S2') || upper.includes('GEMINI') || upper.includes('MCP')
       ? 's2'
-      : upper.includes('S1') || upper.includes('MICROFM') || upper.includes('AGENT')
+      : upper.includes('S1') ||
+          upper.includes('MICROFM') ||
+          upper.includes('MESOMICRO') ||
+          upper.includes('MESOFM') ||
+          upper.includes('AGENT')
         ? 's1'
         : 'other';
   return { actor, kind, body: msg.slice(closeIdx + 2) };
@@ -800,6 +805,14 @@ export function PerpetualArena({
           'LOCK // TRAIL',
           'TRAIL PEAK PROFIT ARMED',
           'close-up',
+          active.mark_price,
+        );
+      } else if (action === 'EXTEND') {
+        arenaSfx.playSkill('EXTEND');
+        pushCallout(
+          'EXTEND // 60s',
+          'HOLD TIMER RESET · $0.00 FEE',
+          'combo',
           active.mark_price,
         );
       } else if (action === 'CLOSE') {

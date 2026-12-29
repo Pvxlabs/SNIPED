@@ -1721,6 +1721,11 @@ class PureNumpyLifecycleQSocketV2:
         z_reg = np_gelu(h2_seq @ self.proj_reg_w + self.proj_reg_b)
         return z_dir_raw, z_reg
 
+    def predict_one_from_h2(self, h2_64: np.ndarray, lc_16: np.ndarray) -> np.ndarray:
+        z_dir_raw = np.tanh(h2_64.astype(np.float32) @ self.proj_dir_w).astype(np.float32)
+        z_reg = np_gelu(h2_64.astype(np.float32) @ self.proj_reg_w + self.proj_reg_b)
+        return self.predict_q_step(z_dir_raw, z_reg, lc_16)
+
     def predict_q_step(
         self,
         z_dir_raw_t: np.ndarray,

@@ -280,6 +280,39 @@ async fn arena_stream_snapshot_delta_ping_and_agent_stream_interop() {
     assert_eq!(act_result["ok"], true);
     assert_eq!(act_result["req_id"], "a1");
     assert_eq!(act_result["round_summary"]["position_side"], "LONG");
+
+    // Advance 53s and send EXTEND over agent WebSocket stream -> remaining resets to 60.0s with 1x & $0 additional fee.
+    arena_clock.advance(53.0);
+    agent_ws
+        .send(Message::Text(
+            json!({
+                "type": "act",
+                "req_id": "a2-extend",
+                "action": "EXTEND",
+                "actor": "MESOMICRO-V2-ETH",
+                "confidence": 0.90,
+                "reason": "WS zero-fee 60s extend",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ext_result = loop {
+        let value = recv_json(&mut agent_ws, 2000).await;
+        if value["type"] == "act_result" {
+            break value;
+        }
+    };
+    assert_eq!(ext_result["ok"], true);
+    assert_eq!(ext_result["req_id"], "a2-extend");
+    assert_eq!(ext_result["action"], "EXTEND");
+    assert_eq!(ext_result["round_summary"]["remaining_seconds"], 60.0);
+    assert_eq!(ext_result["round_summary"]["position_stacks"], 1);
+    assert_eq!(
+        ext_result["round_summary"]["fees_paid"],
+        act_result["round_summary"]["fees_paid"]
+    );
     let _ = agent_ws.close(None).await;
 
     server.abort();

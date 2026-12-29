@@ -471,7 +471,16 @@ pub(crate) fn parse_agent_act_payload(value: &Value) -> Result<AgentActPayload, 
         .to_ascii_uppercase();
     if !matches!(
         action.as_str(),
-        "LONG" | "SHORT" | "CLOSE" | "OVERDRIVE" | "AEGIS" | "FLIP" | "LOCK" | "NEXT_ROUND" | "HOLD"
+        "LONG"
+            | "SHORT"
+            | "CLOSE"
+            | "EXTEND"
+            | "OVERDRIVE"
+            | "AEGIS"
+            | "FLIP"
+            | "LOCK"
+            | "NEXT_ROUND"
+            | "HOLD"
     ) {
         return Err(format!("Invalid action: {action}"));
     }
@@ -839,11 +848,11 @@ fn mcp_tools() -> Value {
         },
         {
             "name": "arena_act",
-            "description": "Execute an immediate action: LONG, SHORT, CLOSE, OVERDRIVE (real PYRAMID +50% BBO add), AEGIS (real TRIM 50% BBO close), FLIP (real 1.0x BBO reverse), LOCK (real trailing profit), NEXT_ROUND or HOLD.",
+            "description": "Execute an immediate action: LONG, SHORT, CLOSE, EXTEND (zero-add zero-fee 60s hold timer reset), OVERDRIVE (real PYRAMID +50% BBO add), AEGIS (real TRIM 50% BBO close), FLIP (real 1.0x BBO reverse), LOCK (real trailing profit), NEXT_ROUND or HOLD.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["LONG", "SHORT", "CLOSE", "OVERDRIVE", "AEGIS", "FLIP", "LOCK", "NEXT_ROUND", "HOLD"]},
+                    "action": {"type": "string", "enum": ["LONG", "SHORT", "CLOSE", "EXTEND", "OVERDRIVE", "AEGIS", "FLIP", "LOCK", "NEXT_ROUND", "HOLD"]},
                     "symbol": {"type": "string", "description": "Optional target symbol (e.g. 'ZEC-USDT') for concurrent multi-symbol routing."},
                     "actor": {"type": "string", "default": "EXTERNAL AI"},
                     "reason": {"type": "string"},

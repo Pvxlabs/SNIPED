@@ -4,6 +4,7 @@ export type ArenaActionType =
   | 'LONG'
   | 'SHORT'
   | 'CLOSE'
+  | 'EXTEND'
   | 'OVERDRIVE'
   | 'AEGIS'
   | 'FLIP'

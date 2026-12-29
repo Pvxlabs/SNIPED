@@ -983,7 +983,11 @@ pub fn compute_arena_features(snapshot: &ArenaRoundSnapshot) -> ArenaFeatureVect
     } else if snapshot.position_side == ArenaPositionSide::Flat {
         vec!["LONG".to_string(), "SHORT".to_string(), "HOLD".to_string()]
     } else {
-        let mut actions = vec!["CLOSE".to_string(), "HOLD".to_string()];
+        let mut actions = vec![
+            "CLOSE".to_string(),
+            "EXTEND".to_string(),
+            "HOLD".to_string(),
+        ];
         if snapshot.position_stacks < 5 {
             actions.insert(0, snapshot.position_side.as_str().to_string());
         }

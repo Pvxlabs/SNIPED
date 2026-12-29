@@ -25,8 +25,8 @@ def main() -> int:
     db = hb.get("db") or {}
     print("=" * 126)
     print(
-        f"  Player & PID  : {hb.get('player')} | PID={hb.get('pid')} | Engine={hb.get('runtime_engine')} "
-        f"(torch={hb.get('torch_loaded')})"
+        f"  Player & PID  : {hb.get('player')} (policy_v={hb.get('policy_version', 2)}) | "
+        f"PID={hb.get('pid')} | Engine={hb.get('runtime_engine')} (torch={hb.get('torch_loaded')})"
     )
     print(
         f"  Memory & Time : RSS={h.get('rss_mb')} MB (Peak={h.get('peak_rss_mb')} MB) | "

@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""SNIPED Arena 10-Symbol Standalone Live AI Player: MESOMICRO-V2.
+"""SNIPED Arena 10-Symbol Standalone Live AI Player: MESOMICRO-V2 (policy_version=2).
 
 Pure-NumPy + C99 SIMD zero-PyTorch live Arena player coupling:
   - Frozen MesoFM v2 Step 4 (causal 5m multi-TF + endogenous regime encoder, zero static group ID)
   - Frozen MicroFM-SNIPED v4-r2 (1Hz CT-GatedSSM + Slow FiLM + Real-BBO Taker Head)
-  - Frozen Coupled MesoLifecycleQSocket v1 (4,182 params, zeroed lc_16[10:13]) & Ridge a=120 Scorer
-  - Dual-Track Pure-Taker Strategy:
+  - Frozen LifecycleQSocketV2 (true Group C lc16 + Arena rem_frac <= 0.333) & Ridge a=120 Scorer
+  - Dual-Track Pure-Taker Strategy (policy_version=2):
       * Crypto Group A (BTC, ETH, SOL; max_concurrent=1 cross-symbol de-dup) & Group B (SUI, HYPE, ZEC)
-        -> Arm 5 High-R:R Trailing Stop (edge_mode=60m_180m_blend, z_min=0.0, tau_liq=0.20,
-           tau_tox=0.35, ridge_tau=0.08; SL=22bp, 120s stall cut at <=-6bp & MFE<5bp,
-           +50bp arm -> 22bp trail w/ +2bp breakeven floor, max_hold=1800s).
+        -> Arm 5 High-R:R Trailing Stop in pure 1x swing mode via native zero-fee `EXTEND`
+           (SL=-22bp, 120s stall cut at <=-6bp & MFE<5bp, +50bp arm -> 22bp trail w/ +2bp BE, max_hold=1800s).
       * RWA Group C (NVDA, TSLA, MSTR, MU)
-        -> Arm 2 Hard-Align Mode 2 180s (edge_mode=60m_180m_blend, tau_align=0.0, tau_liq=0.20,
-           tau_tox=0.35, ridge_tau=0.08; Coupled Q-Socket v1 + phys_2atr_cap + 180s hard exit).
+        -> Arm 2 Hard-Align Mode 2 180s in pure 1x mode via native zero-fee `EXTEND`
+           (true lc16 Group-C one-hot + Arena rem_frac<=0.333 in LifecycleQSocketV2 gated at >=30s min-hold,
+            phys_2atr_cap physical stop from t=0s, 180s hard exit, and >=30s / next-1m post-loss same-dir cooldown).
 
-SNIPED Arena 60s Countdown & Anti-Averaging-Down Contract:
+SNIPED Arena Native Zero-Add Zero-Fee 60s EXTEND Contract:
   - Each of the 10 symbols runs in an isolated WebSocket session (`?symbol=<SYM>-USDT`) with
     `actor_name = MESOMICRO-V2-<SYM>` against local loopback `ws://127.0.0.1:8000/api/v1/arena/agent/stream`.
-  - Never adds COMBO stacks (x2..x5) while in a loss (`pos_net_bp < max(2.0, rt_fee_bp)`).
-  - At `stacks == 5` (`MAX_COMBO_STACKS`), leverages SNIPED Arena's zero-fee 60s hold timer reset.
+  - Uses native `EXTEND` (`$0.00` fee, `1x` unchanged position) when `1.5s < remaining <= 10.0s` (5s debounce).
+  - Enforces same-symbol same-direction cooldown (`>=30s` and next 1m candle) after any loss-making close.
   - Pushes `z_meso`, `ridge_v`, and `track` (`5.0` = Arm 5, `2.0` = Arm 2) to HUD (`overlay=False`).
-  - Persists every settled live trade to WAL SQLite (`live_trades.sqlite`) and writes secret-free
-    `heartbeat.json` telemetry. Zero credentials or tokens are ever printed or logged.
+  - Persists every settled live trade (`policy_version=2`) to WAL SQLite (`live_trades.sqlite`) and writes
+    secret-free `heartbeat.json` telemetry. Zero credentials or tokens are ever printed or logged.
 """
 from __future__ import annotations
 
@@ -113,6 +113,7 @@ from numpy_models_v2 import (  # noqa: E402
 # ---------------------------------------------------------------------------
 
 ACTOR_PREFIX = "MESOMICRO-V2"
+CLIENT_POLICY_VERSION: int = 2
 TRACK_ARM5_HIGH_RR = "arm5_high_rr_trailing"
 TRACK_ARM2_HARD_MODE2 = "arm2_hard_mode2_180s"
 TRACK_HUD_CODE: dict[str, float] = {
@@ -135,13 +136,14 @@ PUBLIC_BITGET_CANDLES_URL = "https://api.bitget.com/api/v2/mix/market/candles"
 
 MAX_MESO_STALENESS_MS: int = 10 * 60_000  # 600s causal freshness cap
 COOLDOWN_AFTER_EXIT_SEC: float = 5.0
+LOSS_SAME_DIR_COOLDOWN_SEC: float = 30.0
 MAX_SPREAD_BPS: float = 4.5
 MAX_VOL_15S_BPS: float = 60.0
 BAR_BUFFER_CAP: int = 360  # >= 301 for r300 feature & <= 512 C99 SIMD stack limit
-RENEW_WINDOW_SEC: float = 6.0
-QSOCKET_RENEW_WINDOW_SEC: float = 15.0
-PRE_EXPIRY_GUARD_SEC: float = 2.5
+EXTEND_WINDOW_SEC: float = 10.0
+EXTEND_FALLBACK_GUARD_SEC: float = 1.5
 RENEW_MIN_INTERVAL_SEC: float = 5.0
+ARM2_MIN_HOLD_QSOCKET_SEC: float = 30.0
 
 
 def utc_now_iso() -> str:
@@ -1178,29 +1180,38 @@ def build_live_arm2_lc16(
     u_roe_100x_pct: float,
     mfe_roe_100x_pct: float,
     mae_roe_100x_pct: float,
+    remaining_sec: float,
     hold_elapsed_sec: float,
     stacks: int,
     fee_bp: float,
+    fee_group: str = "C",
     curr_spread_bp: float,
     entry_spread_bp: float,
     t_max_sec: float = float(T_MAX_V2_SEC),
 ) -> np.ndarray:
-    """Build strictly group-ID-zeroed (`lc16[10:13] == 0.0`) 16-dim lifecycle state vector for Arm 2."""
+    """Build exact 16-dim lifecycle state vector matching LifecycleQSocketV2 training distribution.
+
+    Preserves true fee-group one-hot (`lc16[10:13] = [is_a, is_b, is_c]`) and computes `rem_frac`
+    from the live SNIPED Arena 60s countdown `remaining_sec / 180.0 <= 0.333` for 1x positions.
+    """
     side_val = 1.0 if side_int >= 0 else -1.0
     u_roe = min(max(u_roe_100x_pct / 100.0, -1.2), 2.0)
     mfe_roe = min(max(max(0.0, mfe_roe_100x_pct, u_roe_100x_pct) / 100.0, 0.0), 2.0)
     mae_roe = min(max(min(0.0, mae_roe_100x_pct, u_roe_100x_pct) / 100.0, -1.2), 0.0)
     mfe_dd = min(max(max(0.0, mfe_roe - u_roe), 0.0), 2.0)
-    rem_180 = max(0.0, float(t_max_sec) - float(hold_elapsed_sec))
-    rem_frac = min(max(rem_180 / max(float(t_max_sec), 1.0), 0.0), 1.0)
+    rem_frac = min(max(float(remaining_sec) / max(float(t_max_sec), 1.0), 0.0), 1.0)
     stk_norm = min(max(float(max(1, stacks)) / 5.0, 0.2), 1.0)
     rt_fee_norm = min(max((2.0 * float(fee_bp)) / 4.0, 0.0), 2.5)
     curr_sp_norm = min(max(float(curr_spread_bp) / 5.0, 0.0), 2.5)
     entry_sp_norm = min(max(float(entry_spread_bp) / 5.0, 0.0), 2.5)
+    grp = str(fee_group).strip().upper()
+    is_a = 1.0 if grp == "A" else 0.0
+    is_b = 1.0 if grp == "B" else 0.0
+    is_c = 1.0 if grp == "C" else 0.0
     elapsed_frac = min(max(float(hold_elapsed_sec) / max(float(t_max_sec), 1.0), 0.0), 2.0)
     post_120s_decay = min(max(max(0.0, float(hold_elapsed_sec) - 110.0) / 70.0, 0.0), 1.5)
     net_roe_after_fee = min(max(u_roe - (float(fee_bp) / 100.0), -1.2), 2.0)
-    lc = np.array(
+    return np.array(
         [
             side_val,
             u_roe,
@@ -1212,16 +1223,15 @@ def build_live_arm2_lc16(
             rt_fee_norm,
             curr_sp_norm,
             entry_sp_norm,
-            0.0,  # static group A one-hot MUST be zero
-            0.0,  # static group B one-hot MUST be zero
-            0.0,  # static group C one-hot MUST be zero
+            is_a,
+            is_b,
+            is_c,
             elapsed_frac,
             post_120s_decay,
             net_roe_after_fee,
         ],
         dtype=np.float32,
     )
-    return sanitize_lc16_zero_group_id(lc)
 
 
 class MesoMicroV2Strategy(sdk.SnipedStrategy):
@@ -1261,7 +1271,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         self.directional_bias = "BOTH"
         self.max_vol_bps = MAX_VOL_15S_BPS
         self.auto_next_round = True
-        self.policy_version = 0
+        self.policy_version = CLIENT_POLICY_VERSION
 
         self._tick_n = 0
         self.subsec_extremes: dict[str, tuple[float, float]] = {}
@@ -1284,6 +1294,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
 
         self.position_state: DualTrackPositionState | None = None
         self.cooldown_until_wall: float = 0.0
+        self.same_dir_cooldown_until_wall: dict[str, float] = {"LONG": 0.0, "SHORT": 0.0}
         self._pending_open_side: str | None = None
 
         self.last_exit_tag: str | None = None
@@ -1413,7 +1424,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
     def on_policy(self, policy: dict[str, Any]) -> None:
         if not policy:
             return
-        self.policy_version = int(policy.get("policy_version") or 0)
+        self.policy_version = max(CLIENT_POLICY_VERSION, int(policy.get("policy_version") or 0))
         self.directional_bias = str(policy.get("directional_bias", "BOTH")).upper()
         self.auto_next_round = bool(policy.get("auto_next_round", True))
         # Keep frozen entry thresholds (`p_th_base`, `margin_base`, Arm 5 / Arm 2 gates) locked!
@@ -1428,7 +1439,9 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         ok = bool(msg.get("ok"))
         act = str(msg.get("action") or "").upper()
         if not ok:
-            if act in ("LONG", "SHORT"):
+            if act == "EXTEND" and self.position_state is not None:
+                self.position_state.last_renew_mono = 0.0
+            elif act in ("LONG", "SHORT"):
                 if self._pending_open_side is not None:
                     self._pending_open_side = None
                     self.position_state = None
@@ -1568,12 +1581,45 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         self.position_state = st
         return st
 
-    def _close_and_cleanup_local_state(self, exit_wall_sec: int) -> None:
-        if self.position_state is not None or self._pending_open_side is not None:
+    def _arm_same_dir_loss_cooldown(self, side: str, exit_wall: float) -> None:
+        s_up = str(side).strip().upper()
+        if s_up not in ("LONG", "SHORT"):
+            return
+        next_1m_wall = float(((int(exit_wall) // 60) + 1) * 60)
+        unblock_wall = max(float(exit_wall) + LOSS_SAME_DIR_COOLDOWN_SEC, next_1m_wall)
+        self.same_dir_cooldown_until_wall[s_up] = max(
+            self.same_dir_cooldown_until_wall.get(s_up, 0.0),
+            unblock_wall,
+        )
+
+    def _close_and_cleanup_local_state(
+        self,
+        exit_wall_sec: int,
+        *,
+        exit_wall: float | None = None,
+        ctx: sdk.TickContext | None = None,
+    ) -> None:
+        eff_wall = float(exit_wall_sec) if exit_wall is None else float(exit_wall)
+        if (
+            ctx is not None
+            and ctx.status == "RUNNING"
+            and 0.0 < float(ctx.seconds_since_last_close) < 3600.0
+        ):
+            eff_wall = eff_wall - float(ctx.seconds_since_last_close)
+        st = self.position_state
+        if st is not None:
+            is_loss = st.last_pos_net_bp < 0.0
+            if ctx is not None:
+                raw_net = ctx.round_summary.get("net_pnl")
+                if ctx.status == "LOSS" or (raw_net is not None and float(raw_net) < 0.0):
+                    is_loss = True
+            if is_loss:
+                self._arm_same_dir_loss_cooldown(st.side, eff_wall)
+        if st is not None or self._pending_open_side is not None:
             self.position_state = None
             self._pending_open_side = None
-            self.cooldown_until_wall = float(exit_wall_sec) + COOLDOWN_AFTER_EXIT_SEC
-            self.group_a_coord.release_on_exit(self.base_sym, int(exit_wall_sec))
+            self.cooldown_until_wall = eff_wall + COOLDOWN_AFTER_EXIT_SEC
+            self.group_a_coord.release_on_exit(self.base_sym, int(eff_wall))
 
     def _emit_exit(
         self,
@@ -1582,9 +1628,20 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         confidence: float,
         tag: str,
         detail: str,
+        *,
+        pos_net_bp: float | None = None,
     ) -> sdk.ActionDecision:
         reason = f"{tag} {detail}".strip()
         now_m = self._now_mono()
+        now_w = self._now_wall()
+        if str(action).upper() == "CLOSE":
+            eff_net_bp = (
+                pos_net_bp
+                if pos_net_bp is not None
+                else (self.position_state.last_pos_net_bp if self.position_state is not None else 0.0)
+            )
+            if eff_net_bp < 0.0:
+                self._arm_same_dir_loss_cooldown(str(ctx.side), now_w)
         self.last_exit_tag = tag
         self.last_exit_reason = reason
         self.last_exit_action = action
@@ -1635,7 +1692,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
 
         # 1. Settled round -> release slot, enforce cooldown, auto-advance NEXT_ROUND
         if ctx.status in ("WIN", "LOSS"):
-            self._close_and_cleanup_local_state(now_sec)
+            self._close_and_cleanup_local_state(now_sec, exit_wall=now_wall, ctx=ctx)
             if self.auto_next_round:
                 return sdk.ActionDecision(
                     "NEXT_ROUND",
@@ -1652,7 +1709,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
             now_mono=now_mono,
         )
         if not is_open and self.position_state is not None and self._pending_open_side is None:
-            self._close_and_cleanup_local_state(now_sec)
+            self._close_and_cleanup_local_state(now_sec, exit_wall=now_wall, ctx=ctx)
 
         ev = self._refresh_signal_cache(ctx.bars)
         mpkt = self.meso_store.get(self.base_sym)
@@ -1717,6 +1774,15 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         elif can_short and pos60_t > 0.35 and p_s >= self.p_th and (-diff) >= self.margin:
             side0 = -1
         if side0 == 0:
+            self.group_a_coord.clear_candidate_intent(self.base_sym)
+            return None
+
+        cand_side = "LONG" if side0 == 1 else "SHORT"
+        same_dir_cd_until = self.same_dir_cooldown_until_wall.get(cand_side, 0.0)
+        if now_wall < same_dir_cd_until:
+            self.last_gate_reason = (
+                f"BLOCK:SAME_DIR_LOSS_COOLDOWN({cand_side},rem={same_dir_cd_until - now_wall:.1f}s)"
+            )
             self.group_a_coord.clear_candidate_intent(self.base_sym)
             return None
 
@@ -1940,46 +2006,33 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 0.92,
                 "ARM5_MAX_HOLD_1800S",
                 f"hold={st.hold_elapsed_sec:.1f}s>={st.max_hold_sec}s net_bp={pos_net_bp:+.2f}bp",
+                pos_net_bp=pos_net_bp,
             )
 
-        # 5. SNIPED Arena 60s Countdown Renewal vs Strict No-Averaging-Down Guard
-        rem_to_max = float(st.max_hold_sec) - st.hold_elapsed_sec
-        can_send_renew = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC
-        if 0.0 < remaining <= RENEW_WINDOW_SEC and rem_to_max > 3.0 and can_send_renew:
-            if st.stacks >= MAX_COMBO_STACKS:
-                st.last_renew_mono = now_mono
-                return sdk.ActionDecision(
-                    st.side,
-                    confidence=0.90,
-                    reason=(
-                        f"ARM5_FREE_TIMER_RESET_X5 net_bp={pos_net_bp:+.2f} "
-                        f"hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
-                    )[:110],
-                )
-            # stacks < 5 adds +1 stack & charges open fee -> NEVER add in a loss!
-            min_profit_bp = max(st.be_floor_bp, self.rt_fee_bp)
-            aligned_z = float(st.side_int) * float(z_blend)
-            meso_ok = meso_fresh and (aligned_z >= self.bundle.high_rr_cfg.z_min)
-            micro_reversed = (p_opp >= self.p_th) and ((p_opp - p_dir) >= self.margin)
-            if pos_net_bp >= min_profit_bp and meso_ok and (not micro_reversed):
-                st.last_renew_mono = now_mono
-                return sdk.ActionDecision(
-                    st.side,
-                    confidence=min(0.99, max(0.60, p_dir * 2.5)),
-                    reason=(
-                        f"ARM5_COMBO_RENEW x{st.stacks + 1} net_bp={pos_net_bp:+.2f} "
-                        f"z={aligned_z:+.3f} hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
-                    )[:110],
-                )
+        # 5. Pure 1x Zero-Fee Zero-Add 60s Hold Timer Renewal via Native EXTEND
+        can_send_extend = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC
+        if (
+            EXTEND_FALLBACK_GUARD_SEC < remaining <= EXTEND_WINDOW_SEC
+            and (st.hold_elapsed_sec + 2.0) < float(st.max_hold_sec)
+            and can_send_extend
+        ):
+            st.last_renew_mono = now_mono
+            reason = (
+                f"ARM5_EXTEND_60S 1x net_bp={pos_net_bp:+.2f} "
+                f"hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
+            )[:110]
+            print(f"[{self.actor_name}] EXTEND {reason}", flush=True)
+            return sdk.ActionDecision("EXTEND", confidence=0.92, reason=reason)
 
-        if 0.0 <= remaining <= PRE_EXPIRY_GUARD_SEC:
-            tag = "ARM5_EXPIRY_NO_ADD_CUT" if pos_net_bp <= 0.0 else "ARM5_EXPIRY_HARVEST"
+        # Fallback guard ONLY if EXTEND abnormally failed to reset countdown (remaining <= 1.5s)
+        if 0.0 <= remaining <= EXTEND_FALLBACK_GUARD_SEC:
             return self._emit_exit(
                 ctx,
                 "CLOSE",
                 0.88,
-                tag,
-                f"rem={remaining:.1f}s<={PRE_EXPIRY_GUARD_SEC}s net_bp={pos_net_bp:+.2f}bp stacks={st.stacks}",
+                "ARM5_EXPIRY_FALLBACK_GUARD",
+                f"rem={remaining:.1f}s<={EXTEND_FALLBACK_GUARD_SEC}s net_bp={pos_net_bp:+.2f}bp hold={st.hold_elapsed_sec:.1f}s",
+                pos_net_bp=pos_net_bp,
             )
         return None
 
@@ -1999,7 +2052,8 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
         p_dir: float,
         now_mono: float,
     ) -> sdk.ActionDecision | None:
-        # 1. Physical 2*ATR15 Hard Stop (`phys_2atr_cap`)
+        _ = (meso_fresh, z_blend, p_dir)
+        # 1. Physical 2*ATR15 Hard Stop (`phys_2atr_cap`) — active from t = 0.0s
         if st.hard_sl_roe_100x_pct is not None and u_roe_100x_pct <= st.hard_sl_roe_100x_pct:
             return self._emit_exit(
                 ctx,
@@ -2008,6 +2062,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 "ARM2_PHYS_2ATR_SL",
                 f"u_roe100={u_roe_100x_pct:+.2f}% <= {st.hard_sl_roe_100x_pct:+.1f}% "
                 f"net_bp={pos_net_bp:+.2f} hold={st.hold_elapsed_sec:.1f}s",
+                pos_net_bp=pos_net_bp,
             )
 
         # 2. 180s Hard Exit (`T_MAX_V2_SEC = 180`)
@@ -2018,6 +2073,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 0.93,
                 "ARM2_MAX_HOLD_180S",
                 f"hold={st.hold_elapsed_sec:.1f}s>={T_MAX_V2_SEC}s net_bp={pos_net_bp:+.2f}bp",
+                pos_net_bp=pos_net_bp,
             )
 
         if mpkt is None:
@@ -2027,19 +2083,16 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 0.88,
                 "ARM2_MESO_MISSING_CLOSE",
                 f"meso packet unavailable hold={st.hold_elapsed_sec:.1f}s net_bp={pos_net_bp:+.2f}bp",
+                pos_net_bp=pos_net_bp,
             )
 
-        # 3. Coupled MesoLifecycleQSocket v1 (4,182 params, zeroed lc_16[10:13]) 1Hz Control
+        # 3. True-lc16 LifecycleQSocketV2 (Group C one-hot + Arena rem_frac <= 0.333) gated at >= 30s min-hold
         last_bar_ts = ctx.bars[-1].timestamp if ctx.bars else ""
-        can_send_renew = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC
-        min_profit_bp = max(2.0, self.rt_fee_bp)
-        aligned_z = float(st.side_int) * float(z_blend)
-        meso_aligned_ok = meso_fresh and (aligned_z >= self.bundle.arm2_gate_cfg.tau_align)
         rem_to_180 = float(T_MAX_V2_SEC) - st.hold_elapsed_sec
-
         should_eval_q = (
             ev is not None
-            and (last_bar_ts != st.last_q_eval_bar_ts or remaining <= RENEW_WINDOW_SEC)
+            and st.hold_elapsed_sec >= ARM2_MIN_HOLD_QSOCKET_SEC
+            and last_bar_ts != st.last_q_eval_bar_ts
         )
         if should_eval_q and ev is not None:
             st.last_q_eval_bar_ts = last_bar_ts
@@ -2048,30 +2101,21 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 u_roe_100x_pct=u_roe_100x_pct,
                 mfe_roe_100x_pct=st.mfe_roe_100x,
                 mae_roe_100x_pct=st.mae_roe_100x,
+                remaining_sec=remaining,
                 hold_elapsed_sec=st.hold_elapsed_sec,
-                stacks=st.stacks,
+                stacks=1,
                 fee_bp=self.fee_bp,
+                fee_group=self.fee_group,
                 curr_spread_bp=curr_sp_bp,
                 entry_spread_bp=st.entry_spread_bps,
             )
-            meso8 = build_meso8_summary_vector(
-                mpkt.z_edge_h, mpkt.sigma_h, mpkt.p_liq50_1h, mpkt.p_tox, float(st.side_int)
-            )
-            qv = self.bundle.meso_q_socket_v1.predict_one_from_h2(ev["h2_penult"], lc16, meso8)
+            qv = self.bundle.micro_q_socket_v2.predict_one_from_h2(ev["h2_penult"], lc16)
             st.last_q_values = [float(x) for x in qv]
 
             upnl_roe_100x = u_roe_100x_pct + self.fee_bp
             lock_armed = bool(ctx.round_summary.get("trailing_lock_armed"))
-            can_hold = (remaining > PRE_EXPIRY_GUARD_SEC) and (rem_to_180 > 0.0)
+            can_hold = (remaining > EXTEND_FALLBACK_GUARD_SEC) and (rem_to_180 > 0.0)
             can_close = True
-            can_renew = (
-                meso_aligned_ok
-                and st.stacks < MAX_COMBO_STACKS
-                and pos_net_bp >= min_profit_bp
-                and (0.0 < remaining <= QSOCKET_RENEW_WINDOW_SEC)
-                and (rem_to_180 > 6.0)
-                and can_send_renew
-            )
             can_lock = (
                 ctx.skill_ready("LOCK")
                 and (not lock_armed)
@@ -2079,8 +2123,8 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                 and ((0.75 * upnl_roe_100x) >= (self.rt_fee_bp + LOCK_BUFFER_V2_ROE_PCT))
                 and (remaining > 3.0)
             )
-            vmask = (can_hold, can_close, can_renew, can_lock, False)
-            best_act = ACTION_CLOSE
+            vmask = (can_hold, can_close, False, can_lock, False)
+            best_act = ACTION_HOLD
             best_q = -1e30
             for a_idx in range(5):
                 if vmask[a_idx] and float(qv[a_idx]) > best_q:
@@ -2095,6 +2139,7 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                     "ARM2_QSOCKET_CLOSE",
                     f"q_close={float(qv[ACTION_CLOSE]):+.3f}>q_hold={float(qv[ACTION_HOLD]):+.3f} "
                     f"net_bp={pos_net_bp:+.2f} hold={st.hold_elapsed_sec:.1f}s",
+                    pos_net_bp=pos_net_bp,
                 )
             if best_act == ACTION_LOCK:
                 return self._emit_exit(
@@ -2103,49 +2148,32 @@ class MesoMicroV2Strategy(sdk.SnipedStrategy):
                     0.90,
                     "ARM2_QSOCKET_LOCK",
                     f"q_lock={float(qv[ACTION_LOCK]):+.3f} net_bp={pos_net_bp:+.2f} hold={st.hold_elapsed_sec:.1f}s",
-                )
-            if best_act == ACTION_RENEW_SHOT:
-                st.last_renew_mono = now_mono
-                return sdk.ActionDecision(
-                    st.side,
-                    confidence=min(0.99, max(0.60, p_dir * 2.5)),
-                    reason=(
-                        f"ARM2_QSOCKET_RENEW x{st.stacks + 1} net_bp={pos_net_bp:+.2f} "
-                        f"q={float(qv[ACTION_RENEW_SHOT]):+.3f} hold={st.hold_elapsed_sec:.0f}s"
-                    )[:110],
+                    pos_net_bp=pos_net_bp,
                 )
 
-        # 4. SNIPED Arena 60s Countdown Bridge to 180s (Zero Averaging Down!)
-        if 0.0 < remaining <= RENEW_WINDOW_SEC and rem_to_180 > 4.0 and can_send_renew:
-            if st.stacks >= MAX_COMBO_STACKS:
-                st.last_renew_mono = now_mono
-                return sdk.ActionDecision(
-                    st.side,
-                    confidence=0.90,
-                    reason=(
-                        f"ARM2_FREE_TIMER_RESET_X5 net_bp={pos_net_bp:+.2f} "
-                        f"hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
-                    )[:110],
-                )
-            if pos_net_bp >= min_profit_bp and meso_aligned_ok:
-                st.last_renew_mono = now_mono
-                return sdk.ActionDecision(
-                    st.side,
-                    confidence=min(0.99, max(0.60, p_dir * 2.5)),
-                    reason=(
-                        f"ARM2_COMBO_RENEW x{st.stacks + 1} net_bp={pos_net_bp:+.2f} "
-                        f"z={aligned_z:+.3f} hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
-                    )[:110],
-                )
+        # 4. Pure 1x Zero-Fee Zero-Add 60s Hold Timer Bridge to 180s via Native EXTEND
+        can_send_extend = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC
+        if (
+            EXTEND_FALLBACK_GUARD_SEC < remaining <= EXTEND_WINDOW_SEC
+            and (st.hold_elapsed_sec + 2.0) < float(T_MAX_V2_SEC)
+            and can_send_extend
+        ):
+            st.last_renew_mono = now_mono
+            reason = (
+                f"ARM2_EXTEND_60S 1x net_bp={pos_net_bp:+.2f} "
+                f"hold={st.hold_elapsed_sec:.0f}s rem={remaining:.1f}s"
+            )[:110]
+            print(f"[{self.actor_name}] EXTEND {reason}", flush=True)
+            return sdk.ActionDecision("EXTEND", confidence=0.92, reason=reason)
 
-        if 0.0 <= remaining <= PRE_EXPIRY_GUARD_SEC:
-            tag = "ARM2_EXPIRY_NO_ADD_CUT" if pos_net_bp <= 0.0 else "ARM2_EXPIRY_HARVEST"
+        if 0.0 <= remaining <= EXTEND_FALLBACK_GUARD_SEC:
             return self._emit_exit(
                 ctx,
                 "CLOSE",
                 0.88,
-                tag,
-                f"rem={remaining:.1f}s<={PRE_EXPIRY_GUARD_SEC}s net_bp={pos_net_bp:+.2f}bp hold={st.hold_elapsed_sec:.1f}s",
+                "ARM2_EXPIRY_FALLBACK_GUARD",
+                f"rem={remaining:.1f}s<={EXTEND_FALLBACK_GUARD_SEC}s net_bp={pos_net_bp:+.2f}bp hold={st.hold_elapsed_sec:.1f}s",
+                pos_net_bp=pos_net_bp,
             )
         return None
 
@@ -2312,7 +2340,7 @@ def _classify_close_event(message: str) -> str | None:
         return "LOCK"
     if "TARGET HIT" in up:
         return "TARGET_HIT"
-    if "MAX HOLD 60S" in up:
+    if "MAX HOLD 60S" in up or "MAX HOLD 3600S" in up:
         return "TIME_UP"
     if "REVERSE" in up or "FLIP CLOSE" in up:
         return "REVERSE"
@@ -2460,10 +2488,10 @@ class LiveTradeRecorderV2:
                 "peak_roe_pct": roe_now,
                 "mae_roe_pct": roe_now,
                 "seen_event_ids": event_ids,
-                "policy_version": int(
-                    (policy.get("policy_version") if isinstance(policy, dict) else None)
-                    or self.strategy.policy_version
-                    or 0
+                "policy_version": max(
+                    CLIENT_POLICY_VERSION,
+                    int(self.strategy.policy_version or 0),
+                    int((policy.get("policy_version") if isinstance(policy, dict) else 0) or 0),
                 ),
             }
             print(
@@ -2481,7 +2509,7 @@ class LiveTradeRecorderV2:
             for ev in reversed(events):
                 if isinstance(ev, dict) and str(ev.get("id")) not in seen:
                     msg_txt = str(ev.get("message") or "")
-                    if "COMBO x" in msg_txt:
+                    if "COMBO x" in msg_txt or "EXTEND · HOLD TIMER RESET" in msg_txt:
                         pos["combo_snapshots"].append(
                             {
                                 "ts": _iso_to_epoch(ev.get("timestamp")) or now,
@@ -2625,7 +2653,7 @@ class LiveTradeRecorderV2:
             "p_tox_dir": d.get("p_tox_dir"),
             "atr15_bps": d.get("atr15_bps"),
             "ridge_v_usdt": d.get("ridge_v_usdt"),
-            "policy_version": int(pos.get("policy_version") or 0),
+            "policy_version": max(CLIENT_POLICY_VERSION, int(pos.get("policy_version") or 0)),
             "features_json": json.dumps(pos.get("entry_snapshot") or {}, ensure_ascii=False, separators=(",", ":")),
             "logits_json": json.dumps(pos.get("entry_logits") or {}, ensure_ascii=False, separators=(",", ":")),
             "exit_features_json": json.dumps(
@@ -2916,6 +2944,7 @@ class MesoMicroV2PlayerRuntime:
 
         return {
             "player": ACTOR_PREFIX,
+            "policy_version": CLIENT_POLICY_VERSION,
             "runtime_engine": "pure_numpy_c99_zero_torch",
             "torch_loaded": "torch" in sys.modules,
             "pid": os.getpid(),

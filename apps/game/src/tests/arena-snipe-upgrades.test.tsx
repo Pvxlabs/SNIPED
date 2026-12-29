@@ -459,4 +459,48 @@ describe('SNIPED arena upgrades', () => {
       expect(submitAction).toHaveBeenCalledWith(openSnap.round_id, 'CLOSE', 'tok-test');
     });
   });
+
+  it('renders MESOMICRO-V2 EXTEND zero-fee hold timer reset events with AI actor badge', async () => {
+    const extendAction: import('../api/arena-client.ts').ArenaActionType = 'EXTEND';
+    expect(extendAction).toBe('EXTEND');
+
+    const extendSnap = makeSnapshot({
+      position_side: 'LONG',
+      position_stacks: 1,
+      remaining_seconds: 60.0,
+      entry_price: 2500,
+      mark_price: 2501,
+      fees_paid: 0.15,
+      events: [
+        {
+          id: 'ev-extend-1',
+          timestamp: '2026-12-29T22:00:52Z',
+          message:
+            '[MESOMICRO-V2-ETH 90%] EXTEND · HOLD TIMER RESET 60.0s (1x · $0.00 FEE) · ARM5_EXTEND_60S',
+          tone: 'protocol',
+        },
+      ],
+    });
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(extendSnap),
+      getRound: vi.fn().mockResolvedValue(extendSnap),
+      submitAction: vi.fn().mockResolvedValue(extendSnap),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-test"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    const badge = await screen.findByText('MESOMICRO-V2-ETH 90%');
+    expect(badge).toHaveClass('tape-actor-badge', 'is-s1');
+    expect(
+      screen.getByText(/EXTEND · HOLD TIMER RESET 60\.0s \(1x · \$0\.00 FEE\)/),
+    ).toBeInTheDocument();
+  });
 });

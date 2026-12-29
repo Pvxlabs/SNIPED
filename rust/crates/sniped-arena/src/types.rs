@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub const MAX_HOLD_SECONDS: f64 = 60.0;
+pub const MAX_TOTAL_HOLD_SECONDS: f64 = 3600.0;
 pub const MAX_COMBO_STACKS: usize = 5;
 pub const MAX_EXCHANGE_LEVERAGE: u32 = 200;
 pub const DEFAULT_MARGIN_USDT: f64 = 10.0;
@@ -152,6 +153,7 @@ pub enum ArenaActionType {
     Long,
     Short,
     Close,
+    Extend,
     Overdrive,
     Aegis,
     Flip,
@@ -164,6 +166,7 @@ impl ArenaActionType {
             "LONG" => Ok(Self::Long),
             "SHORT" => Ok(Self::Short),
             "CLOSE" => Ok(Self::Close),
+            "EXTEND" => Ok(Self::Extend),
             "OVERDRIVE" => Ok(Self::Overdrive),
             "AEGIS" => Ok(Self::Aegis),
             "FLIP" => Ok(Self::Flip),
@@ -177,6 +180,7 @@ impl ArenaActionType {
             Self::Long => "LONG",
             Self::Short => "SHORT",
             Self::Close => "CLOSE",
+            Self::Extend => "EXTEND",
             Self::Overdrive => "OVERDRIVE",
             Self::Aegis => "AEGIS",
             Self::Flip => "FLIP",
