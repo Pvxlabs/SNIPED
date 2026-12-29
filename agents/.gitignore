@@ -1,10 +1,10 @@
-.pydeps/
+.pydeps
 __pycache__/
 *.py[cod]
-data/
-data_v2/
-live_data/
-shadow_data/
+data
+data_v2
+live_data
+shadow_data
 *.pt
 *.pth
 *.npz
