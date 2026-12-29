@@ -892,6 +892,16 @@ pub struct PersistedPlayerStats {
     pub win_streak: u32,
     pub cumulative_pnl: f64,
     pub cumulative_fees: f64,
+    #[serde(default)]
+    pub gross_profit_usdt: f64,
+    #[serde(default)]
+    pub gross_loss_usdt: f64,
+    #[serde(default)]
+    pub peak_account_equity_usdt: f64,
+    #[serde(default)]
+    pub max_account_drawdown_pct: f64,
+    #[serde(default)]
+    pub last_settled_at: Option<String>,
     pub by_symbol: BTreeMap<String, ArenaSymbolStatsRecord>,
 }
 
@@ -954,8 +964,164 @@ pub struct ArenaScoreboardResponse {
     pub losses: u32,
     pub win_rate_pct: f64,
     pub win_streak: u32,
+    #[serde(default)]
+    pub payoff_ratio: Option<f64>,
+    #[serde(default)]
+    pub profit_factor: Option<f64>,
+    #[serde(default)]
+    pub max_dd_pct: f64,
+    #[serde(default)]
+    pub net_ev_usd: f64,
     pub arenas: Vec<ArenaScoreboardSymbolRow>,
     pub trade_history: Vec<ArenaTradeHistoryRow>,
+}
+
+/// Strictly non-sensitive registered player metadata passed into leaderboard aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArenaLeaderboardPlayerSeed {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaLeaderboardEntry {
+    pub rank: u32,
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub is_self: bool,
+    pub initial_capital: f64,
+    pub current_equity: f64,
+    pub cumulative_net_pnl: f64,
+    pub roi_pct: f64,
+    pub total_rounds: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub win_rate_pct: f64,
+    pub payoff_ratio: Option<f64>,
+    pub profit_factor: Option<f64>,
+    pub max_dd_pct: f64,
+    pub net_ev_usd: f64,
+    pub active_arenas: u32,
+    pub actor_tags: Vec<String>,
+    pub last_settled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaLeaderboardResponse {
+    pub updated_at: String,
+    pub total_players: usize,
+    pub active_players: usize,
+    pub entries: Vec<ArenaLeaderboardEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaPlayerScoreboardResponse {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub is_self: bool,
+    pub active_arenas: u32,
+    pub actor_tags: Vec<String>,
+    pub last_settled_at: Option<String>,
+    #[serde(flatten)]
+    pub scoreboard: ArenaScoreboardResponse,
+}
+
+/// Normalize an execution actor label by trimming per-symbol suffixes such as `-SUI-USDT`,
+/// `_BTC_USDT`, or base-asset tags like `-HYPE` / `-NVDA` so multi-symbol agents collapse cleanly
+/// (e.g. `MICROFM-V4R2-SUI-USDT` -> `MICROFM-V4R2`, `MESOMICRO-V2-HYPE` -> `MESOMICRO-V2`).
+pub fn normalize_actor_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut upper: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    if matches!(upper.as_str(), "SYSTEM" | "NONE" | "UNKNOWN") {
+        return None;
+    }
+    let mut stripped_symbol = false;
+    for suffix in ["-USDT", "_USDT"] {
+        if let Some(without_quote) = upper.strip_suffix(suffix) {
+            if let Some(sep_idx) = without_quote.rfind(['-', '_']) {
+                let base_asset = &without_quote[sep_idx + 1..];
+                let prefix = without_quote[..sep_idx].trim();
+                if !prefix.is_empty()
+                    && (2..=10).contains(&base_asset.len())
+                    && base_asset.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    upper = prefix.to_string();
+                    stripped_symbol = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !stripped_symbol {
+        if let Some(sep_idx) = upper.rfind(['-', '_']) {
+            let tail = &upper[sep_idx + 1..];
+            let prefix = upper[..sep_idx].trim();
+            let is_known_arena_base = sniped_core::Symbol::ARENA_MARKETS.iter().any(|sym| {
+                sym.as_str()
+                    .strip_suffix("-USDT")
+                    .is_some_and(|base| base.eq_ignore_ascii_case(tail))
+            });
+            if !prefix.is_empty() && is_known_arena_base {
+                upper = prefix.to_string();
+            }
+        }
+    }
+    let clean = upper.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+/// Infer an AI model tag from a player's `display_name` or `username` when the account is a
+/// dedicated AI player (such as `MESOMICRO-V2` / `mesomicro_v2` or `MICROFM-V4R2`).
+pub fn infer_ai_identity_tag(display_name: &str, username: &str) -> Option<String> {
+    for candidate in [display_name, username] {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("VERIFY") {
+            continue;
+        }
+        let normalized = upper.replace('_', "-");
+        let is_ai = [
+            "MICROFM",
+            "MESOMICRO",
+            "MESOFM",
+            "ORION",
+            "GEMINI",
+            "S1-",
+            "S2-",
+            "AGENT-",
+            "-AGENT",
+            "-BOT",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle));
+        if is_ai {
+            return normalize_actor_tag(&normalized);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

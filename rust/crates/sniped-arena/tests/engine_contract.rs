@@ -1186,3 +1186,248 @@ fn ten_symbols_run_concurrently_for_same_user_without_interrupting_each_other() 
     let sum_pnl: f64 = sb.arenas.iter().map(|r| r.net_pnl_usdt).sum();
     assert!((sum_pnl - sb.cumulative_pnl_usdt).abs() < 1e-6);
 }
+
+#[test]
+fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff_pf_dd_and_hydrates_legacy_attributions() {
+    use sniped_arena::{
+        infer_ai_identity_tag, normalize_actor_tag, ArenaLeaderboardPlayerSeed,
+        ArenaRoundAttribution, PersistedPlayerStats, PersistedUserArenaState,
+    };
+
+    assert_eq!(
+        normalize_actor_tag("MICROFM-V4R2-SUI-USDT").as_deref(),
+        Some("MICROFM-V4R2")
+    );
+    assert_eq!(
+        normalize_actor_tag("MESOMICRO-V2-HYPE").as_deref(),
+        Some("MESOMICRO-V2")
+    );
+    assert_eq!(
+        normalize_actor_tag("mesomicro_v2_btc_usdt").as_deref(),
+        Some("MESOMICRO_V2")
+    );
+    assert_eq!(
+        normalize_actor_tag("S2 · GEMINI").as_deref(),
+        Some("S2 · GEMINI")
+    );
+    assert_eq!(
+        infer_ai_identity_tag("MESOMICRO-V2", "mesomicro_v2").as_deref(),
+        Some("MESOMICRO-V2")
+    );
+    assert_eq!(
+        infer_ai_identity_tag("mcpverify20261227111217", "mcpverify20261227111217"),
+        None
+    );
+
+    let (engine, clock, market) = engine_with_clock(100.0, 0.2, 1_798_800_000.0);
+    let v4r2_id = uuid::Uuid::new_v4();
+    let losing_trader_id = uuid::Uuid::new_v4();
+    let mesomicro_id = uuid::Uuid::new_v4();
+    let dormant_id = uuid::Uuid::new_v4();
+
+    // 1. Simulate legacy persisted user (pre-leaderboard schema: gross_profit/gross_loss/account_dd = 0,
+    //    only attributions + cumulative_pnl present) to verify startup backfill accuracy.
+    //    Chronological settlements: +$12.00 (eq 1012), -$6.00 (eq 1006 -> dd = 6/1012 = 0.59%), +$18.00 (eq 1024).
+    //    Gross profit = $30.00 (2 wins -> AvgWin = $15.00), Gross loss = $6.00 (1 loss -> AvgLoss = $6.00).
+    //    Payoff ratio = 15.0 / 6.0 = 2.50; Profit factor = 30.0 / 6.0 = 5.00; Cumulative Net PnL = +$24.00.
+    let legacy_state = PersistedUserArenaState {
+        user_id: v4r2_id,
+        policy: None,
+        triggers: None,
+        stats: PersistedPlayerStats {
+            rounds_started: 3,
+            rounds_played: 3,
+            wins: 2,
+            losses: 1,
+            win_streak: 1,
+            cumulative_pnl: 24.0,
+            cumulative_fees: 0.45,
+            ..PersistedPlayerStats::default()
+        },
+        attributions: vec![
+            ArenaRoundAttribution {
+                round_number: 3,
+                symbol: "NVDA-USDT".to_string(),
+                direction: "LONG".to_string(),
+                outcome: "WIN".to_string(),
+                end_reason: "AGENT_CLOSE".to_string(),
+                initial_margin: 10.0,
+                base_leverage: 100,
+                net_pnl: 18.0,
+                net_roe_pct: 180.0,
+                mfe_roe_pct: 190.0,
+                mae_roe_pct: -5.0,
+                trade_count: 1,
+                hold_seconds: 15.0,
+                actor: "MICROFM-V4R2-NVDA-USDT".to_string(),
+                policy_version: 2,
+                settled_at: "2026-12-29T10:15:00+00:00".to_string(),
+            },
+            ArenaRoundAttribution {
+                round_number: 2,
+                symbol: "SUI-USDT".to_string(),
+                direction: "SHORT".to_string(),
+                outcome: "LOSS".to_string(),
+                end_reason: "AGENT_CLOSE".to_string(),
+                initial_margin: 10.0,
+                base_leverage: 100,
+                net_pnl: -6.0,
+                net_roe_pct: -60.0,
+                mfe_roe_pct: 4.0,
+                mae_roe_pct: -65.0,
+                trade_count: 1,
+                hold_seconds: 22.0,
+                actor: "MICROFM-V4R2-SUI-USDT".to_string(),
+                policy_version: 2,
+                settled_at: "2026-12-29T10:10:00+00:00".to_string(),
+            },
+            ArenaRoundAttribution {
+                round_number: 1,
+                symbol: "ETH-USDT".to_string(),
+                direction: "LONG".to_string(),
+                outcome: "WIN".to_string(),
+                end_reason: "TARGET_HIT".to_string(),
+                initial_margin: 10.0,
+                base_leverage: 100,
+                net_pnl: 12.0,
+                net_roe_pct: 120.0,
+                mfe_roe_pct: 120.0,
+                mae_roe_pct: -2.0,
+                trade_count: 1,
+                hold_seconds: 11.0,
+                actor: "MICROFM-V4R2-ETH-USDT".to_string(),
+                policy_version: 2,
+                settled_at: "2026-12-29T10:05:00+00:00".to_string(),
+            },
+        ],
+        updated_at: "2026-12-29T10:15:01+00:00".to_string(),
+    };
+    engine.hydrate_persisted_states(vec![legacy_state]);
+
+    // 2. Second player settles 1 live losing round -> equity drops below $1,000.00,
+    //    yet must STILL outrank 0-round newcomers sitting at untouched $1,000.00!
+    market.set_price(100.0);
+    let lose_round = engine.start_round(losing_trader_id, "ETH-USDT", 10.0, 100, None);
+    engine
+        .execute_action(
+            losing_trader_id,
+            lose_round.round_id,
+            ArenaActionType::Long,
+            ActionOptions::default(),
+        )
+        .unwrap();
+    clock.advance(4.0);
+    market.set_price(99.5);
+    engine
+        .execute_action(
+            losing_trader_id,
+            lose_round.round_id,
+            ArenaActionType::Close,
+            ActionOptions::default(),
+        )
+        .unwrap();
+
+    // 3. Newly launched MESOMICRO-V2 connects 3 active symbols (0 settled rounds yet).
+    for sym in ["BTC-USDT", "ETH-USDT", "SOL-USDT"] {
+        let _ = engine.get_active_round_for_symbol(mesomicro_id, Some(sym), true);
+    }
+
+    let seeds = vec![
+        ArenaLeaderboardPlayerSeed {
+            user_id: dormant_id,
+            username: "btczecverify".to_string(),
+            display_name: "btczecverify".to_string(),
+            created_at: Some("2026-12-26T15:00:00+00:00".to_string()),
+        },
+        ArenaLeaderboardPlayerSeed {
+            user_id: mesomicro_id,
+            username: "mesomicro_v2".to_string(),
+            display_name: "MESOMICRO-V2".to_string(),
+            created_at: Some("2026-12-29T11:55:00+00:00".to_string()),
+        },
+        ArenaLeaderboardPlayerSeed {
+            user_id: losing_trader_id,
+            username: "human_pilot".to_string(),
+            display_name: "Human Pilot".to_string(),
+            created_at: Some("2026-12-28T09:00:00+00:00".to_string()),
+        },
+        ArenaLeaderboardPlayerSeed {
+            user_id: v4r2_id,
+            username: "tinzleung".to_string(),
+            display_name: "tinzleung".to_string(),
+            created_at: Some("2026-12-25T08:00:00+00:00".to_string()),
+        },
+    ];
+
+    let lb = engine.get_leaderboard(&seeds, Some(mesomicro_id));
+    assert_eq!(lb.total_players, 4);
+    assert_eq!(lb.active_players, 3);
+    assert_eq!(lb.entries.len(), 4);
+
+    // Rank 1: tinzleung (MICROFM-V4R2)
+    let r1 = &lb.entries[0];
+    assert_eq!(r1.rank, 1);
+    assert_eq!(r1.user_id, v4r2_id);
+    assert!(!r1.is_self);
+    assert_eq!(r1.initial_capital, 1000.0);
+    assert_eq!(r1.current_equity, 1024.0);
+    assert_eq!(r1.cumulative_net_pnl, 24.0);
+    assert_eq!(r1.roi_pct, 2.4);
+    assert_eq!(r1.total_rounds, 3);
+    assert_eq!(r1.wins, 2);
+    assert_eq!(r1.losses, 1);
+    assert_eq!(r1.win_rate_pct, 66.7);
+    assert_eq!(r1.payoff_ratio, Some(2.5));
+    assert_eq!(r1.profit_factor, Some(5.0));
+    assert_eq!(r1.max_dd_pct, 0.59);
+    assert_eq!(r1.net_ev_usd, 8.0);
+    assert_eq!(r1.active_arenas, 3);
+    assert_eq!(r1.actor_tags, vec!["MICROFM-V4R2".to_string()]);
+    assert_eq!(
+        r1.last_settled_at.as_deref(),
+        Some("2026-12-29T10:15:00+00:00")
+    );
+
+    // Rank 2: human_pilot (settled rounds > 0 outranks 0-round accounts even with < $1,000 equity)
+    let r2 = &lb.entries[1];
+    assert_eq!(r2.rank, 2);
+    assert_eq!(r2.user_id, losing_trader_id);
+    assert_eq!(r2.total_rounds, 1);
+    assert!(r2.current_equity < 1000.0);
+    assert_eq!(r2.payoff_ratio, None);
+    assert_eq!(r2.profit_factor, Some(0.0));
+    assert!(r2.max_dd_pct > 0.0);
+
+    // Rank 3: MESOMICRO-V2 (0 settled rounds, 3 active running arenas, self-marked)
+    let r3 = &lb.entries[2];
+    assert_eq!(r3.rank, 3);
+    assert_eq!(r3.user_id, mesomicro_id);
+    assert!(r3.is_self);
+    assert_eq!(r3.display_name, "MESOMICRO-V2");
+    assert_eq!(r3.current_equity, 1000.0);
+    assert_eq!(r3.cumulative_net_pnl, 0.0);
+    assert_eq!(r3.total_rounds, 0);
+    assert_eq!(r3.payoff_ratio, None);
+    assert_eq!(r3.profit_factor, None);
+    assert_eq!(r3.active_arenas, 3);
+    assert_eq!(r3.actor_tags, vec!["MESOMICRO-V2".to_string()]);
+    assert_eq!(r3.last_settled_at, None);
+
+    // Rank 4: dormant 0-round account still present on board
+    let r4 = &lb.entries[3];
+    assert_eq!(r4.rank, 4);
+    assert_eq!(r4.user_id, dormant_id);
+    assert_eq!(r4.total_rounds, 0);
+    assert_eq!(r4.active_arenas, 0);
+    assert!(r4.actor_tags.is_empty());
+
+    // Player drill-down returns complete 10-arena breakdown + trade history
+    let drill = engine.get_player_scoreboard(&seeds[3], Some(mesomicro_id), 500);
+    assert_eq!(drill.user_id, v4r2_id);
+    assert_eq!(drill.username, "tinzleung");
+    assert!(!drill.is_self);
+    assert_eq!(drill.scoreboard.arenas.len(), 10);
+    assert_eq!(drill.scoreboard.trade_history.len(), 3);
+    assert_eq!(drill.scoreboard.payoff_ratio, Some(2.5));
+    assert_eq!(drill.scoreboard.profit_factor, Some(5.0));
+}

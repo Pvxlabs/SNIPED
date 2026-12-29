@@ -167,6 +167,24 @@ pub async fn require_principal(
         .map_err(|_| authentication_required())
 }
 
+pub async fn optional_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_agent_key: bool,
+) -> Result<Option<Principal>, Response> {
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    if let Ok(text) = raw.to_str() {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+    }
+    require_principal(state, headers, allow_agent_key)
+        .await
+        .map(Some)
+}
+
 pub fn parse_bool_query(raw: Option<&str>, default: bool) -> Result<bool, String> {
     match raw.map(|value| value.trim().to_ascii_lowercase()) {
         None => Ok(default),

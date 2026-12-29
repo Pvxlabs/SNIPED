@@ -22,8 +22,8 @@ pub use jwt::{
 pub use memory::MemoryAuthBackend;
 pub use models::{
     format_timestamp, now_iso, AuthenticatedIdentityResponse, PlayerAchievementResponse,
-    PlayerProfileResponse, ProfilePatch, RegistrationInput, RegistrationResponse, TokenResponse,
-    UpdatePlayerProfileRequest,
+    PlayerProfileResponse, ProfilePatch, PublicPlayerIdentity, RegistrationInput,
+    RegistrationResponse, TokenResponse, UpdatePlayerProfileRequest,
 };
 pub use password::{hash_password, verify_password};
 pub use postgres::PostgresAuthBackend;

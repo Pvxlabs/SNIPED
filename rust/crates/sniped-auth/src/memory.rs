@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::jwt::TokenClaims;
 use crate::models::{
-    now_iso, PlayerProfileResponse, ProfilePatch, RegistrationInput, RegistrationResponse,
-    TokenResponse,
+    now_iso, PlayerProfileResponse, ProfilePatch, PublicPlayerIdentity, RegistrationInput,
+    RegistrationResponse, TokenResponse,
 };
 use crate::password::{hash_password, verify_password};
 use crate::service::{issue_session, AuthError, AuthSettings, Principal};
@@ -21,6 +21,7 @@ struct MemoryUser {
     username: String,
     password_hash: String,
     status: String,
+    created_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +104,7 @@ impl MemoryAuthBackend {
                 username: input.username.clone(),
                 password_hash,
                 status: "active".to_string(),
+                created_at: created_at.clone(),
             },
         );
         guard.user_id_by_email.insert(input.email, user_id);
@@ -369,5 +371,57 @@ impl MemoryAuthBackend {
             ));
         }
         self.get_profile(user_id)
+    }
+
+    pub fn list_public_players(&self) -> Vec<PublicPlayerIdentity> {
+        let guard = self.state.lock().expect("memory auth state poisoned");
+        let mut out: Vec<PublicPlayerIdentity> = guard
+            .users_by_id
+            .values()
+            .filter(|user| user.status == "active")
+            .map(|user| {
+                let display_name = guard
+                    .profiles
+                    .get(&user.id)
+                    .map(|p| p.display_name.trim())
+                    .filter(|name| !name.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| user.username.clone());
+                PublicPlayerIdentity {
+                    user_id: user.id,
+                    username: user.username.clone(),
+                    display_name,
+                    created_at: Some(user.created_at.clone()),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.username.cmp(&b.username))
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+        out
+    }
+
+    pub fn get_public_player(&self, user_id: Uuid) -> Option<PublicPlayerIdentity> {
+        let guard = self.state.lock().expect("memory auth state poisoned");
+        let user = guard
+            .users_by_id
+            .get(&user_id)
+            .filter(|user| user.status == "active")?;
+        let display_name = guard
+            .profiles
+            .get(&user_id)
+            .map(|p| p.display_name.trim())
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| user.username.clone());
+        Some(PublicPlayerIdentity {
+            user_id: user.id,
+            username: user.username.clone(),
+            display_name,
+            created_at: Some(user.created_at.clone()),
+        })
     }
 }

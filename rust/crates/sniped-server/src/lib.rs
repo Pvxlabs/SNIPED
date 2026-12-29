@@ -73,6 +73,14 @@ pub fn build_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/v1/arena/scoreboard",
             get(arena_handlers::get_scoreboard),
         )
+        .route(
+            "/api/v1/arena/leaderboard",
+            get(arena_handlers::get_leaderboard),
+        )
+        .route(
+            "/api/v1/arena/leaderboard/{user_id}/scoreboard",
+            get(arena_handlers::get_player_scoreboard),
+        )
         .route("/api/v1/arena/rounds", post(arena_handlers::start_round))
         .route("/api/v1/arena/round/start", post(arena_handlers::start_round))
         .route("/api/v1/arena/rounds/start", post(arena_handlers::start_round))

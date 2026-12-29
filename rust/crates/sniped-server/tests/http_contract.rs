@@ -1440,3 +1440,398 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
     persistence2.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and_leak_zero_secrets() {
+    use sniped_server::persistence::build_persistent_arena_engine;
+    use std::time::Duration;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("sniped_leaderboard_persist_{}", uuid::Uuid::new_v4()));
+    let json_path = tmp_dir.join("arena_state.json");
+
+    let clock = Arc::new(ManualClock::new(1_798_900_000_000));
+    let market1 = MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock.clone());
+    let auth = AuthService::memory(test_settings());
+    let (arena1, persistence1) = build_persistent_arena_engine(
+        market1.clone(),
+        None,
+        Some(json_path.clone()),
+        Duration::from_millis(25),
+    )
+    .await;
+    let app1 = build_router(AppState::new(market1.clone(), arena1, auth.clone()));
+
+    async fn register_custom(
+        app: &Router,
+        email: &str,
+        username: &str,
+        password: &str,
+    ) -> (String, String) {
+        let (status, _, reg) = request_full(
+            app,
+            Method::POST,
+            "/auth/register",
+            None,
+            Some(json!({
+                "email": email,
+                "username": username,
+                "password": password,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "reg failed: {reg}");
+        let uid = reg["user_id"].as_str().unwrap().to_string();
+        let (status, _, login) = request_full(
+            app,
+            Method::POST,
+            "/auth/login",
+            None,
+            Some(json!({
+                "email": email,
+                "password": password,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "login failed: {login}");
+        (uid, login["access_token"].as_str().unwrap().to_string())
+    }
+
+    let (v4r2_uid, v4r2_tok) = register_custom(
+        &app1,
+        "private_v4r2_owner@confidential.example",
+        "tinzleung",
+        "ConfidentialPass101",
+    )
+    .await;
+    let (human_uid, human_tok) = register_custom(
+        &app1,
+        "private_human_owner@confidential.example",
+        "alpha_sniper",
+        "ConfidentialPass202",
+    )
+    .await;
+    let (meso_uid, meso_tok) = register_custom(
+        &app1,
+        "private_meso_owner@confidential.example",
+        "mesomicro_v2",
+        "ConfidentialPass303",
+    )
+    .await;
+
+    // Set MESOMICRO-V2 display_name and mint an Agent API key on v4r2 to verify zero secret leakage.
+    let (status, _, _) = request_full(
+        &app1,
+        Method::PATCH,
+        "/api/v1/user/profile",
+        Some(&meso_tok),
+        Some(json!({"display_name": "MESOMICRO-V2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, minted_key) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/agent/key",
+        Some(&v4r2_tok),
+        Some(json!({"label": "V4R2_PROD_KEY", "ttl_days": 30})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let v4r2_agent_key = minted_key["api_key"].as_str().unwrap().to_string();
+
+    // Feed controlled ETH-USDT ticks so tinzleung settles 2 wins + 1 loss (positive net PnL),
+    // alpha_sniper settles 1 loss (negative net PnL), and mesomicro_v2 stays at 0 settled rounds.
+    let ingest_eth = |market: &MarketEngine, ts_ms: i64, px: &str| {
+        market.ingest_text(
+            &json!({
+                "arg": {"channel": "trade", "instId": "ETHUSDT"},
+                "data": [{"price": px, "size": "2", "side": "buy", "ts": ts_ms.to_string()}]
+            })
+            .to_string(),
+        );
+    };
+
+    // tinzleung trade 1: WIN (+~4.70 USDT)
+    ingest_eth(&market1, 1_798_900_000_000, "2000.0");
+    let (status, _, r1) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/rounds",
+        Some(&v4r2_agent_key),
+        Some(json!({"symbol": "ETH-USDT", "initial_margin": 10, "base_leverage": 100})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/agent/act",
+        Some(&v4r2_agent_key),
+        Some(json!({"action": "LONG", "symbol": "ETH-USDT", "actor": "MICROFM-V4R2-ETH-USDT"})),
+    )
+    .await;
+    clock.set_ms(1_798_900_005_000);
+    ingest_eth(&market1, 1_798_900_005_000, "2010.0");
+    let (status, _, _) = request_full(
+        &app1,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{}/action", r1["round_id"].as_str().unwrap()),
+        Some(&v4r2_agent_key),
+        Some(json!({"action_type": "CLOSE"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // tinzleung trade 2: LOSS (-~2.30 USDT)
+    clock.set_ms(1_798_900_010_000);
+    ingest_eth(&market1, 1_798_900_010_000, "2010.0");
+    let (_, _, r2) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/rounds",
+        Some(&v4r2_agent_key),
+        Some(json!({"symbol": "ETH-USDT", "initial_margin": 10, "base_leverage": 100})),
+    )
+    .await;
+    let _ = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/agent/act",
+        Some(&v4r2_agent_key),
+        Some(json!({"action": "LONG", "symbol": "ETH-USDT", "actor": "MICROFM-V4R2-ETH-USDT"})),
+    )
+    .await;
+    clock.set_ms(1_798_900_015_000);
+    ingest_eth(&market1, 1_798_900_015_000, "2006.0");
+    let _ = request_full(
+        &app1,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{}/action", r2["round_id"].as_str().unwrap()),
+        Some(&v4r2_agent_key),
+        Some(json!({"action_type": "CLOSE"})),
+    )
+    .await;
+
+    // alpha_sniper trade 1: LOSS (equity < $1,000, must still rank above 0-round mesomicro_v2)
+    clock.set_ms(1_798_900_020_000);
+    ingest_eth(&market1, 1_798_900_020_000, "2000.0");
+    let (_, _, hr) = request_full(
+        &app1,
+        Method::POST,
+        "/api/v1/arena/rounds",
+        Some(&human_tok),
+        Some(json!({"symbol": "ETH-USDT", "initial_margin": 10, "base_leverage": 100})),
+    )
+    .await;
+    let hr_id = hr["round_id"].as_str().unwrap();
+    let _ = request_full(
+        &app1,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{hr_id}/action"),
+        Some(&human_tok),
+        Some(json!({"action_type": "LONG"})),
+    )
+    .await;
+    clock.set_ms(1_798_900_025_000);
+    ingest_eth(&market1, 1_798_900_025_000, "1994.0");
+    let _ = request_full(
+        &app1,
+        Method::POST,
+        &format!("/api/v1/arena/rounds/{hr_id}/action"),
+        Some(&human_tok),
+        Some(json!({"action_type": "CLOSE"})),
+    )
+    .await;
+
+    fn assert_zero_sensitive_leaks(payload: &Value, secret_agent_key: &str) {
+        let raw = serde_json::to_string(payload).unwrap();
+        let lower = raw.to_ascii_lowercase();
+        for forbidden in [
+            "email",
+            "confidential.example",
+            "password",
+            "argon2",
+            "refresh_token",
+            "access_token",
+            "api_key",
+            "dl_ak_",
+            "confidentialpass",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "sensitive marker '{forbidden}' leaked in response: {raw}"
+            );
+        }
+        assert!(!raw.contains(secret_agent_key));
+    }
+
+    // Invalid bearer token on leaderboard must still reject with 401
+    let (status, _, _) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/leaderboard",
+        Some("invalid.jwt.token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated GET /api/v1/arena/leaderboard marks is_self for caller
+    let (status, _, lb) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/leaderboard",
+        Some(&meso_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_zero_sensitive_leaks(&lb, &v4r2_agent_key);
+    assert_eq!(lb["total_players"], 3);
+    let entries = lb["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+
+    assert_eq!(entries[0]["rank"], 1);
+    assert_eq!(entries[0]["user_id"], v4r2_uid);
+    assert_eq!(entries[0]["username"], "tinzleung");
+    assert_eq!(entries[0]["is_self"], false);
+    assert_eq!(entries[0]["total_rounds"], 2);
+    assert_eq!(entries[0]["wins"], 1);
+    assert_eq!(entries[0]["losses"], 1);
+    assert!(entries[0]["current_equity"].as_f64().unwrap() > 1000.0);
+    assert!(entries[0]["payoff_ratio"].as_f64().unwrap() > 1.0);
+    assert!(entries[0]["profit_factor"].as_f64().unwrap() > 1.0);
+    assert!(entries[0]["max_dd_pct"].as_f64().unwrap() > 0.0);
+    assert!(entries[0]["actor_tags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("MICROFM-V4R2")));
+
+    assert_eq!(entries[1]["rank"], 2);
+    assert_eq!(entries[1]["user_id"], human_uid);
+    assert_eq!(entries[1]["total_rounds"], 1);
+    assert!(entries[1]["current_equity"].as_f64().unwrap() < 1000.0);
+
+    assert_eq!(entries[2]["rank"], 3);
+    assert_eq!(entries[2]["user_id"], meso_uid);
+    assert_eq!(entries[2]["username"], "mesomicro_v2");
+    assert_eq!(entries[2]["display_name"], "MESOMICRO-V2");
+    assert_eq!(entries[2]["is_self"], true);
+    assert_eq!(entries[2]["total_rounds"], 0);
+    assert_eq!(entries[2]["current_equity"], 1000.0);
+    assert!(entries[2]["payoff_ratio"].is_null());
+    assert!(entries[2]["profit_factor"].is_null());
+    assert!(entries[2]["actor_tags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("MESOMICRO-V2")));
+
+    // Unauthenticated GET /api/v1/arena/leaderboard succeeds with all is_self=false and zero secrets
+    let (status, _, public_lb) =
+        request_full(&app1, Method::GET, "/api/v1/arena/leaderboard", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_zero_sensitive_leaks(&public_lb, &v4r2_agent_key);
+    assert!(public_lb["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["is_self"] == false));
+
+    // Drill-down via both /api/v1/arena/leaderboard/{user_id}/scoreboard and /api/v1/arena/scoreboard?user_id=...
+    let (status, _, v4r2_drill) = request_full(
+        &app1,
+        Method::GET,
+        &format!("/api/v1/arena/leaderboard/{v4r2_uid}/scoreboard?limit=50"),
+        Some(&meso_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_zero_sensitive_leaks(&v4r2_drill, &v4r2_agent_key);
+    assert_eq!(v4r2_drill["user_id"], v4r2_uid);
+    assert_eq!(v4r2_drill["username"], "tinzleung");
+    assert_eq!(v4r2_drill["is_self"], false);
+    assert_eq!(v4r2_drill["rounds_played"], 2);
+    assert_eq!(v4r2_drill["arenas"].as_array().unwrap().len(), 10);
+    assert_eq!(v4r2_drill["trade_history"].as_array().unwrap().len(), 2);
+
+    let (status, _, meso_drill) = request_full(
+        &app1,
+        Method::GET,
+        &format!("/api/v1/arena/scoreboard?user_id={meso_uid}"),
+        Some(&v4r2_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_zero_sensitive_leaks(&meso_drill, &v4r2_agent_key);
+    assert_eq!(meso_drill["user_id"], meso_uid);
+    assert_eq!(meso_drill["display_name"], "MESOMICRO-V2");
+    assert_eq!(meso_drill["account_equity_usdt"], 1000.0);
+    assert_eq!(meso_drill["rounds_played"], 0);
+    assert_eq!(meso_drill["arenas"].as_array().unwrap().len(), 10);
+    assert_eq!(meso_drill["trade_history"].as_array().unwrap().len(), 0);
+
+    // Unknown user_id returns 404; malformed UUID returns 422
+    let (status, _, _) = request_full(
+        &app1,
+        Method::GET,
+        &format!("/api/v1/arena/leaderboard/{}/scoreboard", uuid::Uuid::new_v4()),
+        Some(&meso_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = request_full(
+        &app1,
+        Method::GET,
+        "/api/v1/arena/leaderboard/not-a-uuid/scoreboard",
+        Some(&meso_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Persist, shut down, restart ArenaEngine, and verify leaderboard & drilldown survive restart intact
+    persistence1.shutdown().await;
+    let market2 = MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock);
+    let (arena2, persistence2) = build_persistent_arena_engine(
+        market2.clone(),
+        None,
+        Some(json_path.clone()),
+        Duration::from_millis(25),
+    )
+    .await;
+    let app2 = build_router(AppState::new(market2, arena2, auth));
+
+    let (status, _, restarted_lb) = request_full(
+        &app2,
+        Method::GET,
+        "/api/v1/arena/leaderboard",
+        Some(&v4r2_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_zero_sensitive_leaks(&restarted_lb, &v4r2_agent_key);
+    let restarted_entries = restarted_lb["entries"].as_array().unwrap();
+    assert_eq!(restarted_entries.len(), 3);
+    assert_eq!(restarted_entries[0]["user_id"], v4r2_uid);
+    assert_eq!(restarted_entries[0]["is_self"], true);
+    assert_eq!(restarted_entries[0]["total_rounds"], 2);
+    assert_eq!(
+        restarted_entries[0]["payoff_ratio"],
+        entries[0]["payoff_ratio"]
+    );
+    assert_eq!(
+        restarted_entries[0]["profit_factor"],
+        entries[0]["profit_factor"]
+    );
+    assert_eq!(restarted_entries[2]["display_name"], "MESOMICRO-V2");
+
+    persistence2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

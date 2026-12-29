@@ -244,8 +244,52 @@ export interface ArenaScoreboardResponse {
   readonly losses: number;
   readonly win_rate_pct: number;
   readonly win_streak: number;
+  readonly payoff_ratio?: number | null;
+  readonly profit_factor?: number | null;
+  readonly max_dd_pct?: number;
+  readonly net_ev_usd?: number;
   readonly arenas: readonly ArenaScoreboardSymbolRow[];
   readonly trade_history: readonly ArenaTradeHistoryRow[];
+}
+
+export interface ArenaLeaderboardEntry {
+  readonly rank: number;
+  readonly user_id: string;
+  readonly username: string;
+  readonly display_name: string;
+  readonly is_self: boolean;
+  readonly initial_capital: number;
+  readonly current_equity: number;
+  readonly cumulative_net_pnl: number;
+  readonly roi_pct: number;
+  readonly total_rounds: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly win_rate_pct: number;
+  readonly payoff_ratio: number | null;
+  readonly profit_factor: number | null;
+  readonly max_dd_pct: number;
+  readonly net_ev_usd: number;
+  readonly active_arenas: number;
+  readonly actor_tags: readonly string[];
+  readonly last_settled_at: string | null;
+}
+
+export interface ArenaLeaderboardResponse {
+  readonly updated_at: string;
+  readonly total_players: number;
+  readonly active_players: number;
+  readonly entries: readonly ArenaLeaderboardEntry[];
+}
+
+export interface ArenaPlayerScoreboardResponse extends ArenaScoreboardResponse {
+  readonly user_id: string;
+  readonly username: string;
+  readonly display_name: string;
+  readonly is_self: boolean;
+  readonly active_arenas: number;
+  readonly actor_tags: readonly string[];
+  readonly last_settled_at: string | null;
 }
 
 export interface ArenaAgentPolicyUpdateInput {
@@ -284,11 +328,20 @@ export class ArenaApiClient {
   }
 
   private async request<T>(path: string, accessToken: string, init?: RequestInit): Promise<T> {
+    return this.requestOptionalAuth<T>(path, accessToken, init);
+  }
+
+  private async requestOptionalAuth<T>(
+    path: string,
+    accessToken?: string | null,
+    init?: RequestInit,
+  ): Promise<T> {
+    const cleanToken = accessToken?.trim();
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
+        ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
         ...(init?.headers ?? {}),
       },
     });
@@ -366,6 +419,25 @@ export class ArenaApiClient {
   getScoreboard(accessToken: string, limit = 500): Promise<ArenaScoreboardResponse> {
     return this.request<ArenaScoreboardResponse>(
       `/api/v1/arena/scoreboard?limit=${limit}`,
+      accessToken,
+    );
+  }
+
+  getLeaderboard(accessToken?: string | null): Promise<ArenaLeaderboardResponse> {
+    return this.requestOptionalAuth<ArenaLeaderboardResponse>(
+      '/api/v1/arena/leaderboard',
+      accessToken,
+    );
+  }
+
+  getPlayerScoreboard(
+    userId: string,
+    accessToken?: string | null,
+    limit = 500,
+  ): Promise<ArenaPlayerScoreboardResponse> {
+    const encodedId = encodeURIComponent(userId.trim());
+    return this.requestOptionalAuth<ArenaPlayerScoreboardResponse>(
+      `/api/v1/arena/leaderboard/${encodedId}/scoreboard?limit=${limit}`,
       accessToken,
     );
   }

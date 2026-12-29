@@ -12,8 +12,8 @@ use crate::jwt::{
 };
 use crate::memory::MemoryAuthBackend;
 use crate::models::{
-    PlayerProfileResponse, ProfilePatch, RegistrationInput, RegistrationResponse, TokenResponse,
-    UpdatePlayerProfileRequest,
+    PlayerProfileResponse, ProfilePatch, PublicPlayerIdentity, RegistrationInput,
+    RegistrationResponse, TokenResponse, UpdatePlayerProfileRequest,
 };
 use crate::password::hash_password;
 use crate::postgres::PostgresAuthBackend;
@@ -416,6 +416,23 @@ impl AuthService {
             .into_patch()
             .map_err(AuthError::Validation)?;
         self.update_profile(user_id, patch).await
+    }
+
+    pub async fn list_public_players(&self) -> Result<Vec<PublicPlayerIdentity>, AuthError> {
+        match &self.backend {
+            AuthBackend::Memory(backend) => Ok(backend.list_public_players()),
+            AuthBackend::Postgres(backend) => backend.list_public_players().await,
+        }
+    }
+
+    pub async fn get_public_player(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<PublicPlayerIdentity>, AuthError> {
+        match &self.backend {
+            AuthBackend::Memory(backend) => Ok(backend.get_public_player(user_id)),
+            AuthBackend::Postgres(backend) => backend.get_public_player(user_id).await,
+        }
     }
 }
 

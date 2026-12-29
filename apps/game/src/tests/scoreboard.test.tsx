@@ -1,12 +1,15 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type {
+import {
   ArenaApiClient,
-  ArenaRoundSnapshot,
-  ArenaScoreboardResponse,
+  type ArenaLeaderboardResponse,
+  type ArenaPlayerScoreboardResponse,
+  type ArenaRoundSnapshot,
+  type ArenaScoreboardResponse,
 } from '../api/arena-client.ts';
 import { PerpetualArena } from '../arena/PerpetualArena.tsx';
+import { ScoreboardView } from '../arena/ScoreboardView.tsx';
 
 function makeRound(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSnapshot {
   return {
@@ -346,5 +349,313 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       await Promise.resolve();
     });
     expect(getScoreboard).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders LEADERBOARD | MY LEDGER tabs, YOU & AI tags (MICROFM-V4R2, MESOMICRO-V2), column sorting, 10s silent refresh, and read-only player drill-down', async () => {
+    vi.useFakeTimers();
+
+    const initialLeaderboard: ArenaLeaderboardResponse = {
+      updated_at: '2026-12-29T12:00:00Z',
+      total_players: 3,
+      active_players: 3,
+      entries: [
+        {
+          rank: 1,
+          user_id: '8aa595f4-34e5-4ac0-bdcd-d84ecbac3c32',
+          username: 'tinzleung',
+          display_name: 'tinzleung',
+          is_self: false,
+          initial_capital: 1000,
+          current_equity: 1085.7,
+          cumulative_net_pnl: 85.7,
+          roi_pct: 8.57,
+          total_rounds: 243,
+          wins: 150,
+          losses: 93,
+          win_rate_pct: 61.7,
+          payoff_ratio: 1.42,
+          profit_factor: 2.29,
+          max_dd_pct: 4.2,
+          net_ev_usd: 0.35,
+          active_arenas: 10,
+          actor_tags: ['MICROFM-V4R2', 'S2 · GEMINI'],
+          last_settled_at: '2026-12-29T11:58:00Z',
+        },
+        {
+          rank: 2,
+          user_id: '4bf981ed-8c37-4a86-accc-ac07932abee2',
+          username: 'alpha_pilot',
+          display_name: 'Alpha Pilot',
+          is_self: true,
+          initial_capital: 1000,
+          current_equity: 992.5,
+          cumulative_net_pnl: -7.5,
+          roi_pct: -0.75,
+          total_rounds: 10,
+          wins: 4,
+          losses: 6,
+          win_rate_pct: 40.0,
+          payoff_ratio: 1.12,
+          profit_factor: 0.75,
+          max_dd_pct: 1.85,
+          net_ev_usd: -0.75,
+          active_arenas: 2,
+          actor_tags: ['HUMAN'],
+          last_settled_at: '2026-12-29T11:40:00Z',
+        },
+        {
+          rank: 3,
+          user_id: 'c2a95b39-7c57-4697-bc09-f4dd5ea540e4',
+          username: 'mesomicro_v2',
+          display_name: 'MESOMICRO-V2',
+          is_self: false,
+          initial_capital: 1000,
+          current_equity: 1000.0,
+          cumulative_net_pnl: 0.0,
+          roi_pct: 0.0,
+          total_rounds: 0,
+          wins: 0,
+          losses: 0,
+          win_rate_pct: 0.0,
+          payoff_ratio: null,
+          profit_factor: null,
+          max_dd_pct: 0.0,
+          net_ev_usd: 0.0,
+          active_arenas: 10,
+          actor_tags: ['MESOMICRO-V2'],
+          last_settled_at: null,
+        },
+      ],
+    };
+
+    const refreshedLeaderboard: ArenaLeaderboardResponse = {
+      ...initialLeaderboard,
+      entries: [
+        {
+          ...initialLeaderboard.entries[0]!,
+          current_equity: 1098.4,
+          cumulative_net_pnl: 98.4,
+          roi_pct: 9.84,
+          total_rounds: 244,
+        },
+        initialLeaderboard.entries[1]!,
+        initialLeaderboard.entries[2]!,
+      ],
+    };
+
+    const tinzleungDrill: ArenaPlayerScoreboardResponse = {
+      ...makeScoreboard({
+        payoff_ratio: 1.42,
+        profit_factor: 2.29,
+        max_dd_pct: 4.2,
+        net_ev_usd: 0.35,
+      }),
+      user_id: '8aa595f4-34e5-4ac0-bdcd-d84ecbac3c32',
+      username: 'tinzleung',
+      display_name: 'tinzleung',
+      is_self: false,
+      active_arenas: 10,
+      actor_tags: ['MICROFM-V4R2', 'S2 · GEMINI'],
+      last_settled_at: '2026-12-29T11:58:00Z',
+    };
+
+    const mesomicroDrill: ArenaPlayerScoreboardResponse = {
+      starting_bankroll_usdt: 1000,
+      account_equity_usdt: 1000,
+      cumulative_pnl_usdt: 0,
+      roi_pct: 0,
+      rounds_played: 0,
+      wins: 0,
+      losses: 0,
+      win_rate_pct: 0,
+      win_streak: 0,
+      payoff_ratio: null,
+      profit_factor: null,
+      max_dd_pct: 0,
+      net_ev_usd: 0,
+      arenas: [],
+      trade_history: [],
+      user_id: 'c2a95b39-7c57-4697-bc09-f4dd5ea540e4',
+      username: 'mesomicro_v2',
+      display_name: 'MESOMICRO-V2',
+      is_self: false,
+      active_arenas: 10,
+      actor_tags: ['MESOMICRO-V2'],
+      last_settled_at: null,
+    };
+
+    const getLeaderboard = vi
+      .fn()
+      .mockResolvedValueOnce(initialLeaderboard)
+      .mockResolvedValue(refreshedLeaderboard);
+    const getPlayerScoreboard = vi.fn().mockImplementation((uid: string) => {
+      if (uid === '8aa595f4-34e5-4ac0-bdcd-d84ecbac3c32') {
+        return Promise.resolve(tinzleungDrill);
+      }
+      return Promise.resolve(mesomicroDrill);
+    });
+    const getScoreboard = vi.fn().mockResolvedValue(makeScoreboard());
+
+    const client = {
+      baseUrl: '',
+      getLeaderboard,
+      getPlayerScoreboard,
+      getScoreboard,
+    } as unknown as ArenaApiClient;
+
+    const onBack = vi.fn();
+    render(
+      <ScoreboardView
+        client={client}
+        accessToken="tok-alpha"
+        fallbackStats={null}
+        onBack={onBack}
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const view = screen.getByTestId('arena-scoreboard-view');
+    const lbTab = within(view).getByTestId('scoreboard-tab-leaderboard');
+    const myTab = within(view).getByTestId('scoreboard-tab-my-ledger');
+    expect(lbTab.getAttribute('aria-selected')).toBe('true');
+    expect(myTab.getAttribute('aria-selected')).toBe('false');
+    expect(getLeaderboard).toHaveBeenCalledWith('tok-alpha');
+
+    // Verify all 10 leaderboard columns
+    const lbTable = within(view).getByTestId('scoreboard-leaderboard-table');
+    const colText = within(lbTable)
+      .getAllByRole('columnheader')
+      .map((th) => th.textContent?.replace(/[▴▾·]/g, '').trim());
+    expect(colText).toEqual([
+      'RANK',
+      'PLAYER',
+      'EQUITY',
+      'NET PnL & ROI',
+      'WIN RATE',
+      'PAYOFF R:R',
+      'PF',
+      'MAX DD',
+      'ROUNDS',
+      'LAST ACTIVE',
+    ]);
+
+    // Verify YOU badge & AI badges (MICROFM-V4R2 and MESOMICRO-V2)
+    const rowV4r2 = within(lbTable).getByTestId('leaderboard-row-tinzleung');
+    expect(rowV4r2.textContent).toContain('#01');
+    expect(rowV4r2.textContent).toContain('tinzleung');
+    expect(rowV4r2.textContent).toContain('MICROFM-V4R2');
+    expect(rowV4r2.textContent).toContain('$1,085.70');
+    expect(rowV4r2.textContent).toContain('1.42x');
+    expect(rowV4r2.textContent).toContain('2.29');
+    expect(rowV4r2.textContent).toContain('-4.20%');
+
+    const rowAlpha = within(lbTable).getByTestId('leaderboard-row-alpha_pilot');
+    expect(within(rowAlpha).getByTestId('leaderboard-you-alpha_pilot').textContent).toBe('YOU');
+    expect(within(rowAlpha).queryByTestId('leaderboard-ai-alpha_pilot')).toBeNull();
+
+    const rowMeso = within(lbTable).getByTestId('leaderboard-row-mesomicro_v2');
+    expect(rowMeso.textContent).toContain('#03');
+    expect(rowMeso.textContent).toContain('MESOMICRO-V2');
+    expect(rowMeso.textContent).toContain('@mesomicro_v2');
+    expect(rowMeso.textContent).toContain('10/10 ARENAS');
+    expect(rowMeso.textContent).toContain('$1,000.00');
+    expect(rowMeso.textContent).toContain('LIVE · 0 SETTLED');
+    const mesoAiBadge = within(rowMeso).getByTestId('leaderboard-ai-mesomicro_v2');
+    expect(mesoAiBadge.getAttribute('data-ai-tag')).toBe('MESOMICRO-V2');
+
+    // Column sorting: sort by EQUITY desc puts $1,085.70 -> $1,000.00 -> $992.50
+    fireEvent.click(within(lbTable).getByTestId('leaderboard-sort-equity'));
+    const bodyRowsAfterEquitySort = within(lbTable).getAllByRole('row').slice(1);
+    expect(bodyRowsAfterEquitySort[0]!.textContent).toContain('tinzleung');
+    expect(bodyRowsAfterEquitySort[1]!.textContent).toContain('MESOMICRO-V2');
+    expect(bodyRowsAfterEquitySort[2]!.textContent).toContain('Alpha Pilot');
+
+    // Silent 10s auto-refresh updates leaderboard equity without toggling button label
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+    expect(getLeaderboard).toHaveBeenCalledTimes(2);
+    expect(within(lbTable).getByTestId('leaderboard-row-tinzleung').textContent).toContain(
+      '$1,098.40',
+    );
+
+    // Click tinzleung row -> enters read-only 10-arena + trade history drill-down view
+    fireEvent.click(within(lbTable).getByTestId('leaderboard-row-tinzleung'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getPlayerScoreboard).toHaveBeenCalledWith(
+      '8aa595f4-34e5-4ac0-bdcd-d84ecbac3c32',
+      'tok-alpha',
+      500,
+    );
+    const drillBar = within(view).getByTestId('leaderboard-drilldown-bar');
+    expect(drillBar.textContent).toContain('tinzleung');
+    expect(drillBar.textContent).toContain('MICROFM-V4R2');
+    expect(drillBar.textContent).toContain('READ-ONLY');
+    expect(within(view).getByTestId('scoreboard-arenas-table')).toBeTruthy();
+    expect(within(view).getAllByRole('row', { hidden: false }).length).toBeGreaterThan(10);
+    expect(within(view).getByTestId('scoreboard-history-table')).toBeTruthy();
+
+    // Escape exits drill-down back to leaderboard first (does NOT close entire scoreboard)
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onBack).not.toHaveBeenCalled();
+    expect(within(view).getByTestId('scoreboard-leaderboard-table')).toBeTruthy();
+
+    // Click 0-round newcomer MESOMICRO-V2 -> shows all 10 arenas at 0/200 NO-GO cleanly
+    fireEvent.click(within(view).getByTestId('leaderboard-row-mesomicro_v2'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(within(view).getByTestId('leaderboard-drilldown-bar').textContent).toContain(
+      'MESOMICRO-V2',
+    );
+    expect(
+      within(within(view).getByTestId('scoreboard-arenas-table')).getAllByRole('row'),
+    ).toHaveLength(11);
+    expect(within(view).getByText('No settled trade history yet.')).toBeTruthy();
+
+    // One-click BACK TO LEADERBOARD button returns to leaderboard
+    fireEvent.click(within(view).getByTestId('drilldown-back-btn'));
+    expect(within(view).getByTestId('scoreboard-leaderboard-table')).toBeTruthy();
+
+    // Switch to MY LEDGER tab loads personal scoreboard
+    fireEvent.click(myTab);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getScoreboard).toHaveBeenCalledWith('tok-alpha', 500);
+    expect(within(view).getByTestId('scoreboard-kpi-strip').textContent).toContain('$1,085.70');
+  });
+
+  it('ArenaApiClient calls leaderboard and player drill-down endpoints with optional auth', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ updated_at: 'now', total_players: 0, active_players: 0, entries: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const api = new ArenaApiClient('https://sniped.example');
+    await api.getLeaderboard('jwt-123');
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      'https://sniped.example/api/v1/arena/leaderboard',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer jwt-123' }),
+      }),
+    );
+
+    await api.getPlayerScoreboard('c2a95b39-7c57-4697-bc09-f4dd5ea540e4', null, 250);
+    const secondCallInit = fetchSpy.mock.calls[1]?.[1] as RequestInit;
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(
+      'https://sniped.example/api/v1/arena/leaderboard/c2a95b39-7c57-4697-bc09-f4dd5ea540e4/scoreboard?limit=250',
+    );
+    expect((secondCallInit.headers as Record<string, string>).Authorization).toBeUndefined();
   });
 });

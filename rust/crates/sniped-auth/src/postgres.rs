@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::jwt::TokenClaims;
 use crate::models::{
     format_timestamp, PlayerAchievementResponse, PlayerProfileResponse, ProfilePatch,
-    RegistrationInput, RegistrationResponse, TokenResponse,
+    PublicPlayerIdentity, RegistrationInput, RegistrationResponse, TokenResponse,
 };
 use crate::password::{hash_password, verify_password};
 use crate::service::{issue_session, AuthError, AuthSettings, Principal};
@@ -459,6 +459,64 @@ impl PostgresAuthBackend {
         .await?;
         tx.commit().await.map_err(db_error)?;
         self.get_profile(user_id).await
+    }
+
+    pub async fn list_public_players(&self) -> Result<Vec<PublicPlayerIdentity>, AuthError> {
+        let rows = sqlx::query(
+            "SELECT u.id, u.username, \
+                    COALESCE(NULLIF(BTRIM(p.display_name), ''), u.username) AS display_name, \
+                    u.created_at \
+             FROM users u \
+             LEFT JOIN user_profiles p ON p.user_id = u.id \
+             WHERE u.status = 'active' \
+             ORDER BY u.created_at ASC, u.username ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        rows.into_iter()
+            .map(|row| -> Result<PublicPlayerIdentity, sqlx::Error> {
+                let created_at: Option<DateTime<Utc>> = row.try_get("created_at").ok();
+                Ok(PublicPlayerIdentity {
+                    user_id: row.try_get("id")?,
+                    username: row.try_get("username")?,
+                    display_name: row.try_get("display_name")?,
+                    created_at: created_at.map(format_timestamp),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)
+    }
+
+    pub async fn get_public_player(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<PublicPlayerIdentity>, AuthError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.username, \
+                    COALESCE(NULLIF(BTRIM(p.display_name), ''), u.username) AS display_name, \
+                    u.created_at \
+             FROM users u \
+             LEFT JOIN user_profiles p ON p.user_id = u.id \
+             WHERE u.id = $1 AND u.status = 'active'",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        row.map(|row| -> Result<PublicPlayerIdentity, sqlx::Error> {
+            let created_at: Option<DateTime<Utc>> = row.try_get("created_at").ok();
+            Ok(PublicPlayerIdentity {
+                user_id: row.try_get("id")?,
+                username: row.try_get("username")?,
+                display_name: row.try_get("display_name")?,
+                created_at: created_at.map(format_timestamp),
+            })
+        })
+        .transpose()
+        .map_err(db_error)
     }
 }
 

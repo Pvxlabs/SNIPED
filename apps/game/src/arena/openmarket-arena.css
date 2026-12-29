@@ -2513,6 +2513,240 @@
   flex-shrink: 0;
 }
 
+.sb-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #232c32;
+  background: #0b1014;
+  height: 28px;
+}
+
+.sb-mode-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-right: 1px solid #1e262c;
+  background: transparent;
+  color: #7e8c95;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.sb-mode-tab:last-child {
+  border-right: 0;
+}
+
+.sb-mode-tab:hover:not(.is-active) {
+  background: #12181d;
+  color: #d7e0e5;
+}
+
+.sb-mode-tab.is-active {
+  background: rgba(200, 255, 61, 0.1);
+  color: #c8ff3d;
+  box-shadow: inset 0 -1px 0 rgba(200, 255, 61, 0.65);
+}
+
+.sb-mode-tab-count {
+  font-size: 9px;
+  font-weight: 700;
+  color: inherit;
+  opacity: 0.8;
+}
+
+.sb-kpi-strip-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.sb-sort-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  transition: color 100ms ease;
+}
+
+.sb-table th.is-num .sb-sort-btn,
+.sb-table th.is-right .sb-sort-btn {
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.sb-sort-btn:hover {
+  color: #d5dfe5;
+}
+
+.sb-sort-btn.is-active {
+  color: #c8ff3d;
+}
+
+.sb-sort-glyph {
+  display: inline-block;
+  width: 8px;
+  text-align: center;
+  font-size: 8.5px;
+  opacity: 0.85;
+}
+
+.sb-rank-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #8c9aa3;
+}
+
+.sb-rank-cell.is-top {
+  color: #c8ff3d;
+}
+
+.sb-lb-row.is-self {
+  background: rgba(200, 255, 61, 0.032);
+}
+
+.sb-lb-row.is-self:hover {
+  background: rgba(200, 255, 61, 0.06);
+}
+
+.sb-player-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sb-player-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sb-player-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: #5f6c74;
+  letter-spacing: 0.04em;
+}
+
+.sb-you-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid rgba(200, 255, 61, 0.45);
+  background: rgba(200, 255, 61, 0.11);
+  color: #c8ff3d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+}
+
+.sb-ai-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: rgba(56, 189, 248, 0.09);
+  color: #7dd3fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+.sb-ai-badge.is-secondary {
+  border-color: #253038;
+  background: #10161b;
+  color: #8b99a3;
+}
+
+.sb-live-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  background: #4ade80;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.sb-drill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid #222c33;
+  background: #0b1014;
+  flex-wrap: wrap;
+}
+
+.sb-drill-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sb-drill-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.sb-drill-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #6b7880;
+}
+
+.sb-drill-name {
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #f1f5f8;
+}
+
+.sb-drill-handle {
+  font-size: 10.5px;
+  color: #6b7880;
+}
+
+.sb-drill-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sb-table,
+.sb-mono,
+.sb-kpi-value,
+.sb-sync-stamp {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
 .sb-sync-stamp {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10px;

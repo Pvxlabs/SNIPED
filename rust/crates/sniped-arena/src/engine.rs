@@ -449,6 +449,47 @@ impl ArenaEngine {
                 );
             }
 
+            if !item.attributions.is_empty() {
+                let need_gross =
+                    item.stats.gross_profit_usdt <= 0.0 && item.stats.gross_loss_usdt <= 0.0;
+                let need_acct_dd = item.stats.peak_account_equity_usdt <= 0.0
+                    && item.stats.max_account_drawdown_pct <= 0.0;
+                if need_gross || need_acct_dd {
+                    let mut running_cum = 0.0;
+                    let mut running_peak = STARTING_BANKROLL_USDT;
+                    for attr in item.attributions.iter().rev() {
+                        let pnl = py_round(attr.net_pnl, 2);
+                        if need_gross {
+                            if pnl > 0.0 {
+                                item.stats.gross_profit_usdt =
+                                    py_round(item.stats.gross_profit_usdt + pnl, 2);
+                            } else if pnl < 0.0 {
+                                item.stats.gross_loss_usdt =
+                                    py_round(item.stats.gross_loss_usdt + pnl.abs(), 2);
+                            }
+                        }
+                        if need_acct_dd {
+                            running_cum = py_round(running_cum + pnl, 2);
+                            let eq = STARTING_BANKROLL_USDT + running_cum;
+                            running_peak = running_peak.max(eq);
+                            if running_peak > 0.0 && eq < running_peak {
+                                let dd =
+                                    py_round(((running_peak - eq) / running_peak) * 100.0, 2);
+                                item.stats.max_account_drawdown_pct =
+                                    item.stats.max_account_drawdown_pct.max(dd);
+                            }
+                        }
+                    }
+                    if need_acct_dd {
+                        item.stats.peak_account_equity_usdt = running_peak;
+                    }
+                }
+                if item.stats.last_settled_at.is_none() {
+                    item.stats.last_settled_at =
+                        item.attributions.first().map(|a| a.settled_at.clone());
+                }
+            }
+
             let max_attr_round = item
                 .attributions
                 .iter()
@@ -563,6 +604,8 @@ impl ArenaEngine {
         } else {
             0.0
         };
+        let (payoff_ratio, profit_factor, max_dd_pct, net_ev_usd) =
+            compute_account_risk_metrics(&stats, cumulative_pnl_usdt);
 
         let limit = history_limit.clamp(1, MAX_STORED_ATTRIBUTIONS);
         let trade_history = user
@@ -597,8 +640,95 @@ impl ArenaEngine {
             losses: stats.losses,
             win_rate_pct,
             win_streak: stats.win_streak,
+            payoff_ratio,
+            profit_factor,
+            max_dd_pct,
+            net_ev_usd,
             arenas,
             trade_history,
+        }
+    }
+
+    pub fn get_leaderboard(
+        &self,
+        registered_players: &[ArenaLeaderboardPlayerSeed],
+        viewer_user_id: Option<Uuid>,
+    ) -> ArenaLeaderboardResponse {
+        let updated_at = self.clock.now_utc_iso();
+        let guard = self.state.lock();
+        let mut seen = HashSet::with_capacity(registered_players.len());
+        let mut entries: Vec<ArenaLeaderboardEntry> = Vec::with_capacity(registered_players.len());
+
+        for seed in registered_players {
+            if !seen.insert(seed.user_id) {
+                continue;
+            }
+            entries.push(build_leaderboard_entry_locked(
+                &guard,
+                seed,
+                viewer_user_id == Some(seed.user_id),
+            ));
+        }
+
+        entries.sort_by(|a, b| {
+            let a_settled = a.total_rounds > 0;
+            let b_settled = b.total_rounds > 0;
+            b_settled
+                .cmp(&a_settled)
+                .then_with(|| b.current_equity.total_cmp(&a.current_equity))
+                .then_with(|| b.roi_pct.total_cmp(&a.roi_pct))
+                .then_with(|| b.total_rounds.cmp(&a.total_rounds))
+                .then_with(|| b.win_rate_pct.total_cmp(&a.win_rate_pct))
+                .then_with(|| b.active_arenas.cmp(&a.active_arenas))
+                .then_with(|| (!b.actor_tags.is_empty()).cmp(&(!a.actor_tags.is_empty())))
+                .then_with(|| {
+                    a.username
+                        .to_ascii_lowercase()
+                        .cmp(&b.username.to_ascii_lowercase())
+                })
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+
+        for (index, entry) in entries.iter_mut().enumerate() {
+            entry.rank = (index + 1) as u32;
+        }
+
+        let total_players = entries.len();
+        let active_players = entries
+            .iter()
+            .filter(|entry| entry.total_rounds > 0 || entry.active_arenas > 0)
+            .count();
+
+        ArenaLeaderboardResponse {
+            updated_at,
+            total_players,
+            active_players,
+            entries,
+        }
+    }
+
+    pub fn get_player_scoreboard(
+        &self,
+        seed: &ArenaLeaderboardPlayerSeed,
+        viewer_user_id: Option<Uuid>,
+        history_limit: usize,
+    ) -> ArenaPlayerScoreboardResponse {
+        let scoreboard = self.get_scoreboard(seed.user_id, history_limit);
+        let guard = self.state.lock();
+        let summary = build_leaderboard_entry_locked(
+            &guard,
+            seed,
+            viewer_user_id == Some(seed.user_id),
+        );
+        ArenaPlayerScoreboardResponse {
+            user_id: summary.user_id,
+            username: summary.username,
+            display_name: summary.display_name,
+            is_self: summary.is_self,
+            active_arenas: summary.active_arenas,
+            actor_tags: summary.actor_tags,
+            last_settled_at: summary.last_settled_at,
+            scoreboard,
         }
     }
 
@@ -1746,6 +1876,12 @@ fn record_settled_stats_locked(
 
     user.stats.rounds_played += 1;
     user.stats.cumulative_fees = py_round(user.stats.cumulative_fees + fees_paid, 2);
+    if rounded_pnl > 0.0 {
+        user.stats.gross_profit_usdt = py_round(user.stats.gross_profit_usdt + rounded_pnl, 2);
+    } else if rounded_pnl < 0.0 {
+        user.stats.gross_loss_usdt = py_round(user.stats.gross_loss_usdt + rounded_pnl.abs(), 2);
+    }
+    user.stats.last_settled_at = Some(settled_at.to_string());
     if is_win {
         user.stats.wins += 1;
         user.stats.win_streak += 1;
@@ -1780,7 +1916,226 @@ fn record_settled_stats_locked(
     } else {
         user.stats.cumulative_pnl = py_round(user.stats.cumulative_pnl + rounded_pnl, 2);
     }
+    let prev_peak = if user.stats.peak_account_equity_usdt > 0.0 {
+        user.stats.peak_account_equity_usdt
+    } else {
+        STARTING_BANKROLL_USDT
+    };
+    let account_equity = STARTING_BANKROLL_USDT + user.stats.cumulative_pnl;
+    let peak = prev_peak.max(account_equity);
+    user.stats.peak_account_equity_usdt = peak;
+    if peak > 0.0 && account_equity < peak {
+        let dd_pct = py_round(((peak - account_equity) / peak) * 100.0, 2);
+        if dd_pct > user.stats.max_account_drawdown_pct {
+            user.stats.max_account_drawdown_pct = dd_pct;
+        }
+    }
     user.dirty_generation = user.dirty_generation.wrapping_add(1);
+}
+
+fn compute_account_risk_metrics(
+    stats: &PersistedPlayerStats,
+    cumulative_pnl_usdt: f64,
+) -> (Option<f64>, Option<f64>, f64, f64) {
+    let gross_profit = stats.gross_profit_usdt.max(0.0);
+    let gross_loss = stats.gross_loss_usdt.max(0.0);
+
+    let profit_factor = if stats.rounds_played == 0 {
+        None
+    } else if gross_loss > 0.0 {
+        Some(py_round(gross_profit / gross_loss, 2))
+    } else if gross_profit > 0.0 {
+        None
+    } else {
+        Some(0.0)
+    };
+
+    let payoff_ratio = if stats.wins > 0 && stats.losses > 0 && gross_loss > 0.0 {
+        let avg_win = gross_profit / f64::from(stats.wins);
+        let avg_loss = gross_loss / f64::from(stats.losses);
+        if avg_loss > 0.0 {
+            Some(py_round(avg_win / avg_loss, 2))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut max_dd_pct = stats.max_account_drawdown_pct.max(0.0);
+    if cumulative_pnl_usdt < 0.0 {
+        let floor_dd = py_round(
+            ((-cumulative_pnl_usdt).min(STARTING_BANKROLL_USDT) / STARTING_BANKROLL_USDT) * 100.0,
+            2,
+        );
+        max_dd_pct = max_dd_pct.max(floor_dd);
+    }
+    let max_dd_pct = py_round(max_dd_pct, 2);
+
+    let net_ev_usd = if stats.rounds_played > 0 {
+        py_round(cumulative_pnl_usdt / f64::from(stats.rounds_played), 2)
+    } else {
+        0.0
+    };
+
+    (payoff_ratio, profit_factor, max_dd_pct, net_ev_usd)
+}
+
+fn push_unique_actor_tag(tags: &mut Vec<String>, candidate: Option<String>, max_tags: usize) {
+    if tags.len() >= max_tags {
+        return;
+    }
+    let Some(tag) = candidate else {
+        return;
+    };
+    if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(&tag)) {
+        tags.push(tag);
+    }
+}
+
+fn build_leaderboard_entry_locked(
+    guard: &InnerState,
+    seed: &ArenaLeaderboardPlayerSeed,
+    is_self: bool,
+) -> ArenaLeaderboardEntry {
+    let user = guard.users.get(&seed.user_id);
+    let stats = user.map(|u| &u.stats).cloned().unwrap_or_default();
+
+    let by_sym_rounds: u32 = stats.by_symbol.values().map(|rec| rec.rounds).sum();
+    let cumulative_net_pnl = if stats.rounds_played > 0 && by_sym_rounds == stats.rounds_played {
+        py_round(
+            stats
+                .by_symbol
+                .values()
+                .map(|rec| py_round(rec.net_pnl_usdt, 2))
+                .sum::<f64>(),
+            2,
+        )
+    } else {
+        py_round(stats.cumulative_pnl, 2)
+    };
+    let current_equity = py_round(STARTING_BANKROLL_USDT + cumulative_net_pnl, 2);
+    let roi_pct = py_round((cumulative_net_pnl / STARTING_BANKROLL_USDT) * 100.0, 2);
+    let total_rounds = stats.rounds_played;
+    let win_rate_pct = if total_rounds > 0 {
+        py_round((f64::from(stats.wins) / f64::from(total_rounds)) * 100.0, 1)
+    } else {
+        0.0
+    };
+    let (payoff_ratio, profit_factor, max_dd_pct, net_ev_usd) =
+        compute_account_risk_metrics(&stats, cumulative_net_pnl);
+
+    let mut active_symbols: HashSet<String> = stats
+        .by_symbol
+        .iter()
+        .filter(|(_, rec)| rec.rounds > 0)
+        .map(|(sym, _)| normalize_arena_symbol(sym))
+        .collect();
+    for ((uid, sym), round_id) in &guard.active_rounds_by_user_symbol {
+        if *uid == seed.user_id {
+            if let Some(rec) = guard.rounds.get(round_id) {
+                if rec.status == ArenaRoundStatus::Running {
+                    active_symbols.insert(normalize_arena_symbol(sym));
+                }
+            }
+        }
+    }
+    let active_arenas = active_symbols.len() as u32;
+
+    const MAX_ACTOR_TAGS: usize = 4;
+    let mut actor_tags: Vec<String> = Vec::new();
+    if let Some(u) = user {
+        for attr in &u.attributions {
+            push_unique_actor_tag(
+                &mut actor_tags,
+                normalize_actor_tag(&attr.actor),
+                MAX_ACTOR_TAGS,
+            );
+            if actor_tags.len() >= MAX_ACTOR_TAGS {
+                break;
+            }
+        }
+    }
+    for ((uid, _), round_id) in &guard.active_rounds_by_user_symbol {
+        if *uid == seed.user_id {
+            if let Some(rec) = guard.rounds.get(round_id) {
+                let is_generic_placeholder = rec.trade_count == 0
+                    && (rec.last_actor.eq_ignore_ascii_case("HUMAN")
+                        || rec.last_actor.eq_ignore_ascii_case("AGENT")
+                        || rec.last_actor.eq_ignore_ascii_case("SYSTEM"));
+                if !is_generic_placeholder {
+                    push_unique_actor_tag(
+                        &mut actor_tags,
+                        normalize_actor_tag(&rec.last_actor),
+                        MAX_ACTOR_TAGS,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(u) = user {
+        for (_, buf) in &u.indicators {
+            push_unique_actor_tag(
+                &mut actor_tags,
+                normalize_actor_tag(&buf.actor),
+                MAX_ACTOR_TAGS,
+            );
+        }
+        if let Some(triggers) = &u.triggers {
+            if triggers.enabled {
+                push_unique_actor_tag(
+                    &mut actor_tags,
+                    normalize_actor_tag(&triggers.actor),
+                    MAX_ACTOR_TAGS,
+                );
+            }
+        }
+        if let Some(policy) = &u.policy {
+            push_unique_actor_tag(
+                &mut actor_tags,
+                normalize_actor_tag(&policy.updated_by),
+                MAX_ACTOR_TAGS,
+            );
+        }
+    }
+    push_unique_actor_tag(
+        &mut actor_tags,
+        infer_ai_identity_tag(&seed.display_name, &seed.username),
+        MAX_ACTOR_TAGS,
+    );
+
+    let last_settled_at = stats.last_settled_at.or_else(|| {
+        user.and_then(|u| u.attributions.first().map(|attr| attr.settled_at.clone()))
+    });
+
+    let display_name = if seed.display_name.trim().is_empty() {
+        seed.username.clone()
+    } else {
+        seed.display_name.trim().to_string()
+    };
+
+    ArenaLeaderboardEntry {
+        rank: 0,
+        user_id: seed.user_id,
+        username: seed.username.clone(),
+        display_name,
+        is_self,
+        initial_capital: STARTING_BANKROLL_USDT,
+        current_equity,
+        cumulative_net_pnl,
+        roi_pct,
+        total_rounds,
+        wins: stats.wins,
+        losses: stats.losses,
+        win_rate_pct,
+        payoff_ratio,
+        profit_factor,
+        max_dd_pct,
+        net_ev_usd,
+        active_arenas,
+        actor_tags,
+        last_settled_at,
+    }
 }
 
 fn append_event(record: &mut RoundRecord, message: &str, tone: &str) {

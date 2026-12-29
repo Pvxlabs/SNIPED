@@ -35,6 +35,16 @@ pub struct AuthenticatedIdentityResponse {
     pub user_id: Uuid,
 }
 
+/// Strictly public, non-sensitive player identity safe for leaderboards and public scoreboards.
+/// Never carries email, password hashes, tokens, or session identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicPlayerIdentity {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub created_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerAchievementResponse {
     pub code: String,

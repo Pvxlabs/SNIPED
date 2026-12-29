@@ -136,7 +136,7 @@ fn parse_ts_string_field(object: &str, field: &str) -> String {
         .unwrap_or_else(|| panic!("missing field `{field}` in frontend market object: {object}"));
     let tail = &object[start + needle.len()..];
     let quote = tail
-        .find(|ch| ch == '\'' || ch == '"')
+        .find(['\'', '"'])
         .unwrap_or_else(|| panic!("missing quoted value for `{field}`: {object}"));
     let quote_char = tail[quote..].chars().next().unwrap();
     let value_tail = &tail[quote + 1..];

@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sniped_arena::{
     ActionOptions, ArenaActionType, ArenaAgentPolicy, ArenaConditionalTriggers, ArenaError,
+    ArenaLeaderboardPlayerSeed, ArenaLeaderboardResponse, ArenaPlayerScoreboardResponse,
     ArenaPlayerStats, ArenaRoundSnapshot, ArenaScoreboardResponse, MAX_STORED_ATTRIBUTIONS,
 };
+use sniped_auth::PublicPlayerIdentity;
 use sniped_core::{
     round_to, ArenaCandlesResponse, ArenaMarketsResponse, BboSnapshot, CandleBar, HealthResponse,
     MarketMeta, Symbol,
@@ -18,8 +20,8 @@ use sniped_core::{
 use sniped_market::{aggregate_bars, merge_historical_1m};
 
 use crate::state::{
-    json_error, parse_bool_query, parse_json_body, parse_required_uuid, require_principal,
-    validation_error, AppState,
+    json_error, map_auth_error, optional_principal, parse_bool_query, parse_json_body,
+    parse_required_uuid, require_principal, validation_error, AppState,
 };
 
 pub async fn health() -> Json<HealthResponse> {
@@ -263,9 +265,31 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap) -> Res
     Json(stats).into_response()
 }
 
+fn to_leaderboard_seed(identity: PublicPlayerIdentity) -> ArenaLeaderboardPlayerSeed {
+    ArenaLeaderboardPlayerSeed {
+        user_id: identity.user_id,
+        username: identity.username,
+        display_name: identity.display_name,
+        created_at: identity.created_at,
+    }
+}
+
+fn parse_history_limit(limit: Option<i64>) -> Result<usize, Response> {
+    match limit {
+        None => Ok(MAX_STORED_ATTRIBUTIONS),
+        Some(value) if (1..=(MAX_STORED_ATTRIBUTIONS as i64)).contains(&value) => {
+            Ok(value as usize)
+        }
+        Some(_) => Err(validation_error(format!(
+            "limit must be between 1 and {MAX_STORED_ATTRIBUTIONS}"
+        ))),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct ScoreboardQuery {
     limit: Option<i64>,
+    user_id: Option<String>,
 }
 
 pub async fn get_scoreboard(
@@ -277,17 +301,85 @@ pub async fn get_scoreboard(
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let limit = match query.limit {
-        None => MAX_STORED_ATTRIBUTIONS,
-        Some(value) if (1..=(MAX_STORED_ATTRIBUTIONS as i64)).contains(&value) => value as usize,
-        Some(_) => {
-            return validation_error(format!(
-                "limit must be between 1 and {MAX_STORED_ATTRIBUTIONS}"
-            ))
-        }
+    let limit = match parse_history_limit(query.limit) {
+        Ok(limit) => limit,
+        Err(response) => return response,
     };
+    if let Some(raw_user_id) = query
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let target_user_id = match parse_required_uuid(raw_user_id, "user_id") {
+            Ok(uid) => uid,
+            Err(response) => return response,
+        };
+        let identity = match state.auth.get_public_player(target_user_id).await {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return json_error(StatusCode::NOT_FOUND, "Player profile does not exist."),
+            Err(error) => return map_auth_error(error),
+        };
+        let response: ArenaPlayerScoreboardResponse = state.arena.get_player_scoreboard(
+            &to_leaderboard_seed(identity),
+            Some(principal.user_id),
+            limit,
+        );
+        return Json(response).into_response();
+    }
     let scoreboard: ArenaScoreboardResponse = state.arena.get_scoreboard(principal.user_id, limit);
     Json(scoreboard).into_response()
+}
+
+pub async fn get_leaderboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let viewer_user_id = match optional_principal(&state, &headers, true).await {
+        Ok(principal) => principal.map(|p| p.user_id),
+        Err(response) => return response,
+    };
+    let identities = match state.auth.list_public_players().await {
+        Ok(list) => list,
+        Err(error) => return map_auth_error(error),
+    };
+    let seeds: Vec<ArenaLeaderboardPlayerSeed> =
+        identities.into_iter().map(to_leaderboard_seed).collect();
+    let leaderboard: ArenaLeaderboardResponse = state.arena.get_leaderboard(&seeds, viewer_user_id);
+    Json(leaderboard).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PlayerScoreboardQuery {
+    limit: Option<i64>,
+}
+
+pub async fn get_player_scoreboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<PlayerScoreboardQuery>,
+) -> Response {
+    let viewer_user_id = match optional_principal(&state, &headers, true).await {
+        Ok(principal) => principal.map(|p| p.user_id),
+        Err(response) => return response,
+    };
+    let target_user_id = match parse_required_uuid(&user_id, "user_id") {
+        Ok(uid) => uid,
+        Err(response) => return response,
+    };
+    let limit = match parse_history_limit(query.limit) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let identity = match state.auth.get_public_player(target_user_id).await {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Player profile does not exist."),
+        Err(error) => return map_auth_error(error),
+    };
+    let response: ArenaPlayerScoreboardResponse = state.arena.get_player_scoreboard(
+        &to_leaderboard_seed(identity),
+        viewer_user_id,
+        limit,
+    );
+    Json(response).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
