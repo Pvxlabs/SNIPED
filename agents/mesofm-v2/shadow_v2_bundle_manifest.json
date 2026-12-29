@@ -1,0 +1,125 @@
+{
+  "bundle_version": "shadow_v2_tokyo_pure_numpy_v1",
+  "exported_at_utc": "2026-12-29T11:27:20Z",
+  "export_elapsed_sec": 5.084,
+  "zero_torch_runtime_dependency": true,
+  "zero_pandas_pyarrow_scipy_runtime_dependency": true,
+  "upstream_source_sha256": {
+    "mesofm_v2_step4_frozen.pt": "f66ed9768a462c9ab764f62323ebea1b12059307b2d7dff229826efce0831c59",
+    "mesofm_microfm_socket_v1.pt": "82eb6a01dd3a58d3862ccf90075c86a206bd1b09055bd416518176059d23f018",
+    "microfm_lifecycle_q_v2.pt": "685273a4349f75d354df5b438dbbc4f7e11bef27835daae0f6b2956bdfd336b3",
+    "microfm_sniped_v4_r2.pt": "1d9d7f14ce1762a226dd41548d329d7ad84589170ceb264f25cfb9347b9cccc9",
+    "ridge_a120_scorer_frozen.npz": "774d66f834668c73a73ea4831c2eec6d12e210ee3ca389a66bbf37922942944b",
+    "locked_high_rr_val_configs.json": "883988a71163f753f54b3db47589a06cbf2ddff44f014f52b5a049422bf31094",
+    "coupling_v1_results.json": "685f030b6176068e5ab32ab4c51936636edff04a09a7943dfd336c6b80d067c1",
+    "universe_omd72.json": "4ef7d048710212599209a8a3634e878834c13395bca38bbc30fb4f723f635363"
+  },
+  "exported_artifacts": {
+    "shadow_v2_models_frozen.npz": {
+      "sha256": "6d1349caeddf93b4a3749ee7b3fdb02d7e661550d6c8b4acccc8f139e2379a83",
+      "size_bytes": 993782,
+      "n_arrays": 210
+    },
+    "meso_1m_seed_post_oct2026.npz": {
+      "sha256": "a68c3931293933a1026b1b83a0798cbb2df2eff0cb565daa229720c5a94301a4",
+      "size_bytes": 34845445,
+      "symbols": {
+        "BTC": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "ETH": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "SOL": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "SUI": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "HYPE": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "ZEC": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "NVDA": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "TSLA": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "MSTR": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        },
+        "MU": {
+          "rows_1m": 128845,
+          "min_open_ms": 1790812800000,
+          "max_open_ms": 1798543440000
+        }
+      }
+    },
+    "kernels/mesofm_v2_smc_kernel.c": {
+      "sha256": "01dd892fc41a4bacab9f56f5f1d86e7e0daeed9cb168f1cffebdd907de4588a4"
+    },
+    "kernels/mesofm_v2_regime_kernel.c": {
+      "sha256": "13fd3470ddd890a24831e8cb11ddcc76df67a4836ac2723001d888b37b0afd9e"
+    },
+    "kernels/microfm_1hz_kernel.c": {
+      "sha256": "81a3b6aa1f28e2b75d0229a2a0ebcdce7b80ec47da38cc75f47ab93d37fc5d41"
+    }
+  },
+  "strategy_spec": {
+    "arm5_high_rr_config": {
+      "edge_mode": "60m_180m_blend",
+      "z_min": 0.0,
+      "tau_liq": 0.2,
+      "tau_tox": 0.35,
+      "ridge_tau": 0.08,
+      "scale_mode": "fixed_bp",
+      "sl_param": 22.0,
+      "act_param": 50.0,
+      "trail_param": 22.0,
+      "be_floor_bp": 2.0,
+      "stall_sec": 120,
+      "stall_loss_bp": 6.0,
+      "stall_mfe_cap_bp": 5.0,
+      "meso_flip_th": null,
+      "max_hold_sec": 1800
+    },
+    "arm5_selected_key": "60m_180m_blend__z+0.000__ridge+0.08__fixed_bp__sl22.000__act50.000__tr22.000__be2.0__st120s_6.0bp__noFlip__h1800s",
+    "arm5_selected_base_branch": "v2",
+    "arm2_hard_mode2_gate_config": {
+      "edge_mode": "60m_180m_blend",
+      "tau_align": 0.0,
+      "tau_liq": 0.2,
+      "tau_tox": 0.35,
+      "sl_cap_mode": "phys_2atr_cap",
+      "ridge_tau": 0.08
+    },
+    "arm0_mode1_gate_config": {
+      "edge_mode": "60m_180m_blend",
+      "tau_align": 0.0,
+      "tau_liq": 0.2,
+      "tau_tox": 0.35,
+      "sl_cap_mode": "arena_100x_only"
+    }
+  }
+}

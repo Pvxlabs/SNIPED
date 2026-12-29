@@ -1,0 +1,1621 @@
+{
+  "created_at_utc": "2026-12-28T07:28:15.157362+00:00",
+  "elapsed_sec": 38.39,
+  "selected_stage": "stage2",
+  "selected_repr_mode": "h2_penult",
+  "selected_weight_decay": 0.05,
+  "n_socket_params": 2539,
+  "val_huber_loss": 0.01341,
+  "dataset_counts": {
+    "train_episodes": 1253,
+    "val_episodes": 402,
+    "oos_episodes": 188,
+    "oos_sqlite_episodes": 7,
+    "train_states_s1": 76086,
+    "train_states_s2": 88125,
+    "val_states": 23635
+  },
+  "sqlite_archive_summary": {
+    "total_rows": 169,
+    "by_source": {
+      "live_data": {
+        "count": 148,
+        "time_up_count": 67,
+        "sum_net_pnl_usdt": -50.15
+      },
+      "shadow_data": {
+        "count": 9,
+        "time_up_count": 1,
+        "sum_net_pnl_usdt": -1.647
+      },
+      "shadow_archive": {
+        "count": 12,
+        "time_up_count": 6,
+        "sum_net_pnl_usdt": -2.747
+      }
+    },
+    "routed_counts": {
+      "train": 0,
+      "val": 0,
+      "oos": 169
+    },
+    "realized_time_up_count": 74,
+    "realized_net_pnl_usdt": -54.543
+  },
+  "ablation_candidates_val": [
+    {
+      "stage": "stage1",
+      "repr_mode": "h2_film",
+      "weight_decay": 0.05,
+      "params": 4075,
+      "val_huber_loss": 0.01006,
+      "val_ev_usdt": -0.3075,
+      "val_ev_bp": -3.07,
+      "val_wr_pct": 43.28,
+      "val_time_up_pct": 16.92,
+      "val_mfe_giveback_roe_pct": 11.89,
+      "val_p05_usdt": -0.4461,
+      "val_max_dd_pct": 12.93
+    },
+    {
+      "stage": "stage1",
+      "repr_mode": "h2_film",
+      "weight_decay": 0.15,
+      "params": 4075,
+      "val_huber_loss": 0.01006,
+      "val_ev_usdt": -0.3323,
+      "val_ev_bp": -3.32,
+      "val_wr_pct": 42.79,
+      "val_time_up_pct": 20.15,
+      "val_mfe_giveback_roe_pct": 12.51,
+      "val_p05_usdt": -0.468,
+      "val_max_dd_pct": 13.91
+    },
+    {
+      "stage": "stage1",
+      "repr_mode": "h2_penult",
+      "weight_decay": 0.05,
+      "params": 2539,
+      "val_huber_loss": 0.01004,
+      "val_ev_usdt": -0.2465,
+      "val_ev_bp": -2.47,
+      "val_wr_pct": 41.54,
+      "val_time_up_pct": 16.17,
+      "val_mfe_giveback_roe_pct": 12.24,
+      "val_p05_usdt": -0.3993,
+      "val_max_dd_pct": 10.29
+    },
+    {
+      "stage": "stage1",
+      "repr_mode": "h2_penult",
+      "weight_decay": 0.15,
+      "params": 2539,
+      "val_huber_loss": 0.01003,
+      "val_ev_usdt": -0.2433,
+      "val_ev_bp": -2.43,
+      "val_wr_pct": 42.54,
+      "val_time_up_pct": 16.92,
+      "val_mfe_giveback_roe_pct": 12.22,
+      "val_p05_usdt": -0.3946,
+      "val_max_dd_pct": 10.23
+    },
+    {
+      "stage": "stage2",
+      "repr_mode": "h2_film",
+      "weight_decay": 0.05,
+      "params": 4075,
+      "val_huber_loss": 0.01336,
+      "val_ev_usdt": -0.3297,
+      "val_ev_bp": -3.05,
+      "val_wr_pct": 39.05,
+      "val_time_up_pct": 12.69,
+      "val_mfe_giveback_roe_pct": 12.06,
+      "val_p05_usdt": -0.4889,
+      "val_max_dd_pct": 13.25
+    },
+    {
+      "stage": "stage2",
+      "repr_mode": "h2_film",
+      "weight_decay": 0.15,
+      "params": 4075,
+      "val_huber_loss": 0.01335,
+      "val_ev_usdt": -0.3048,
+      "val_ev_bp": -2.84,
+      "val_wr_pct": 39.3,
+      "val_time_up_pct": 16.17,
+      "val_mfe_giveback_roe_pct": 12.19,
+      "val_p05_usdt": -0.464,
+      "val_max_dd_pct": 12.25
+    },
+    {
+      "stage": "stage2",
+      "repr_mode": "h2_penult",
+      "weight_decay": 0.05,
+      "params": 2539,
+      "val_huber_loss": 0.01341,
+      "val_ev_usdt": -0.1936,
+      "val_ev_bp": -1.57,
+      "val_wr_pct": 40.55,
+      "val_time_up_pct": 26.12,
+      "val_mfe_giveback_roe_pct": 14.28,
+      "val_p05_usdt": -0.4453,
+      "val_max_dd_pct": 9.95
+    },
+    {
+      "stage": "stage2",
+      "repr_mode": "h2_penult",
+      "weight_decay": 0.15,
+      "params": 2539,
+      "val_huber_loss": 0.0134,
+      "val_ev_usdt": -0.2588,
+      "val_ev_bp": -2.15,
+      "val_wr_pct": 40.55,
+      "val_time_up_pct": 26.37,
+      "val_mfe_giveback_roe_pct": 14.33,
+      "val_p05_usdt": -0.4746,
+      "val_max_dd_pct": 11.83
+    }
+  ],
+  "val_paired_abc": {
+    "A": {
+      "rounds": 402,
+      "wins": 212,
+      "losses": 190,
+      "win_rate_pct": 52.74,
+      "total_net_pnl_usdt": -98.95,
+      "total_fees_usdt": 127.51,
+      "ev_usdt": -0.2461,
+      "ev_bp": -2.46,
+      "ev_base_shot_bp": -2.46,
+      "avg_net_roe_pct": -2.461,
+      "time_up_pct": 25.12,
+      "mfe_giveback_roe_pct": 10.99,
+      "cond_mfe_giveback_ratio_pct": 63.0,
+      "bootstrap_p05_usdt": -0.3813,
+      "max_drawdown_pct": 10.85,
+      "max_drawdown_usdt": 109.67,
+      "avg_hold_sec": 33.1,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "AGENT_CLOSE": 159,
+        "TIME_UP": 101,
+        "TRAIL_LOCK": 142
+      },
+      "action_counts": {
+        "HOLD": 13120,
+        "CLOSE": 159,
+        "RENEW_SHOT": 0,
+        "LOCK": 195,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 63,
+          "win_rate_pct": 46.03,
+          "net_pnl_usdt": -18.3,
+          "ev_usdt": -0.2904,
+          "ev_bp": -2.9,
+          "time_up_pct": 44.44,
+          "bootstrap_p05_usdt": -0.5374
+        },
+        "B": {
+          "rounds": 239,
+          "win_rate_pct": 51.88,
+          "net_pnl_usdt": -63.7,
+          "ev_usdt": -0.2665,
+          "ev_bp": -2.67,
+          "time_up_pct": 21.76,
+          "bootstrap_p05_usdt": -0.4435
+        },
+        "C": {
+          "rounds": 100,
+          "win_rate_pct": 59.0,
+          "net_pnl_usdt": -16.95,
+          "ev_usdt": -0.1695,
+          "ev_bp": -1.7,
+          "time_up_pct": 21.0,
+          "bootstrap_p05_usdt": -0.4079
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 60.0,
+          "net_pnl_usdt": -3.34,
+          "ev_usdt": -0.1672,
+          "ev_bp": -1.67,
+          "time_up_pct": 35.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 24,
+          "win_rate_pct": 25.0,
+          "net_pnl_usdt": -12.93,
+          "ev_usdt": -0.5386,
+          "ev_bp": -5.39,
+          "time_up_pct": 58.33
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 19,
+          "win_rate_pct": 57.89,
+          "net_pnl_usdt": -2.03,
+          "ev_usdt": -0.1068,
+          "ev_bp": -1.07,
+          "time_up_pct": 36.84
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 23,
+          "win_rate_pct": 43.48,
+          "net_pnl_usdt": -6.41,
+          "ev_usdt": -0.2785,
+          "ev_bp": -2.78,
+          "time_up_pct": 52.17
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 22,
+          "win_rate_pct": 45.45,
+          "net_pnl_usdt": -7.23,
+          "ev_usdt": -0.3285,
+          "ev_bp": -3.28,
+          "time_up_pct": 45.45
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 194,
+          "win_rate_pct": 53.61,
+          "net_pnl_usdt": -50.07,
+          "ev_usdt": -0.2581,
+          "ev_bp": -2.58,
+          "time_up_pct": 15.46
+        },
+        "NVDA": {
+          "fee_group": "C",
+          "rounds": 8,
+          "win_rate_pct": 50.0,
+          "net_pnl_usdt": -1.24,
+          "ev_usdt": -0.1554,
+          "ev_bp": -1.55,
+          "time_up_pct": 37.5
+        },
+        "TSLA": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.09,
+          "ev_usdt": -2.0877,
+          "ev_bp": -20.88,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 79,
+          "win_rate_pct": 63.29,
+          "net_pnl_usdt": -4.45,
+          "ev_usdt": -0.0564,
+          "ev_bp": -0.56,
+          "time_up_pct": 18.99
+        },
+        "MU": {
+          "fee_group": "C",
+          "rounds": 12,
+          "win_rate_pct": 41.67,
+          "net_pnl_usdt": -9.17,
+          "ev_usdt": -0.7639,
+          "ev_bp": -7.64,
+          "time_up_pct": 25.0
+        }
+      }
+    },
+    "B": {
+      "rounds": 402,
+      "wins": 185,
+      "losses": 217,
+      "win_rate_pct": 46.02,
+      "total_net_pnl_usdt": -117.53,
+      "total_fees_usdt": 165.98,
+      "ev_usdt": -0.2924,
+      "ev_bp": -2.26,
+      "ev_base_shot_bp": -2.92,
+      "avg_net_roe_pct": -4.536,
+      "time_up_pct": 0.0,
+      "mfe_giveback_roe_pct": 15.08,
+      "cond_mfe_giveback_ratio_pct": 89.65,
+      "bootstrap_p05_usdt": -0.5605,
+      "max_drawdown_pct": 16.14,
+      "max_drawdown_usdt": 161.44,
+      "avg_hold_sec": 42.0,
+      "avg_stacks": 1.3,
+      "end_reasons": {
+        "AGENT_CLOSE": 384,
+        "TRAIL_LOCK": 16,
+        "TARGET_HIT": 2
+      },
+      "action_counts": {
+        "HOLD": 16707,
+        "CLOSE": 384,
+        "RENEW_SHOT": 119,
+        "LOCK": 71,
+        "FLIP": 2
+      },
+      "by_group": {
+        "A": {
+          "rounds": 63,
+          "win_rate_pct": 30.16,
+          "net_pnl_usdt": -17.51,
+          "ev_usdt": -0.2779,
+          "ev_bp": -2.14,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.8414
+        },
+        "B": {
+          "rounds": 239,
+          "win_rate_pct": 46.44,
+          "net_pnl_usdt": -125.32,
+          "ev_usdt": -0.5244,
+          "ev_bp": -4.04,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.8134
+        },
+        "C": {
+          "rounds": 100,
+          "win_rate_pct": 55.0,
+          "net_pnl_usdt": 25.3,
+          "ev_usdt": 0.253,
+          "ev_bp": 1.96,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.4073
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 35.0,
+          "net_pnl_usdt": 7.33,
+          "ev_usdt": 0.3664,
+          "ev_bp": 2.44,
+          "time_up_pct": 0.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 24,
+          "win_rate_pct": 12.5,
+          "net_pnl_usdt": -22.22,
+          "ev_usdt": -0.926,
+          "ev_bp": -7.94,
+          "time_up_pct": 0.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 19,
+          "win_rate_pct": 47.37,
+          "net_pnl_usdt": -2.61,
+          "ev_usdt": -0.1375,
+          "ev_bp": -1.09,
+          "time_up_pct": 0.0
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 23,
+          "win_rate_pct": 47.83,
+          "net_pnl_usdt": -5.61,
+          "ev_usdt": -0.2437,
+          "ev_bp": -2.08,
+          "time_up_pct": 0.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 22,
+          "win_rate_pct": 45.45,
+          "net_pnl_usdt": -7.09,
+          "ev_usdt": -0.3224,
+          "ev_bp": -2.73,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 194,
+          "win_rate_pct": 46.39,
+          "net_pnl_usdt": -112.62,
+          "ev_usdt": -0.5805,
+          "ev_bp": -4.38,
+          "time_up_pct": 0.0
+        },
+        "NVDA": {
+          "fee_group": "C",
+          "rounds": 8,
+          "win_rate_pct": 62.5,
+          "net_pnl_usdt": 0.3,
+          "ev_usdt": 0.0378,
+          "ev_bp": 0.27,
+          "time_up_pct": 0.0
+        },
+        "TSLA": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.09,
+          "ev_usdt": -2.0877,
+          "ev_bp": -20.88,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 79,
+          "win_rate_pct": 56.96,
+          "net_pnl_usdt": 37.36,
+          "ev_usdt": 0.4729,
+          "ev_bp": 3.59,
+          "time_up_pct": 0.0
+        },
+        "MU": {
+          "fee_group": "C",
+          "rounds": 12,
+          "win_rate_pct": 41.67,
+          "net_pnl_usdt": -10.28,
+          "ev_usdt": -0.8563,
+          "ev_bp": -7.9,
+          "time_up_pct": 0.0
+        }
+      }
+    },
+    "C": {
+      "rounds": 402,
+      "wins": 163,
+      "losses": 239,
+      "win_rate_pct": 40.55,
+      "total_net_pnl_usdt": -77.83,
+      "total_fees_usdt": 164.06,
+      "ev_usdt": -0.1936,
+      "ev_bp": -1.57,
+      "ev_base_shot_bp": -1.94,
+      "avg_net_roe_pct": -2.992,
+      "time_up_pct": 26.12,
+      "mfe_giveback_roe_pct": 14.28,
+      "cond_mfe_giveback_ratio_pct": 84.53,
+      "bootstrap_p05_usdt": -0.4453,
+      "max_drawdown_pct": 9.95,
+      "max_drawdown_usdt": 101.88,
+      "avg_hold_sec": 44.2,
+      "avg_stacks": 1.24,
+      "end_reasons": {
+        "AGENT_CLOSE": 253,
+        "TRAIL_LOCK": 43,
+        "TIME_UP": 105,
+        "TARGET_HIT": 1
+      },
+      "action_counts": {
+        "HOLD": 17604,
+        "CLOSE": 253,
+        "RENEW_SHOT": 95,
+        "LOCK": 62,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 63,
+          "win_rate_pct": 41.27,
+          "net_pnl_usdt": -8.53,
+          "ev_usdt": -0.1354,
+          "ev_bp": -1.18,
+          "time_up_pct": 15.87,
+          "bootstrap_p05_usdt": -0.5936
+        },
+        "B": {
+          "rounds": 239,
+          "win_rate_pct": 35.56,
+          "net_pnl_usdt": -73.43,
+          "ev_usdt": -0.3073,
+          "ev_bp": -2.27,
+          "time_up_pct": 36.4,
+          "bootstrap_p05_usdt": -0.6951
+        },
+        "C": {
+          "rounds": 100,
+          "win_rate_pct": 52.0,
+          "net_pnl_usdt": 4.13,
+          "ev_usdt": 0.0413,
+          "ev_bp": 0.4,
+          "time_up_pct": 8.0,
+          "bootstrap_p05_usdt": -0.2342
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 50.0,
+          "net_pnl_usdt": 6.87,
+          "ev_usdt": 0.3434,
+          "ev_bp": 2.75,
+          "time_up_pct": 15.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 24,
+          "win_rate_pct": 16.67,
+          "net_pnl_usdt": -28.14,
+          "ev_usdt": -1.1723,
+          "ev_bp": -10.42,
+          "time_up_pct": 20.83
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 19,
+          "win_rate_pct": 63.16,
+          "net_pnl_usdt": 12.74,
+          "ev_usdt": 0.6704,
+          "ev_bp": 6.37,
+          "time_up_pct": 10.53
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 23,
+          "win_rate_pct": 30.43,
+          "net_pnl_usdt": 7.55,
+          "ev_usdt": 0.3281,
+          "ev_bp": 2.79,
+          "time_up_pct": 73.91
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 22,
+          "win_rate_pct": 31.82,
+          "net_pnl_usdt": -6.57,
+          "ev_usdt": -0.2988,
+          "ev_bp": -2.35,
+          "time_up_pct": 40.91
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 194,
+          "win_rate_pct": 36.6,
+          "net_pnl_usdt": -74.41,
+          "ev_usdt": -0.3835,
+          "ev_bp": -2.78,
+          "time_up_pct": 31.44
+        },
+        "NVDA": {
+          "fee_group": "C",
+          "rounds": 8,
+          "win_rate_pct": 50.0,
+          "net_pnl_usdt": -2.13,
+          "ev_usdt": -0.266,
+          "ev_bp": -2.66,
+          "time_up_pct": 0.0
+        },
+        "TSLA": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -0.59,
+          "ev_usdt": -0.5937,
+          "ev_bp": -5.94,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 79,
+          "win_rate_pct": 54.43,
+          "net_pnl_usdt": 9.42,
+          "ev_usdt": 0.1192,
+          "ev_bp": 1.16,
+          "time_up_pct": 10.13
+        },
+        "MU": {
+          "fee_group": "C",
+          "rounds": 12,
+          "win_rate_pct": 41.67,
+          "net_pnl_usdt": -2.57,
+          "ev_usdt": -0.2138,
+          "ev_bp": -2.14,
+          "time_up_pct": 0.0
+        }
+      }
+    }
+  },
+  "oos_paired_abc": {
+    "A": {
+      "rounds": 188,
+      "wins": 79,
+      "losses": 109,
+      "win_rate_pct": 42.02,
+      "total_net_pnl_usdt": -64.23,
+      "total_fees_usdt": 63.36,
+      "ev_usdt": -0.3416,
+      "ev_bp": -3.42,
+      "ev_base_shot_bp": -3.42,
+      "avg_net_roe_pct": -3.416,
+      "time_up_pct": 47.87,
+      "mfe_giveback_roe_pct": 10.02,
+      "cond_mfe_giveback_ratio_pct": 69.64,
+      "bootstrap_p05_usdt": -0.5086,
+      "max_drawdown_pct": 6.72,
+      "max_drawdown_usdt": 67.38,
+      "avg_hold_sec": 42.0,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "AGENT_CLOSE": 50,
+        "TIME_UP": 90,
+        "TRAIL_LOCK": 48
+      },
+      "action_counts": {
+        "HOLD": 7828,
+        "CLOSE": 50,
+        "RENEW_SHOT": 0,
+        "LOCK": 69,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 59,
+          "win_rate_pct": 33.9,
+          "net_pnl_usdt": -22.43,
+          "ev_usdt": -0.3801,
+          "ev_bp": -3.8,
+          "time_up_pct": 61.02,
+          "bootstrap_p05_usdt": -0.6114
+        },
+        "B": {
+          "rounds": 107,
+          "win_rate_pct": 43.93,
+          "net_pnl_usdt": -40.04,
+          "ev_usdt": -0.3742,
+          "ev_bp": -3.74,
+          "time_up_pct": 40.19,
+          "bootstrap_p05_usdt": -0.6066
+        },
+        "C": {
+          "rounds": 22,
+          "win_rate_pct": 54.55,
+          "net_pnl_usdt": -1.76,
+          "ev_usdt": -0.0799,
+          "ev_bp": -0.8,
+          "time_up_pct": 50.0,
+          "bootstrap_p05_usdt": -0.5376
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 35.0,
+          "net_pnl_usdt": -5.67,
+          "ev_usdt": -0.2836,
+          "ev_bp": -2.84,
+          "time_up_pct": 65.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 25,
+          "win_rate_pct": 40.0,
+          "net_pnl_usdt": -9.73,
+          "ev_usdt": -0.389,
+          "ev_bp": -3.89,
+          "time_up_pct": 56.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 21.43,
+          "net_pnl_usdt": -7.03,
+          "ev_usdt": -0.5022,
+          "ev_bp": -5.02,
+          "time_up_pct": 64.29
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.92,
+          "ev_usdt": -1.4579,
+          "ev_bp": -14.58,
+          "time_up_pct": 50.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.07,
+          "ev_usdt": -0.8137,
+          "ev_bp": -8.14,
+          "time_up_pct": 80.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 100,
+          "win_rate_pct": 47.0,
+          "net_pnl_usdt": -33.06,
+          "ev_usdt": -0.3306,
+          "ev_bp": -3.31,
+          "time_up_pct": 38.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 22,
+          "win_rate_pct": 54.55,
+          "net_pnl_usdt": -1.76,
+          "ev_usdt": -0.0799,
+          "ev_bp": -0.8,
+          "time_up_pct": 50.0
+        }
+      }
+    },
+    "B": {
+      "rounds": 188,
+      "wins": 70,
+      "losses": 118,
+      "win_rate_pct": 37.23,
+      "total_net_pnl_usdt": -77.98,
+      "total_fees_usdt": 75.37,
+      "ev_usdt": -0.4148,
+      "ev_bp": -3.51,
+      "ev_base_shot_bp": -4.15,
+      "avg_net_roe_pct": -4.705,
+      "time_up_pct": 0.0,
+      "mfe_giveback_roe_pct": 11.82,
+      "cond_mfe_giveback_ratio_pct": 91.14,
+      "bootstrap_p05_usdt": -0.6199,
+      "max_drawdown_pct": 8.9,
+      "max_drawdown_usdt": 90.07,
+      "avg_hold_sec": 43.1,
+      "avg_stacks": 1.18,
+      "end_reasons": {
+        "TRAIL_LOCK": 12,
+        "AGENT_CLOSE": 176
+      },
+      "action_counts": {
+        "HOLD": 8043,
+        "CLOSE": 176,
+        "RENEW_SHOT": 34,
+        "LOCK": 28,
+        "FLIP": 3
+      },
+      "by_group": {
+        "A": {
+          "rounds": 59,
+          "win_rate_pct": 32.2,
+          "net_pnl_usdt": -21.37,
+          "ev_usdt": -0.3622,
+          "ev_bp": -3.14,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.6288
+        },
+        "B": {
+          "rounds": 107,
+          "win_rate_pct": 34.58,
+          "net_pnl_usdt": -54.72,
+          "ev_usdt": -0.5114,
+          "ev_bp": -4.31,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.7827
+        },
+        "C": {
+          "rounds": 22,
+          "win_rate_pct": 63.64,
+          "net_pnl_usdt": -1.89,
+          "ev_usdt": -0.086,
+          "ev_bp": -0.7,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.5737
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 35.0,
+          "net_pnl_usdt": -8.49,
+          "ev_usdt": -0.4244,
+          "ev_bp": -3.54,
+          "time_up_pct": 0.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 25,
+          "win_rate_pct": 32.0,
+          "net_pnl_usdt": -9.95,
+          "ev_usdt": -0.3982,
+          "ev_bp": -3.56,
+          "time_up_pct": 0.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 28.57,
+          "net_pnl_usdt": -2.93,
+          "ev_usdt": -0.209,
+          "ev_bp": -1.83,
+          "time_up_pct": 0.0
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -3.26,
+          "ev_usdt": -1.6284,
+          "ev_bp": -16.28,
+          "time_up_pct": 0.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.37,
+          "ev_usdt": -0.8747,
+          "ev_bp": -8.75,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 100,
+          "win_rate_pct": 37.0,
+          "net_pnl_usdt": -47.09,
+          "ev_usdt": -0.4709,
+          "ev_bp": -3.92,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 22,
+          "win_rate_pct": 63.64,
+          "net_pnl_usdt": -1.89,
+          "ev_usdt": -0.086,
+          "ev_bp": -0.7,
+          "time_up_pct": 0.0
+        }
+      }
+    },
+    "C": {
+      "rounds": 188,
+      "wins": 59,
+      "losses": 129,
+      "win_rate_pct": 31.38,
+      "total_net_pnl_usdt": -73.17,
+      "total_fees_usdt": 77.96,
+      "ev_usdt": -0.3892,
+      "ev_bp": -3.24,
+      "ev_base_shot_bp": -3.89,
+      "avg_net_roe_pct": -4.439,
+      "time_up_pct": 31.91,
+      "mfe_giveback_roe_pct": 11.55,
+      "cond_mfe_giveback_ratio_pct": 90.61,
+      "bootstrap_p05_usdt": -0.6354,
+      "max_drawdown_pct": 7.52,
+      "max_drawdown_usdt": 75.33,
+      "avg_hold_sec": 43.6,
+      "avg_stacks": 1.2,
+      "end_reasons": {
+        "TIME_UP": 60,
+        "AGENT_CLOSE": 119,
+        "TRAIL_LOCK": 9
+      },
+      "action_counts": {
+        "HOLD": 8138,
+        "CLOSE": 119,
+        "RENEW_SHOT": 38,
+        "LOCK": 13,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 59,
+          "win_rate_pct": 30.51,
+          "net_pnl_usdt": -15.99,
+          "ev_usdt": -0.2711,
+          "ev_bp": -2.46,
+          "time_up_pct": 6.78,
+          "bootstrap_p05_usdt": -0.4917
+        },
+        "B": {
+          "rounds": 107,
+          "win_rate_pct": 29.91,
+          "net_pnl_usdt": -51.48,
+          "ev_usdt": -0.4811,
+          "ev_bp": -3.7,
+          "time_up_pct": 51.4,
+          "bootstrap_p05_usdt": -0.8838
+        },
+        "C": {
+          "rounds": 22,
+          "win_rate_pct": 40.91,
+          "net_pnl_usdt": -5.7,
+          "ev_usdt": -0.2592,
+          "ev_bp": -2.59,
+          "time_up_pct": 4.55,
+          "bootstrap_p05_usdt": -0.5666
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 30.0,
+          "net_pnl_usdt": -4.88,
+          "ev_usdt": -0.244,
+          "ev_bp": -2.12,
+          "time_up_pct": 10.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 25,
+          "win_rate_pct": 28.0,
+          "net_pnl_usdt": -10.86,
+          "ev_usdt": -0.4345,
+          "ev_bp": -4.02,
+          "time_up_pct": 8.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 35.71,
+          "net_pnl_usdt": -0.25,
+          "ev_usdt": -0.018,
+          "ev_bp": -0.17,
+          "time_up_pct": 0.0
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.92,
+          "ev_usdt": -1.4579,
+          "ev_bp": -14.58,
+          "time_up_pct": 50.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.15,
+          "ev_usdt": -0.8309,
+          "ev_bp": -8.31,
+          "time_up_pct": 60.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 100,
+          "win_rate_pct": 32.0,
+          "net_pnl_usdt": -44.41,
+          "ev_usdt": -0.4441,
+          "ev_bp": -3.36,
+          "time_up_pct": 51.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 22,
+          "win_rate_pct": 40.91,
+          "net_pnl_usdt": -5.7,
+          "ev_usdt": -0.2592,
+          "ev_bp": -2.59,
+          "time_up_pct": 4.55
+        }
+      }
+    }
+  },
+  "oos_stream_abc": {
+    "A": {
+      "rounds": 217,
+      "wins": 96,
+      "losses": 121,
+      "win_rate_pct": 44.24,
+      "total_net_pnl_usdt": -68.56,
+      "total_fees_usdt": 73.61,
+      "ev_usdt": -0.3159,
+      "ev_bp": -3.16,
+      "ev_base_shot_bp": -3.16,
+      "avg_net_roe_pct": -3.159,
+      "time_up_pct": 45.16,
+      "mfe_giveback_roe_pct": 10.01,
+      "cond_mfe_giveback_ratio_pct": 65.86,
+      "bootstrap_p05_usdt": -0.4722,
+      "max_drawdown_pct": 7.15,
+      "max_drawdown_usdt": 71.71,
+      "avg_hold_sec": 40.9,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "AGENT_CLOSE": 61,
+        "TIME_UP": 98,
+        "TRAIL_LOCK": 58
+      },
+      "action_counts": {
+        "HOLD": 8798,
+        "CLOSE": 61,
+        "RENEW_SHOT": 0,
+        "LOCK": 84,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 59,
+          "win_rate_pct": 33.9,
+          "net_pnl_usdt": -22.43,
+          "ev_usdt": -0.3801,
+          "ev_bp": -3.8,
+          "time_up_pct": 61.02,
+          "bootstrap_p05_usdt": -0.6114
+        },
+        "B": {
+          "rounds": 131,
+          "win_rate_pct": 48.09,
+          "net_pnl_usdt": -39.69,
+          "ev_usdt": -0.303,
+          "ev_bp": -3.03,
+          "time_up_pct": 38.17,
+          "bootstrap_p05_usdt": -0.507
+        },
+        "C": {
+          "rounds": 27,
+          "win_rate_pct": 48.15,
+          "net_pnl_usdt": -6.44,
+          "ev_usdt": -0.2384,
+          "ev_bp": -2.38,
+          "time_up_pct": 44.44,
+          "bootstrap_p05_usdt": -0.6727
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 35.0,
+          "net_pnl_usdt": -5.67,
+          "ev_usdt": -0.2836,
+          "ev_bp": -2.84,
+          "time_up_pct": 65.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 25,
+          "win_rate_pct": 40.0,
+          "net_pnl_usdt": -9.73,
+          "ev_usdt": -0.389,
+          "ev_bp": -3.89,
+          "time_up_pct": 56.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 21.43,
+          "net_pnl_usdt": -7.03,
+          "ev_usdt": -0.5022,
+          "ev_bp": -5.02,
+          "time_up_pct": 64.29
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.92,
+          "ev_usdt": -1.4579,
+          "ev_bp": -14.58,
+          "time_up_pct": 50.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.07,
+          "ev_usdt": -0.8137,
+          "ev_bp": -8.14,
+          "time_up_pct": 80.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 124,
+          "win_rate_pct": 50.81,
+          "net_pnl_usdt": -32.71,
+          "ev_usdt": -0.2638,
+          "ev_bp": -2.64,
+          "time_up_pct": 36.29
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 27,
+          "win_rate_pct": 48.15,
+          "net_pnl_usdt": -6.44,
+          "ev_usdt": -0.2384,
+          "ev_bp": -2.38,
+          "time_up_pct": 44.44
+        }
+      }
+    },
+    "B": {
+      "rounds": 205,
+      "wins": 82,
+      "losses": 123,
+      "win_rate_pct": 40.0,
+      "total_net_pnl_usdt": -85.54,
+      "total_fees_usdt": 82.49,
+      "ev_usdt": -0.4173,
+      "ev_bp": -3.53,
+      "ev_base_shot_bp": -4.17,
+      "avg_net_roe_pct": -4.519,
+      "time_up_pct": 0.0,
+      "mfe_giveback_roe_pct": 11.8,
+      "cond_mfe_giveback_ratio_pct": 88.03,
+      "bootstrap_p05_usdt": -0.6034,
+      "max_drawdown_pct": 9.65,
+      "max_drawdown_usdt": 97.63,
+      "avg_hold_sec": 42.0,
+      "avg_stacks": 1.18,
+      "end_reasons": {
+        "TRAIL_LOCK": 14,
+        "AGENT_CLOSE": 191
+      },
+      "action_counts": {
+        "HOLD": 8543,
+        "CLOSE": 191,
+        "RENEW_SHOT": 37,
+        "LOCK": 33,
+        "FLIP": 4
+      },
+      "by_group": {
+        "A": {
+          "rounds": 58,
+          "win_rate_pct": 32.76,
+          "net_pnl_usdt": -20.09,
+          "ev_usdt": -0.3463,
+          "ev_bp": -3.0,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.6156
+        },
+        "B": {
+          "rounds": 120,
+          "win_rate_pct": 38.33,
+          "net_pnl_usdt": -59.9,
+          "ev_usdt": -0.4991,
+          "ev_bp": -4.19,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.7835
+        },
+        "C": {
+          "rounds": 27,
+          "win_rate_pct": 62.96,
+          "net_pnl_usdt": -5.56,
+          "ev_usdt": -0.2058,
+          "ev_bp": -1.74,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -0.618
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 20,
+          "win_rate_pct": 35.0,
+          "net_pnl_usdt": -8.49,
+          "ev_usdt": -0.4244,
+          "ev_bp": -3.54,
+          "time_up_pct": 0.0
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 24,
+          "win_rate_pct": 33.33,
+          "net_pnl_usdt": -8.67,
+          "ev_usdt": -0.3614,
+          "ev_bp": -3.21,
+          "time_up_pct": 0.0
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 28.57,
+          "net_pnl_usdt": -2.93,
+          "ev_usdt": -0.209,
+          "ev_bp": -1.83,
+          "time_up_pct": 0.0
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -3.26,
+          "ev_usdt": -1.6284,
+          "ev_bp": -16.28,
+          "time_up_pct": 0.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.37,
+          "ev_usdt": -0.8747,
+          "ev_bp": -8.75,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 113,
+          "win_rate_pct": 40.71,
+          "net_pnl_usdt": -52.27,
+          "ev_usdt": -0.4625,
+          "ev_bp": -3.84,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 27,
+          "win_rate_pct": 62.96,
+          "net_pnl_usdt": -5.56,
+          "ev_usdt": -0.2058,
+          "ev_bp": -1.74,
+          "time_up_pct": 0.0
+        }
+      }
+    },
+    "C": {
+      "rounds": 217,
+      "wins": 71,
+      "losses": 146,
+      "win_rate_pct": 32.72,
+      "total_net_pnl_usdt": -79.98,
+      "total_fees_usdt": 89.88,
+      "ev_usdt": -0.3686,
+      "ev_bp": -3.01,
+      "ev_base_shot_bp": -3.69,
+      "avg_net_roe_pct": -4.111,
+      "time_up_pct": 31.34,
+      "mfe_giveback_roe_pct": 11.3,
+      "cond_mfe_giveback_ratio_pct": 88.43,
+      "bootstrap_p05_usdt": -0.5822,
+      "max_drawdown_pct": 8.2,
+      "max_drawdown_usdt": 82.13,
+      "avg_hold_sec": 43.7,
+      "avg_stacks": 1.23,
+      "end_reasons": {
+        "TIME_UP": 68,
+        "AGENT_CLOSE": 136,
+        "TRAIL_LOCK": 13
+      },
+      "action_counts": {
+        "HOLD": 9413,
+        "CLOSE": 136,
+        "RENEW_SHOT": 49,
+        "LOCK": 19,
+        "FLIP": 0
+      },
+      "by_group": {
+        "A": {
+          "rounds": 62,
+          "win_rate_pct": 30.65,
+          "net_pnl_usdt": -16.45,
+          "ev_usdt": -0.2653,
+          "ev_bp": -2.42,
+          "time_up_pct": 8.06,
+          "bootstrap_p05_usdt": -0.4835
+        },
+        "B": {
+          "rounds": 119,
+          "win_rate_pct": 31.93,
+          "net_pnl_usdt": -52.71,
+          "ev_usdt": -0.4429,
+          "ev_bp": -3.25,
+          "time_up_pct": 52.1,
+          "bootstrap_p05_usdt": -0.8233
+        },
+        "C": {
+          "rounds": 36,
+          "win_rate_pct": 38.89,
+          "net_pnl_usdt": -10.83,
+          "ev_usdt": -0.3008,
+          "ev_bp": -3.01,
+          "time_up_pct": 2.78,
+          "bootstrap_p05_usdt": -0.5451
+        }
+      },
+      "by_symbol": {
+        "BTC": {
+          "fee_group": "A",
+          "rounds": 22,
+          "win_rate_pct": 31.82,
+          "net_pnl_usdt": -4.63,
+          "ev_usdt": -0.2107,
+          "ev_bp": -1.85,
+          "time_up_pct": 9.09
+        },
+        "ETH": {
+          "fee_group": "A",
+          "rounds": 26,
+          "win_rate_pct": 26.92,
+          "net_pnl_usdt": -11.56,
+          "ev_usdt": -0.4447,
+          "ev_bp": -4.13,
+          "time_up_pct": 11.54
+        },
+        "SOL": {
+          "fee_group": "A",
+          "rounds": 14,
+          "win_rate_pct": 35.71,
+          "net_pnl_usdt": -0.25,
+          "ev_usdt": -0.018,
+          "ev_bp": -0.17,
+          "time_up_pct": 0.0
+        },
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 2,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.92,
+          "ev_usdt": -1.4579,
+          "ev_bp": -14.58,
+          "time_up_pct": 50.0
+        },
+        "HYPE": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -4.15,
+          "ev_usdt": -0.8309,
+          "ev_bp": -8.31,
+          "time_up_pct": 60.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 112,
+          "win_rate_pct": 33.93,
+          "net_pnl_usdt": -45.64,
+          "ev_usdt": -0.4075,
+          "ev_bp": -2.94,
+          "time_up_pct": 51.79
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 36,
+          "win_rate_pct": 38.89,
+          "net_pnl_usdt": -10.83,
+          "ev_usdt": -0.3008,
+          "ev_bp": -3.01,
+          "time_up_pct": 2.78
+        }
+      }
+    }
+  },
+  "oos_sqlite_abc": {
+    "A": {
+      "rounds": 7,
+      "wins": 2,
+      "losses": 5,
+      "win_rate_pct": 28.57,
+      "total_net_pnl_usdt": -5.7,
+      "total_fees_usdt": 2.53,
+      "ev_usdt": -0.8141,
+      "ev_bp": -8.14,
+      "ev_base_shot_bp": -8.14,
+      "avg_net_roe_pct": -8.141,
+      "time_up_pct": 71.43,
+      "mfe_giveback_roe_pct": 10.02,
+      "cond_mfe_giveback_ratio_pct": 39.7,
+      "bootstrap_p05_usdt": -1.4365,
+      "max_drawdown_pct": 0.57,
+      "max_drawdown_usdt": 5.7,
+      "avg_hold_sec": 53.7,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "TIME_UP": 5,
+        "AGENT_CLOSE": 2
+      },
+      "action_counts": {
+        "HOLD": 376,
+        "CLOSE": 2,
+        "RENEW_SHOT": 0,
+        "LOCK": 0,
+        "FLIP": 0
+      },
+      "by_group": {
+        "B": {
+          "rounds": 6,
+          "win_rate_pct": 33.33,
+          "net_pnl_usdt": -3.45,
+          "ev_usdt": -0.5754,
+          "ev_bp": -5.75,
+          "time_up_pct": 83.33,
+          "bootstrap_p05_usdt": -1.1784
+        },
+        "C": {
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.25,
+          "ev_usdt": -2.2463,
+          "ev_bp": -22.46,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": 0.0
+        }
+      },
+      "by_symbol": {
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.16,
+          "ev_usdt": -2.1599,
+          "ev_bp": -21.6,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 40.0,
+          "net_pnl_usdt": -1.29,
+          "ev_usdt": -0.2585,
+          "ev_bp": -2.59,
+          "time_up_pct": 100.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.25,
+          "ev_usdt": -2.2463,
+          "ev_bp": -22.46,
+          "time_up_pct": 0.0
+        }
+      }
+    },
+    "B": {
+      "rounds": 7,
+      "wins": 1,
+      "losses": 6,
+      "win_rate_pct": 14.29,
+      "total_net_pnl_usdt": -6.56,
+      "total_fees_usdt": 2.53,
+      "ev_usdt": -0.9371,
+      "ev_bp": -9.37,
+      "ev_base_shot_bp": -9.37,
+      "avg_net_roe_pct": -9.371,
+      "time_up_pct": 0.0,
+      "mfe_giveback_roe_pct": 9.38,
+      "cond_mfe_giveback_ratio_pct": 0.0,
+      "bootstrap_p05_usdt": -1.3369,
+      "max_drawdown_pct": 0.66,
+      "max_drawdown_usdt": 6.56,
+      "avg_hold_sec": 25.6,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "AGENT_CLOSE": 7
+      },
+      "action_counts": {
+        "HOLD": 179,
+        "CLOSE": 7,
+        "RENEW_SHOT": 0,
+        "LOCK": 0,
+        "FLIP": 0
+      },
+      "by_group": {
+        "B": {
+          "rounds": 6,
+          "win_rate_pct": 16.67,
+          "net_pnl_usdt": -5.07,
+          "ev_usdt": -0.8449,
+          "ev_bp": -8.45,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": -1.3138
+        },
+        "C": {
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -1.49,
+          "ev_usdt": -1.4905,
+          "ev_bp": -14.9,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": 0.0
+        }
+      },
+      "by_symbol": {
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.16,
+          "ev_usdt": -2.1599,
+          "ev_bp": -21.6,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 20.0,
+          "net_pnl_usdt": -2.91,
+          "ev_usdt": -0.5819,
+          "ev_bp": -5.82,
+          "time_up_pct": 0.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -1.49,
+          "ev_usdt": -1.4905,
+          "ev_bp": -14.9,
+          "time_up_pct": 0.0
+        }
+      }
+    },
+    "C": {
+      "rounds": 7,
+      "wins": 2,
+      "losses": 5,
+      "win_rate_pct": 28.57,
+      "total_net_pnl_usdt": -4.35,
+      "total_fees_usdt": 2.53,
+      "ev_usdt": -0.6211,
+      "ev_bp": -6.21,
+      "ev_base_shot_bp": -6.21,
+      "avg_net_roe_pct": -6.211,
+      "time_up_pct": 28.57,
+      "mfe_giveback_roe_pct": 8.09,
+      "cond_mfe_giveback_ratio_pct": 44.37,
+      "bootstrap_p05_usdt": -1.1588,
+      "max_drawdown_pct": 0.43,
+      "max_drawdown_usdt": 4.35,
+      "avg_hold_sec": 34.3,
+      "avg_stacks": 1.0,
+      "end_reasons": {
+        "AGENT_CLOSE": 4,
+        "TIME_UP": 2,
+        "TRAIL_LOCK": 1
+      },
+      "action_counts": {
+        "HOLD": 239,
+        "CLOSE": 4,
+        "RENEW_SHOT": 0,
+        "LOCK": 1,
+        "FLIP": 0
+      },
+      "by_group": {
+        "B": {
+          "rounds": 6,
+          "win_rate_pct": 33.33,
+          "net_pnl_usdt": -3.61,
+          "ev_usdt": -0.6022,
+          "ev_bp": -6.02,
+          "time_up_pct": 33.33,
+          "bootstrap_p05_usdt": -1.2314
+        },
+        "C": {
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -0.73,
+          "ev_usdt": -0.7346,
+          "ev_bp": -7.35,
+          "time_up_pct": 0.0,
+          "bootstrap_p05_usdt": 0.0
+        }
+      },
+      "by_symbol": {
+        "SUI": {
+          "fee_group": "B",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -2.16,
+          "ev_usdt": -2.1599,
+          "ev_bp": -21.6,
+          "time_up_pct": 0.0
+        },
+        "ZEC": {
+          "fee_group": "B",
+          "rounds": 5,
+          "win_rate_pct": 40.0,
+          "net_pnl_usdt": -1.45,
+          "ev_usdt": -0.2907,
+          "ev_bp": -2.91,
+          "time_up_pct": 40.0
+        },
+        "MSTR": {
+          "fee_group": "C",
+          "rounds": 1,
+          "win_rate_pct": 0.0,
+          "net_pnl_usdt": -0.73,
+          "ev_usdt": -0.7346,
+          "ev_bp": -7.35,
+          "time_up_pct": 0.0
+        }
+      }
+    }
+  }
+}
