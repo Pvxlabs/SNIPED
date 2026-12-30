@@ -6,7 +6,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use parking_lot::Mutex;
@@ -144,10 +146,162 @@ pub struct TradeRowInsert {
     pub created_at: String,
 }
 
+enum TradeWriteCmd {
+    Insert {
+        row: Box<TradeRowInsert>,
+        ack: Option<mpsc::SyncSender<Result<i64, String>>>,
+    },
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+struct LiveDbShared {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+    writer_tx: Mutex<Option<Sender<TradeWriteCmd>>>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for LiveDbShared {
+    fn drop(&mut self) {
+        let tx = self.writer_tx.get_mut().take();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(TradeWriteCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+            let _ = tx.send(TradeWriteCmd::Shutdown);
+        }
+        if let Some(handle) = self.writer_handle.get_mut().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveTradeDB {
-    path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
+    inner: Arc<LiveDbShared>,
+}
+
+fn insert_trade_row(conn: &Connection, r: &TradeRowInsert) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO trades (
+            source, actor, track, symbol, round_id, round_number, fee_group, side,
+            entry_ts, entry_ts_iso, exit_ts, exit_ts_iso,
+            entry_price, exit_price, entry_bid, entry_ask, exit_bid, exit_ask,
+            bbo_spread_bps, exit_spread_bps, fee_bps, fee_usdt,
+            gross_pnl_usdt, gross_roe_pct, net_pnl_usdt, net_roe_pct,
+            hold_seconds, close_reason, exit_reason, trail_armed,
+            stacks, max_stacks, initial_margin, base_leverage, effective_leverage,
+            taker_fee_rate, mae_roe_pct, peak_roe_pct,
+            z_meso_blend, z_edge_60m, z_edge_180m, p_liq50_1h_dir, p_tox_dir,
+            atr15_bps, ridge_v_usdt, policy_version,
+            features_json, logits_json, exit_features_json, events_json, created_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25, ?26,
+            ?27, ?28, ?29, ?30,
+            ?31, ?32, ?33, ?34, ?35,
+            ?36, ?37, ?38,
+            ?39, ?40, ?41, ?42, ?43,
+            ?44, ?45, ?46,
+            ?47, ?48, ?49, ?50, ?51
+        )",
+        params![
+            r.source,
+            r.actor,
+            r.track,
+            r.symbol,
+            r.round_id,
+            r.round_number,
+            r.fee_group,
+            r.side,
+            r.entry_ts,
+            r.entry_ts_iso,
+            r.exit_ts,
+            r.exit_ts_iso,
+            r.entry_price,
+            r.exit_price,
+            r.entry_bid,
+            r.entry_ask,
+            r.exit_bid,
+            r.exit_ask,
+            r.bbo_spread_bps,
+            r.exit_spread_bps,
+            r.fee_bps,
+            r.fee_usdt,
+            r.gross_pnl_usdt,
+            r.gross_roe_pct,
+            r.net_pnl_usdt,
+            r.net_roe_pct,
+            r.hold_seconds,
+            r.close_reason,
+            r.exit_reason,
+            r.trail_armed,
+            r.stacks,
+            r.max_stacks,
+            r.initial_margin,
+            r.base_leverage,
+            r.effective_leverage,
+            r.taker_fee_rate,
+            r.mae_roe_pct,
+            r.peak_roe_pct,
+            r.z_meso_blend,
+            r.z_edge_60m,
+            r.z_edge_180m,
+            r.p_liq50_1h_dir,
+            r.p_tox_dir,
+            r.atr15_bps,
+            r.ridge_v_usdt,
+            r.policy_version,
+            r.features_json,
+            r.logits_json,
+            r.exit_features_json,
+            r.events_json,
+            r.created_at,
+        ],
+    )
+    .map_err(|e| format!("SQLite insert error: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn trade_writer_loop(conn: Connection, rx: Receiver<TradeWriteCmd>) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            TradeWriteCmd::Insert { row, ack } => {
+                let res = insert_trade_row(&conn, &row);
+                if let Some(ack_tx) = ack {
+                    let _ = ack_tx.send(res);
+                } else {
+                    match res {
+                        Ok(row_id) => tracing::info!(
+                            "[{} DB] SETTLED id={row_id} track={} side={} reason={} net={:+.4}U ({:+.2}%) fee={:.4}U hold={:.1}s stacks={}",
+                            row.actor,
+                            row.track,
+                            row.side,
+                            row.exit_reason,
+                            row.net_pnl_usdt,
+                            row.net_roe_pct,
+                            row.fee_usdt,
+                            row.hold_seconds,
+                            row.max_stacks.max(1),
+                        ),
+                        Err(err) => tracing::error!(
+                            "[{} DB] insert error: {err}",
+                            row.actor
+                        ),
+                    }
+                }
+            }
+            TradeWriteCmd::Flush(ack) => {
+                let _ = ack.send(());
+            }
+            TradeWriteCmd::Shutdown => break,
+        }
+    }
 }
 
 impl LiveTradeDB {
@@ -165,112 +319,95 @@ impl LiveTradeDB {
         .map_err(|e| format!("SQLite PRAGMA error: {e}"))?;
         conn.execute_batch(LIVE_TRADES_SCHEMA)
             .map_err(|e| format!("SQLite schema error: {e}"))?;
+
+        // Dedicated writer connection/thread: frame callbacks only enqueue in memory;
+        // SQLite disk IO never runs on the Tokio worker threads.
+        let writer_conn =
+            Connection::open(path).map_err(|e| format!("SQLite writer open error: {e}"))?;
+        writer_conn
+            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;")
+            .map_err(|e| format!("SQLite writer PRAGMA error: {e}"))?;
+        let (tx, rx) = mpsc::channel::<TradeWriteCmd>();
+        let writer_handle = thread::Builder::new()
+            .name("sniped-ledger-writer".to_string())
+            .spawn(move || trade_writer_loop(writer_conn, rx))
+            .map_err(|e| format!("SQLite writer thread spawn error: {e}"))?;
+
         Ok(Self {
-            path: path.to_path_buf(),
-            conn: Arc::new(Mutex::new(conn)),
+            inner: Arc::new(LiveDbShared {
+                path: path.to_path_buf(),
+                conn: Mutex::new(conn),
+                writer_tx: Mutex::new(Some(tx)),
+                writer_handle: Mutex::new(Some(writer_handle)),
+            }),
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     pub fn journal_mode(&self) -> String {
-        let guard = self.conn.lock();
+        let guard = self.inner.conn.lock();
         guard
             .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
             .unwrap_or_default()
     }
 
+    /// Non-blocking enqueue used by hot frame callbacks. Returns immediately after handing
+    /// the fully-built row to the dedicated SQLite writer thread.
+    pub fn enqueue_trade(&self, r: &TradeRowInsert) -> Result<(), String> {
+        let tx = self
+            .inner
+            .writer_tx
+            .lock()
+            .clone()
+            .ok_or_else(|| "SQLite writer channel closed".to_string())?;
+        tx.send(TradeWriteCmd::Insert {
+            row: Box::new(r.clone()),
+            ack: None,
+        })
+        .map_err(|_| "SQLite writer thread unavailable".to_string())
+    }
+
+    /// Wait until every previously enqueued write has been applied by the writer thread.
+    pub fn flush(&self) -> Result<(), String> {
+        let tx = self
+            .inner
+            .writer_tx
+            .lock()
+            .clone()
+            .ok_or_else(|| "SQLite writer channel closed".to_string())?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(TradeWriteCmd::Flush(ack_tx))
+            .map_err(|_| "SQLite writer thread unavailable".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "SQLite writer thread terminated".to_string())
+    }
+
+    /// Synchronous ordered insert (kept for boot/tests); still serialized on the writer thread.
     pub fn insert_trade(&self, r: &TradeRowInsert) -> Result<i64, String> {
-        let guard = self.conn.lock();
-        guard
-            .execute(
-                "INSERT INTO trades (
-                    source, actor, track, symbol, round_id, round_number, fee_group, side,
-                    entry_ts, entry_ts_iso, exit_ts, exit_ts_iso,
-                    entry_price, exit_price, entry_bid, entry_ask, exit_bid, exit_ask,
-                    bbo_spread_bps, exit_spread_bps, fee_bps, fee_usdt,
-                    gross_pnl_usdt, gross_roe_pct, net_pnl_usdt, net_roe_pct,
-                    hold_seconds, close_reason, exit_reason, trail_armed,
-                    stacks, max_stacks, initial_margin, base_leverage, effective_leverage,
-                    taker_fee_rate, mae_roe_pct, peak_roe_pct,
-                    z_meso_blend, z_edge_60m, z_edge_180m, p_liq50_1h_dir, p_tox_dir,
-                    atr15_bps, ridge_v_usdt, policy_version,
-                    features_json, logits_json, exit_features_json, events_json, created_at
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20, ?21, ?22,
-                    ?23, ?24, ?25, ?26,
-                    ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34, ?35,
-                    ?36, ?37, ?38,
-                    ?39, ?40, ?41, ?42, ?43,
-                    ?44, ?45, ?46,
-                    ?47, ?48, ?49, ?50, ?51
-                )",
-                params![
-                    r.source,
-                    r.actor,
-                    r.track,
-                    r.symbol,
-                    r.round_id,
-                    r.round_number,
-                    r.fee_group,
-                    r.side,
-                    r.entry_ts,
-                    r.entry_ts_iso,
-                    r.exit_ts,
-                    r.exit_ts_iso,
-                    r.entry_price,
-                    r.exit_price,
-                    r.entry_bid,
-                    r.entry_ask,
-                    r.exit_bid,
-                    r.exit_ask,
-                    r.bbo_spread_bps,
-                    r.exit_spread_bps,
-                    r.fee_bps,
-                    r.fee_usdt,
-                    r.gross_pnl_usdt,
-                    r.gross_roe_pct,
-                    r.net_pnl_usdt,
-                    r.net_roe_pct,
-                    r.hold_seconds,
-                    r.close_reason,
-                    r.exit_reason,
-                    r.trail_armed,
-                    r.stacks,
-                    r.max_stacks,
-                    r.initial_margin,
-                    r.base_leverage,
-                    r.effective_leverage,
-                    r.taker_fee_rate,
-                    r.mae_roe_pct,
-                    r.peak_roe_pct,
-                    r.z_meso_blend,
-                    r.z_edge_60m,
-                    r.z_edge_180m,
-                    r.p_liq50_1h_dir,
-                    r.p_tox_dir,
-                    r.atr15_bps,
-                    r.ridge_v_usdt,
-                    r.policy_version,
-                    r.features_json,
-                    r.logits_json,
-                    r.exit_features_json,
-                    r.events_json,
-                    r.created_at,
-                ],
-            )
-            .map_err(|e| format!("SQLite insert error: {e}"))?;
-        Ok(guard.last_insert_rowid())
+        let tx = self
+            .inner
+            .writer_tx
+            .lock()
+            .clone()
+            .ok_or_else(|| "SQLite writer channel closed".to_string())?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(TradeWriteCmd::Insert {
+            row: Box::new(r.clone()),
+            ack: Some(ack_tx),
+        })
+        .map_err(|_| "SQLite writer thread unavailable".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "SQLite writer thread terminated".to_string())?
     }
 
     pub fn count_trades(&self) -> u64 {
-        let guard = self.conn.lock();
+        let _ = self.flush();
+        let guard = self.inner.conn.lock();
         guard
             .query_row("SELECT COUNT(*) FROM trades", [], |row| row.get::<_, i64>(0))
             .unwrap_or(0)
@@ -278,7 +415,8 @@ impl LiveTradeDB {
     }
 
     pub fn summary_by_track(&self) -> serde_json::Map<String, Value> {
-        let guard = self.conn.lock();
+        let _ = self.flush();
+        let guard = self.inner.conn.lock();
         let mut out = serde_json::Map::new();
         for trk in [TRACK_ARM5_HIGH_RR, TRACK_ARM2_HARD_MODE2] {
             let mut n = 0u64;
@@ -881,19 +1019,158 @@ impl LiveTradeRecorderV2 {
             created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
         };
 
-        match self.db.insert_trade(&row) {
-            Ok(row_id) => {
-                tracing::info!(
-                    "[{} DB] SETTLED id={row_id} track={} side={} reason={exit_reason} net={net_pnl:+.4}U ({net_roe:+.2}%) fee={fee_usdt:.4}U hold={hold_seconds:.1}s stacks={}",
-                    strategy.actor_name,
-                    strategy.track.as_str(),
-                    pos.side,
-                    row.max_stacks
-                );
-            }
-            Err(err) => {
-                tracing::error!("[{} DB] insert error: {err}", strategy.actor_name);
-            }
+        if let Err(err) = self.db.enqueue_trade(&row) {
+            tracing::error!("[{} DB] enqueue error: {err}", strategy.actor_name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sample_row(prefix: &str, i: usize) -> TradeRowInsert {
+        TradeRowInsert {
+            source: "sniped_arena_mesomicro_v2".to_string(),
+            actor: format!("MESOMICRO-V2-{prefix}"),
+            track: TRACK_ARM5_HIGH_RR.to_string(),
+            symbol: format!("{prefix}-USDT"),
+            round_id: format!("{prefix}-round-{i}"),
+            round_number: Some(i as i64),
+            fee_group: "C".to_string(),
+            side: if i.is_multiple_of(2) { "LONG" } else { "SHORT" }.to_string(),
+            entry_ts: 1_898_571_600.0 + i as f64,
+            entry_ts_iso: "2026-12-30T05:00:00Z".to_string(),
+            exit_ts: 1_898_571_660.0 + i as f64,
+            exit_ts_iso: "2026-12-30T05:01:00Z".to_string(),
+            entry_price: 140.0 + i as f64 * 0.01,
+            exit_price: 140.5 + i as f64 * 0.01,
+            entry_bid: Some(139.99),
+            entry_ask: Some(140.01),
+            exit_bid: Some(140.49),
+            exit_ask: Some(140.51),
+            bbo_spread_bps: Some(0.12),
+            exit_spread_bps: Some(0.12),
+            fee_bps: 3.0,
+            fee_usdt: 0.065,
+            gross_pnl_usdt: 0.5,
+            gross_roe_pct: 5.0,
+            net_pnl_usdt: 0.435,
+            net_roe_pct: 4.35,
+            hold_seconds: 60.0,
+            close_reason: "CLOSE".to_string(),
+            exit_reason: "ARM5_TRAIL_STOP".to_string(),
+            trail_armed: 1,
+            stacks: 1,
+            max_stacks: 1,
+            initial_margin: 10.0,
+            base_leverage: 100,
+            effective_leverage: 100,
+            taker_fee_rate: 0.000065,
+            mae_roe_pct: -1.0,
+            peak_roe_pct: 6.0,
+            z_meso_blend: Some(0.1),
+            z_edge_60m: Some(0.1),
+            z_edge_180m: Some(0.2),
+            p_liq50_1h_dir: Some(0.05),
+            p_tox_dir: Some(0.04),
+            atr15_bps: Some(20.0),
+            ridge_v_usdt: Some(0.2),
+            policy_version: 4,
+            features_json: "{}".to_string(),
+            logits_json: "{}".to_string(),
+            exit_features_json: "{}".to_string(),
+            events_json: "{}".to_string(),
+            created_at: "2026-12-30T05:01:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn enqueue_is_nonblocking_and_flushes_in_order() {
+        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("live_trades.sqlite");
+        let db = LiveTradeDB::open(&path).expect("open db");
+
+        // Hold the read connection lock: enqueue must not touch it (no lock-across-IO).
+        let guard = db.inner.conn.lock();
+        let t0 = Instant::now();
+        for i in 0..64 {
+            db.enqueue_trade(&sample_row("BTC", i)).unwrap();
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "enqueue must return immediately without SQLite IO"
+        );
+        drop(guard);
+        db.flush().expect("flush queued writes");
+
+        assert_eq!(db.count_trades(), 64);
+        let summary = db.summary_by_track();
+        assert_eq!(summary[TRACK_ARM5_HIGH_RR]["trades"], 64);
+        assert_eq!(db.journal_mode().to_ascii_lowercase(), "wal");
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_are_serialized_through_writer_thread() {
+        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("live_trades.sqlite");
+        let db = Arc::new(LiveTradeDB::open(&path).expect("open db"));
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let db = db.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..25 {
+                    db.enqueue_trade(&sample_row(&format!("S{t}"), i)).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread join");
+        }
+        assert_eq!(db.count_trades(), 100);
+
+        let sync_id = db.insert_trade(&sample_row("SYNC", 0)).expect("sync insert");
+        assert!(sync_id > 0);
+        assert_eq!(db.count_trades(), 101);
+
+        // Schema column count/names must remain identical to the v2/v3/v4 contract.
+        {
+            let conn = db.inner.conn.lock();
+            let mut stmt = conn.prepare("PRAGMA table_info(trades)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert_eq!(cols.len(), 52);
+            assert_eq!(cols[0], "id");
+            assert_eq!(cols[1], "source");
+            assert_eq!(cols[51], "created_at");
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_flushes_pending_queue_durably() {
+        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("live_trades.sqlite");
+        {
+            let db = LiveTradeDB::open(&path).expect("open db");
+            for i in 0..16 {
+                db.enqueue_trade(&sample_row("ETH", i)).unwrap();
+            }
+            // Intentionally no explicit flush: Drop must drain the queue.
+        }
+        let reopened = LiveTradeDB::open(&path).expect("reopen db");
+        assert_eq!(reopened.count_trades(), 16);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

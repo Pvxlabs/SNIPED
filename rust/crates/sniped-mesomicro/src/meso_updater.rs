@@ -306,6 +306,19 @@ impl CausalMeso5mUpdater {
         }
     }
 
+    async fn save_tail_offloaded(self: &Arc<Self>, sym: &str, cur: &Raw1mCandles) {
+        let updater = self.clone();
+        let sym_owned = sym.to_string();
+        let cur_owned = cur.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            updater.save_tail_atomic(&sym_owned, &cur_owned);
+        })
+        .await
+        {
+            tracing::warn!("[MESOMICRO-V2 MESO][{sym}] tail save blocking task join error: {err}");
+        }
+    }
+
     pub fn compute_latest_packet(
         &self,
         sym: &str,
@@ -600,48 +613,57 @@ impl CausalMeso5mUpdater {
         let cutoff_1m_close_ms = cur_ms.div_euclid(ONE_MIN_MS) * ONE_MIN_MS;
         let cutoff_5m_close_ms = cur_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
 
-        let seed_archive = if self.seed_npz_path.is_file() {
-            NpzArchive::load(&self.seed_npz_path).ok()
-        } else {
-            None
-        };
+        let updater_for_seed = self.clone();
+        let syms_for_seed = target_base_syms.to_vec();
+        let mut base_merged: HashMap<String, Raw1mCandles> =
+            tokio::task::spawn_blocking(move || {
+                let seed_archive = if updater_for_seed.seed_npz_path.is_file() {
+                    NpzArchive::load(&updater_for_seed.seed_npz_path).ok()
+                } else {
+                    None
+                };
 
-        let mut base_merged: HashMap<String, Raw1mCandles> = HashMap::new();
-        for sym in target_base_syms {
-            if !self.bundle.universe_meta_72.contains_key(sym) {
-                continue;
-            }
-            let seed_chunk = seed_archive
-                .as_ref()
-                .and_then(|z| read_raw_1m_from_npz(z, Some(sym)));
-            let seed_max = seed_chunk
-                .as_ref()
-                .and_then(|c| c.open_time_ms.last().copied())
-                .unwrap_or(TS_VAL_END_MS);
-            self.seed_max_open_by_sym
-                .lock()
-                .insert(sym.clone(), seed_max);
+                let mut base_merged: HashMap<String, Raw1mCandles> = HashMap::new();
+                for sym in &syms_for_seed {
+                    if !updater_for_seed.bundle.universe_meta_72.contains_key(sym) {
+                        continue;
+                    }
+                    let seed_chunk = seed_archive
+                        .as_ref()
+                        .and_then(|z| read_raw_1m_from_npz(z, Some(sym)));
+                    let seed_max = seed_chunk
+                        .as_ref()
+                        .and_then(|c| c.open_time_ms.last().copied())
+                        .unwrap_or(TS_VAL_END_MS);
+                    updater_for_seed
+                        .seed_max_open_by_sym
+                        .lock()
+                        .insert(sym.clone(), seed_max);
 
-            let tail_path = self.tail_dir.join(format!("{sym}.npz"));
-            let tail_chunk = if tail_path.is_file() {
-                NpzArchive::load(&tail_path)
-                    .ok()
-                    .and_then(|tz| read_raw_1m_from_npz(&tz, None))
-            } else {
-                None
-            };
+                    let tail_path = updater_for_seed.tail_dir.join(format!("{sym}.npz"));
+                    let tail_chunk = if tail_path.is_file() {
+                        NpzArchive::load(&tail_path)
+                            .ok()
+                            .and_then(|tz| read_raw_1m_from_npz(&tz, None))
+                    } else {
+                        None
+                    };
 
-            let mut refs = Vec::new();
-            if let Some(sc) = &seed_chunk {
-                refs.push(sc);
-            }
-            if let Some(tc) = &tail_chunk {
-                refs.push(tc);
-            }
-            let merged = merge_clean_1m(&refs, cutoff_1m_close_ms);
-            base_merged.insert(sym.clone(), merged);
-        }
-        drop(seed_archive);
+                    let mut refs = Vec::new();
+                    if let Some(sc) = &seed_chunk {
+                        refs.push(sc);
+                    }
+                    if let Some(tc) = &tail_chunk {
+                        refs.push(tc);
+                    }
+                    let merged = merge_clean_1m(&refs, cutoff_1m_close_ms);
+                    base_merged.insert(sym.clone(), merged);
+                }
+                drop(seed_archive);
+                base_merged
+            })
+            .await
+            .unwrap_or_default();
 
         if fetch_network {
             let sem = Arc::new(Semaphore::new(6));
@@ -686,7 +708,7 @@ impl CausalMeso5mUpdater {
             };
             trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
             if fetch_network {
-                self.save_tail_atomic(sym, &cur);
+                self.save_tail_offloaded(sym, &cur).await;
             }
             if let Some(pkt) = self.compute_latest_packet(sym, &cur, cutoff_5m_close_ms) {
                 out.insert(sym.clone(), pkt);
@@ -754,7 +776,7 @@ impl CausalMeso5mUpdater {
                 cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
             }
             trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
-            self.save_tail_atomic(&sym, &cur);
+            self.save_tail_offloaded(&sym, &cur).await;
             if let Some(pkt) = self.compute_latest_packet(&sym, &cur, cutoff_5m_close_ms) {
                 out.insert(sym.clone(), pkt);
             }

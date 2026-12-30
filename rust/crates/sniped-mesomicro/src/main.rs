@@ -9,7 +9,7 @@ use sniped_mesomicro::ledger::LiveTradeDB;
 use sniped_mesomicro::meso_updater::CausalMeso5mUpdater;
 use sniped_mesomicro::models::load_shadow_bundle;
 use sniped_mesomicro::runtime::{
-    build_symbol_ws_url, read_proc_rss_mb, resolve_player_credentials, utc_now_iso,
+    build_symbol_ws_url, read_proc_rss_mb_async, resolve_player_credentials, utc_now_iso,
     MesoMicroV2PlayerRuntime, SymbolArenaSession,
 };
 use sniped_mesomicro::strategy::{
@@ -152,22 +152,46 @@ async fn main() {
 async fn run_main() -> Result<(), String> {
     let args = parse_cli_args()?;
     let symbols = parse_symbols_arg(&args.symbols)?;
-    let (api_key, base_ws_url) =
-        resolve_player_credentials(&args.env_file, args.ws_url.as_deref(), args.dry_run)?;
 
-    let bundle = Arc::new(load_shadow_bundle(
-        &args.models_npz,
-        Some(&args.manifest_json),
-        args.universe_json.as_deref(),
-    )?);
+    let env_file = args.env_file.clone();
+    let ws_url_override = args.ws_url.clone();
+    let dry_run = args.dry_run;
+    let (api_key, base_ws_url) = tokio::task::spawn_blocking(move || {
+        resolve_player_credentials(&env_file, ws_url_override.as_deref(), dry_run)
+    })
+    .await
+    .map_err(|e| format!("credentials blocking task join error: {e}"))??;
+
+    let models_npz = args.models_npz.clone();
+    let manifest_json = args.manifest_json.clone();
+    let universe_json = args.universe_json.clone();
+    let bundle = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            load_shadow_bundle(
+                &models_npz,
+                Some(&manifest_json),
+                universe_json.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("bundle load blocking task join error: {e}"))??,
+    );
     let meso_store = MesoStateStore::new();
-    let meso_updater = Arc::new(CausalMeso5mUpdater::new(
-        bundle.clone(),
-        args.seed_1m_npz.clone(),
-        args.tail_dir.clone(),
-    )?);
+    let seed_1m_npz = args.seed_1m_npz.clone();
+    let tail_dir = args.tail_dir.clone();
+    let bundle_for_updater = bundle.clone();
+    let meso_updater = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            CausalMeso5mUpdater::new(bundle_for_updater, seed_1m_npz, tail_dir)
+        })
+        .await
+        .map_err(|e| format!("meso updater init blocking task join error: {e}"))??,
+    );
     let group_a_coord = GroupAConcurrencyCoordinator::default();
-    let db = LiveTradeDB::open(&args.db_path)?;
+    let db_path = args.db_path.clone();
+    let db = tokio::task::spawn_blocking(move || LiveTradeDB::open(&db_path))
+        .await
+        .map_err(|e| format!("ledger open blocking task join error: {e}"))??;
 
     let mono_origin = Instant::now();
     let active_hud_viewers = Arc::new(AtomicUsize::new(0));
@@ -208,7 +232,11 @@ async fn run_main() -> Result<(), String> {
         mono_origin,
     )?);
 
-    let (rss_mb, _) = read_proc_rss_mb();
+    let (rss_mb, _) = read_proc_rss_mb_async().await;
+    let db_for_boot = runtime.db.clone();
+    let db_rows = tokio::task::spawn_blocking(move || db_for_boot.count_trades())
+        .await
+        .unwrap_or(0);
     let auth_mode = if args.dry_run {
         "dry_run_placeholder"
     } else {
@@ -223,7 +251,7 @@ async fn run_main() -> Result<(), String> {
         shards.len(),
         CLIENT_POLICY_VERSION,
         args.db_path.display(),
-        runtime.db.count_trades(),
+        db_rows,
     );
 
     if args.dry_run {
@@ -236,17 +264,21 @@ async fn run_main() -> Result<(), String> {
             runtime
                 .meso_store
                 .update_many(pkts, total_ms, compute_ms, utc_now_iso());
-            let (rss_now, peak_now) = read_proc_rss_mb();
+            let (rss_now, peak_now) = read_proc_rss_mb_async().await;
             println!(
                 "[DRY-RUN MESO] offline seed packets={pkts_n}/{} total_ms={total_ms:.2} compute_only_ms={compute_ms:.2} rss={rss_now:.2}MB peak_rss={peak_now:.2}MB",
                 runtime.target_base_syms.len()
             );
         }
-        let (rss_final, _) = read_proc_rss_mb();
+        let (rss_final, _) = read_proc_rss_mb_async().await;
+        let db_for_mode = runtime.db.clone();
+        let journal_mode = tokio::task::spawn_blocking(move || db_for_mode.journal_mode())
+            .await
+            .unwrap_or_default();
         println!(
             "[DRY-RUN] OK: {} isolated lite sessions prepared; SQLite WAL ({}) ready; zero network connections opened; rss={rss_final:.2}MB.",
             runtime.sessions.len(),
-            runtime.db.journal_mode(),
+            journal_mode,
         );
         return Ok(());
     }

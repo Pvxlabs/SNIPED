@@ -77,6 +77,13 @@ pub fn read_proc_rss_mb() -> (f64, f64) {
     )
 }
 
+/// Async wrapper so `/proc/self/status` file IO never blocks a Tokio worker thread.
+pub async fn read_proc_rss_mb_async() -> (f64, f64) {
+    tokio::task::spawn_blocking(read_proc_rss_mb)
+        .await
+        .unwrap_or((0.0, 0.0))
+}
+
 pub fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(content) = fs::read_to_string(path) else {
@@ -1147,6 +1154,15 @@ impl MesoMicroV2PlayerRuntime {
         Ok(snap)
     }
 
+    /// Run the full heartbeat snapshot + `/proc` RSS read + SQLite read + atomic JSON write
+    /// on Tokio's blocking pool, keeping the 15s cadence off the WS worker threads.
+    pub async fn write_heartbeat_atomic_async(self: &Arc<Self>) -> Result<Value, String> {
+        let rt = self.clone();
+        tokio::task::spawn_blocking(move || rt.write_heartbeat_atomic())
+            .await
+            .map_err(|e| format!("heartbeat blocking task join error: {e}"))?
+    }
+
     async fn meso_5m_loop(&self) {
         let mut last_target_5m_ms = now_epoch_ms().div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
         while !self.stop_flag.load(Ordering::Relaxed) {
@@ -1180,7 +1196,7 @@ impl MesoMicroV2PlayerRuntime {
                 .update_many(updated, total_ms, compute_ms, utc_now_iso());
             last_target_5m_ms = cur_5m_boundary;
 
-            let (rss_mb, _) = read_proc_rss_mb();
+            let (rss_mb, _) = read_proc_rss_mb_async().await;
             let caught_n = self
                 .target_base_syms
                 .iter()
@@ -1204,9 +1220,9 @@ impl MesoMicroV2PlayerRuntime {
         }
     }
 
-    async fn heartbeat_loop(&self) {
+    async fn heartbeat_loop(self: &Arc<Self>) {
         while !self.stop_flag.load(Ordering::Relaxed) {
-            if let Ok(snap) = self.write_heartbeat_atomic() {
+            if let Ok(snap) = self.write_heartbeat_atomic_async().await {
                 let h = &snap["health"];
                 tracing::info!(
                     "[MESOMICRO-V2 HB] up={}s rss={}MB (peak={}MB) ws={}/{} bbo={}/{} meso={}/{} meso_compute={}ms micro72_sum={}us grpA={}/{} trades={}",
@@ -1265,12 +1281,12 @@ impl MesoMicroV2PlayerRuntime {
             warmup_compute_ms,
             utc_now_iso(),
         );
-        let (rss_mb, _) = read_proc_rss_mb();
+        let (rss_mb, _) = read_proc_rss_mb_async().await;
         tracing::info!(
             "[MESOMICRO-V2 MESO] Initial warmup ready: {pkts_n}/{} symbols in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, latest={latest_bar}, RSS={rss_mb:.1}MB)",
             self.target_base_syms.len()
         );
-        let _ = self.write_heartbeat_atomic();
+        let _ = self.write_heartbeat_atomic_async().await;
 
         let rt_for_sig = self.clone();
         tokio::spawn(async move {
@@ -1333,7 +1349,7 @@ impl MesoMicroV2PlayerRuntime {
         for h in handles {
             let _ = h.await;
         }
-        let _ = self.write_heartbeat_atomic();
+        let _ = self.write_heartbeat_atomic_async().await;
         Ok(())
     }
 }
