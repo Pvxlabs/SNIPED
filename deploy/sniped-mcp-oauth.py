@@ -6,11 +6,13 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
 import time
 import urllib.parse
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -33,6 +35,10 @@ ALLOWED_GOOGLE_HOSTS = {
 }
 ALLOWED_GOOGLE_PREFIXES = ("/r/", "/a/", "/r-sandbox/", "/r-test/", "/a-sandbox/", "/a-test/")
 
+PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+CSRF_COOKIE_NAME = "sniped_oauth_csrf"
+CSRF_TTL = 600
+
 DB_LOCK = threading.Lock()
 PIN_FAILS: dict[str, list[float]] = {}
 
@@ -43,6 +49,16 @@ def sha256_hex(val: str) -> str:
 
 def ct_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(hashlib.sha256(a.encode("utf-8")).digest(), hashlib.sha256(b.encode("utf-8")).digest())
+
+
+def verify_client_secret(submitted: str, stored_hash: str) -> bool:
+    if not stored_hash:
+        return True
+    return hmac.compare_digest(sha256_hex(submitted), stored_hash)
+
+
+def is_valid_pkce_verifier(verifier: str) -> bool:
+    return isinstance(verifier, str) and bool(PKCE_VERIFIER_RE.fullmatch(verifier))
 
 
 def is_allowed_redirect_uri(uri: str) -> bool:
@@ -167,7 +183,7 @@ def authorization_server_metadata() -> dict:
     }
 
 
-def render_authorize_html(client_name: str, query_str: str, error_msg: str = "") -> str:
+def render_authorize_html(client_name: str, query_str: str, error_msg: str = "", csrf_token: str = "") -> str:
     err_html = f'<p class="err">{html.escape(error_msg)}</p>' if error_msg else ""
     action = f"/oauth/authorize?{query_str}" if query_str else "/oauth/authorize"
     return f"""<!doctype html>
@@ -192,6 +208,7 @@ def render_authorize_html(client_name: str, query_str: str, error_msg: str = "")
 </head>
 <body>
   <form method="POST" action="{html.escape(action)}">
+    <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <div class="hdr"><img src="/favicon.png" alt="Sniped"><h1>Authorize Sniped MCP</h1></div>
     <p class="sub">Client: {html.escape(client_name)}</p>
     {err_html}
@@ -227,14 +244,74 @@ class Handler(BaseHTTPRequestHandler):
             hdrs.update(headers)
         self._send(status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", hdrs)
 
-    def _html(self, status: int, text: str):
+    def _html(self, status: int, text: str, headers: dict | None = None):
         hdrs = {
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
             "Cache-Control": "no-store",
             "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
         }
+        if headers:
+            hdrs.update(headers)
         self._send(status, text.encode("utf-8"), "text/html; charset=utf-8", hdrs)
+
+    def _request_scheme(self) -> str:
+        forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        if forwarded_proto in ("http", "https"):
+            return forwarded_proto
+        host = (self.headers.get("Host") or "").strip()
+        public_parts = urllib.parse.urlsplit(PUBLIC_URL)
+        if host and host == public_parts.netloc:
+            return public_parts.scheme or "http"
+        return "http"
+
+    def _allowed_origins(self) -> set[str]:
+        origins: set[str] = set()
+        public_parts = urllib.parse.urlsplit(PUBLIC_URL)
+        if public_parts.scheme and public_parts.netloc:
+            origins.add(f"{public_parts.scheme}://{public_parts.netloc}".lower())
+        host = (self.headers.get("Host") or "").strip()
+        if host:
+            origins.add(f"{self._request_scheme()}://{host}".lower())
+        return origins
+
+    def _request_origin_allowed(self) -> bool:
+        allowed = self._allowed_origins()
+        origin_header = self.headers.get("Origin")
+        if origin_header is not None and origin_header.strip():
+            candidate = origin_header.strip().rstrip("/").lower()
+            return candidate in allowed
+        referer = self.headers.get("Referer")
+        if referer:
+            parts = urllib.parse.urlsplit(referer.strip())
+            if parts.scheme and parts.netloc:
+                candidate = f"{parts.scheme}://{parts.netloc}".lower()
+                return candidate in allowed
+        return False
+
+    def _cookie_value(self, name: str) -> str:
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except Exception:
+            return ""
+        morsel = jar.get(name)
+        return morsel.value if morsel else ""
+
+    def _csrf_cookie_header(self, token: str) -> str:
+        parts = [
+            f"{CSRF_COOKIE_NAME}={token}",
+            "Path=/oauth/authorize",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={CSRF_TTL}",
+        ]
+        if self._request_scheme() == "https":
+            parts.append("Secure")
+        return "; ".join(parts)
 
     def _read_body(self) -> bytes:
         n = int(self.headers.get("Content-Length", "0") or "0")
@@ -300,11 +377,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_token()
         return self._json(404, {"error": "not_found"})
 
+    def _unauthorized(self):
+        challenge = f'Bearer resource_metadata="{PUBLIC_URL}/.well-known/oauth-protected-resource"'
+        return self._json(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": challenge})
+
     def _handle_verify(self):
         orig_uri = self.headers.get("X-Forwarded-Uri", "")
         orig_q = urllib.parse.parse_qs(urllib.parse.urlsplit(orig_uri).query)
         auth = self.headers.get("Authorization", "")
         x_api_key = self.headers.get("X-API-Key", "")
+        owner_key = read_owner_api_key()
 
         # 1. Check OAuth 2.1 access token (sniped_at_...)
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -316,25 +398,34 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT expires_at, revoked FROM oauth_tokens WHERE token_hash=? AND token_type='access'",
                     (th,),
                 ).fetchone()
-            if row and row[1] == 0 and row[0] > now:
-                owner_key = read_owner_api_key()
-                if owner_key:
-                    return self._send(
-                        200,
-                        b"",
-                        headers={"Authorization": f"Bearer {owner_key}", "Cache-Control": "no-store"},
-                    )
+            if row and row[1] == 0 and row[0] > now and owner_key:
+                return self._send(
+                    200,
+                    b"",
+                    headers={"Authorization": f"Bearer {owner_key}", "Cache-Control": "no-store"},
+                )
+            return self._unauthorized()
 
-        # 2. Backward-compatible direct API key (?api_key=, X-API-Key, or non-OAuth Bearer)
-        if orig_q.get("api_key") or x_api_key or (token and not token.startswith("sniped_at_")):
-            hdrs = {"Cache-Control": "no-store"}
-            if auth:
-                hdrs["Authorization"] = auth
-            return self._send(200, b"", headers=hdrs)
+        # 2. Explicit static API key whitelist (?api_key=, X-API-Key, or Bearer).
+        # Only the configured owner key is trusted; arbitrary unknown Bearer values
+        # must never fall through as authenticated.
+        candidate = ""
+        if orig_q.get("api_key"):
+            candidate = orig_q["api_key"][0]
+        elif x_api_key:
+            candidate = x_api_key
+        elif token:
+            candidate = token
+        if candidate:
+            if owner_key and ct_eq(candidate, owner_key):
+                hdrs = {"Cache-Control": "no-store"}
+                if auth:
+                    hdrs["Authorization"] = auth
+                return self._send(200, b"", headers=hdrs)
+            return self._unauthorized()
 
         # 3. Unauthenticated -> trigger RFC 9728 OAuth 2.1 discovery
-        challenge = f'Bearer resource_metadata="{PUBLIC_URL}/.well-known/oauth-protected-resource"'
-        return self._json(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": challenge})
+        return self._unauthorized()
 
     def _handle_register(self):
         raw = self._read_body()
@@ -394,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
         redirect_uri = (q.get("redirect_uri") or [""])[0].strip()
         response_type = (q.get("response_type") or [""])[0].strip()
         code_challenge = (q.get("code_challenge") or [""])[0].strip()
-        code_method = (q.get("code_challenge_method") or ["S256"])[0].strip()
+        code_method = (q.get("code_challenge_method") or [""])[0].strip()
         state = (q.get("state") or [""])[0]
         scope = (q.get("scope") or ["mcp"])[0].strip() or "mcp"
         if response_type != "code" or not client_id or not redirect_uri or not code_challenge or code_method != "S256":
@@ -425,20 +516,29 @@ class Handler(BaseHTTPRequestHandler):
         info, err = self._validate_auth_params(query_str)
         if err:
             return self._json(400, {"error": "invalid_request", "error_description": err})
-        return self._html(200, render_authorize_html(info["client_name"], query_str))
+        csrf_token = secrets.token_urlsafe(32)
+        body = render_authorize_html(info["client_name"], query_str, csrf_token=csrf_token)
+        return self._html(200, body, headers={"Set-Cookie": self._csrf_cookie_header(csrf_token)})
 
     def _handle_authorize_post(self, query_str: str):
+        raw_body = self._read_body()
         info, err = self._validate_auth_params(query_str)
         if err:
             return self._json(400, {"error": "invalid_request", "error_description": err})
+        if not self._request_origin_allowed():
+            return self._json(403, {"error": "invalid_request", "error_description": "Cross-origin authorization request rejected."})
+        form = urllib.parse.parse_qs(raw_body.decode("utf-8", "replace"))
+        csrf_form = (form.get("csrf_token") or [""])[0]
+        csrf_cookie = self._cookie_value(CSRF_COOKIE_NAME)
+        if not csrf_form or not csrf_cookie or not ct_eq(csrf_form, csrf_cookie):
+            return self._json(403, {"error": "invalid_request", "error_description": "Invalid CSRF token."})
         ip = self._client_ip()
         if not check_pin_rate_limit(ip):
-            return self._html(429, render_authorize_html(info["client_name"], query_str, "Too many failed attempts. Try again in 5 minutes."))
-        form = urllib.parse.parse_qs(self._read_body().decode("utf-8", "replace"))
+            return self._html(429, render_authorize_html(info["client_name"], query_str, "Too many failed attempts. Try again in 5 minutes.", csrf_token=csrf_form))
         pin = (form.get("pin") or [""])[0]
         if not verify_pin(pin):
             record_pin_fail(ip)
-            return self._html(401, render_authorize_html(info["client_name"], query_str, "Invalid Owner PIN."))
+            return self._html(401, render_authorize_html(info["client_name"], query_str, "Invalid Owner PIN.", csrf_token=csrf_form))
         code = "sniped_code_" + secrets.token_urlsafe(24)
         now = int(time.time())
         with DB_LOCK:
@@ -485,8 +585,10 @@ class Handler(BaseHTTPRequestHandler):
             code = params.get("code", "")
             redirect_uri = params.get("redirect_uri", "")
             verifier = params.get("code_verifier", "")
-            if not code or not verifier:
+            if not code or not verifier or not client_id or not redirect_uri:
                 return self._json(400, {"error": "invalid_request"})
+            if not is_valid_pkce_verifier(verifier):
+                return self._json(400, {"error": "invalid_grant"})
             ch = sha256_hex(code)
             with DB_LOCK:
                 row = CONN.execute(
@@ -495,14 +597,18 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchone()
                 if not row or row[6] != 0 or row[5] <= now:
                     return self._json(400, {"error": "invalid_grant"})
-                c_id, stored_redir, stored_chal, _, scope, _, _ = row
-                if (client_id and client_id != c_id) or (redirect_uri and redirect_uri != stored_redir):
+                c_id, stored_redir, stored_chal, stored_method, scope, _, _ = row
+                if client_id != c_id or redirect_uri != stored_redir:
+                    return self._json(400, {"error": "invalid_grant"})
+                if stored_method != "S256":
                     return self._json(400, {"error": "invalid_grant"})
                 expected_chal = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
                 if not ct_eq(expected_chal, stored_chal):
                     return self._json(400, {"error": "invalid_grant"})
                 cli = CONN.execute("SELECT client_secret_hash FROM oauth_clients WHERE client_id=?", (c_id,)).fetchone()
-                if cli and cli[0] and not ct_eq(sha256_hex(client_secret), cli[0]):
+                if not cli:
+                    return self._json(400, {"error": "invalid_grant"})
+                if cli[0] and not verify_client_secret(client_secret, cli[0]):
                     return self._json(401, {"error": "invalid_client"})
                 CONN.execute("UPDATE oauth_codes SET used=1 WHERE code_hash=?", (ch,))
                 access = "sniped_at_" + secrets.token_urlsafe(32)
@@ -529,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if grant_type == "refresh_token":
             rt = params.get("refresh_token", "")
-            if not rt:
+            if not rt or not client_id:
                 return self._json(400, {"error": "invalid_request"})
             rh = sha256_hex(rt)
             with DB_LOCK:
@@ -540,8 +646,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not row or row[3] != 0 or row[2] <= now:
                     return self._json(400, {"error": "invalid_grant"})
                 c_id, scope, _, _ = row
-                if client_id and client_id != c_id:
+                if client_id != c_id:
                     return self._json(400, {"error": "invalid_grant"})
+                cli = CONN.execute("SELECT client_secret_hash FROM oauth_clients WHERE client_id=?", (c_id,)).fetchone()
+                if not cli:
+                    return self._json(400, {"error": "invalid_grant"})
+                if cli[0] and not verify_client_secret(client_secret, cli[0]):
+                    return self._json(401, {"error": "invalid_client"})
                 CONN.execute("UPDATE oauth_tokens SET revoked=1 WHERE token_hash=?", (rh,))
                 access = "sniped_at_" + secrets.token_urlsafe(32)
                 refresh = "sniped_rt_" + secrets.token_urlsafe(32)
