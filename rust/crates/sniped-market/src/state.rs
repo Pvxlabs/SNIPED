@@ -52,8 +52,53 @@ struct StampedBbo {
     observed: Instant,
 }
 
-/// Format epoch seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+/// Format epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` without strftime format parsing overhead.
 pub fn format_epoch_utc(epoch_secs: i64) -> String {
+    if (0..=253_402_300_799).contains(&epoch_secs) {
+        let days = epoch_secs.div_euclid(86_400);
+        let sod = epoch_secs.rem_euclid(86_400) as u32;
+        let hour = sod / 3_600;
+        let rem = sod % 3_600;
+        let min = rem / 60;
+        let sec = rem % 60;
+
+        // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u32;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        if m <= 2 {
+            y += 1;
+        }
+        let year = y as u32;
+        let mut buf = [0u8; 20];
+        buf[0] = b'0' + ((year / 1000) % 10) as u8;
+        buf[1] = b'0' + ((year / 100) % 10) as u8;
+        buf[2] = b'0' + ((year / 10) % 10) as u8;
+        buf[3] = b'0' + (year % 10) as u8;
+        buf[4] = b'-';
+        buf[5] = b'0' + ((m / 10) % 10) as u8;
+        buf[6] = b'0' + (m % 10) as u8;
+        buf[7] = b'-';
+        buf[8] = b'0' + ((d / 10) % 10) as u8;
+        buf[9] = b'0' + (d % 10) as u8;
+        buf[10] = b'T';
+        buf[11] = b'0' + ((hour / 10) % 10) as u8;
+        buf[12] = b'0' + (hour % 10) as u8;
+        buf[13] = b':';
+        buf[14] = b'0' + ((min / 10) % 10) as u8;
+        buf[15] = b'0' + (min % 10) as u8;
+        buf[16] = b':';
+        buf[17] = b'0' + ((sec / 10) % 10) as u8;
+        buf[18] = b'0' + (sec % 10) as u8;
+        buf[19] = b'Z';
+        return String::from_utf8(buf.to_vec()).expect("valid ascii timestamp");
+    }
     DateTime::<Utc>::from_timestamp(epoch_secs, 0)
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
@@ -310,17 +355,19 @@ impl SymbolState {
         let end_sec = last_key.max(now_sec);
         let start_sec = first_key.max(end_sec - count as i64 + 1);
 
-        let mut prev_close: Option<f64> = None;
-        for (sec, bucket) in self.buckets.range(..start_sec) {
-            let _ = sec;
-            prev_close = Some(bucket.close);
-        }
-        let mut last_bbo: Option<BboSnapshot> = None;
-        for (_, bbo) in self.bbo_buckets.range(..=start_sec) {
-            last_bbo = Some(*bbo);
-        }
+        let mut prev_close: Option<f64> = self
+            .buckets
+            .range(..start_sec)
+            .next_back()
+            .map(|(_, bucket)| bucket.close);
+        let mut last_bbo: Option<BboSnapshot> = self
+            .bbo_buckets
+            .range(..=start_sec)
+            .next_back()
+            .map(|(_, bbo)| *bbo);
 
-        let mut out = Vec::new();
+        let cap = (end_sec - start_sec + 1).max(1) as usize;
+        let mut out = Vec::with_capacity(cap.min(count + 1));
         for sec in start_sec..=end_sec {
             let (open, high, low, close, volume, flow) = if let Some(raw) = self.buckets.get(&sec) {
                 let open = prev_close.unwrap_or(raw.open);
@@ -371,6 +418,26 @@ impl SymbolState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_epoch_utc_matches_chrono_across_leap_years() {
+        for &sec in &[
+            0i64,
+            86_399,
+            86_400,
+            1_700_000_000,
+            1_709_251_199, // 2024-02-29T23:59:59Z
+            1_709_251_200, // 2024-03-01T00:00:00Z
+            1_798_605_851, // 2026-12-30T04:44:11Z
+            2_000_000_000,
+        ] {
+            let expected = DateTime::<Utc>::from_timestamp(sec, 0)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            assert_eq!(format_epoch_utc(sec), expected, "mismatch at sec={sec}");
+        }
+    }
 
     #[test]
     fn continuous_1s_open_equals_prev_close_with_gap_fill() {

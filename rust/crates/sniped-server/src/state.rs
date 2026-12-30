@@ -219,13 +219,83 @@ pub fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T,
     })
 }
 
+#[derive(serde::Serialize)]
+struct CompactRoundSummaryBorrow<'a> {
+    round_id: uuid::Uuid,
+    round_number: u32,
+    symbol: &'a str,
+    status: sniped_arena::ArenaRoundStatus,
+    end_reason: Option<sniped_arena::ArenaEndReason>,
+    initial_margin: f64,
+    target_profit: f64,
+    base_leverage: u32,
+    effective_leverage: u32,
+    duration_seconds: f64,
+    remaining_seconds: f64,
+    timer_active: bool,
+    balance: f64,
+    unrealized_pnl: f64,
+    equity: f64,
+    net_pnl: f64,
+    peak_pnl: f64,
+    fee_group: &'a str,
+    taker_fee_rate: f64,
+    fees_paid: f64,
+    trade_count: u32,
+    position_side: sniped_arena::ArenaPositionSide,
+    position_stacks: usize,
+    entry_price: Option<f64>,
+    liquidation_price: Option<f64>,
+    target_price: Option<f64>,
+    mark_price: f64,
+    flow: f64,
+    market_dimensions: &'a sniped_arena::ArenaMarketDimensions,
+    trailing_lock_armed: bool,
+    trailing_peak_pnl: Option<f64>,
+    skills: &'a [sniped_arena::ArenaSkillSnapshot],
+    events: &'a [sniped_arena::ArenaEventItem],
+    stats: &'a sniped_arena::ArenaPlayerStats,
+    agent_indicators: &'a [sniped_arena::ArenaAgentIndicatorSeries],
+}
+
 pub fn compact_round_summary(snapshot: &sniped_arena::ArenaRoundSnapshot) -> Value {
-    let mut value = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
-    if let Some(object) = value.as_object_mut() {
-        object.remove("history");
-        if let Some(events) = object.get_mut("events").and_then(Value::as_array_mut) {
-            events.truncate(8);
-        }
-    }
-    value
+    let events_cap = snapshot.events.len().min(8);
+    let view = CompactRoundSummaryBorrow {
+        round_id: snapshot.round_id,
+        round_number: snapshot.round_number,
+        symbol: &snapshot.symbol,
+        status: snapshot.status,
+        end_reason: snapshot.end_reason,
+        initial_margin: snapshot.initial_margin,
+        target_profit: snapshot.target_profit,
+        base_leverage: snapshot.base_leverage,
+        effective_leverage: snapshot.effective_leverage,
+        duration_seconds: snapshot.duration_seconds,
+        remaining_seconds: snapshot.remaining_seconds,
+        timer_active: snapshot.timer_active,
+        balance: snapshot.balance,
+        unrealized_pnl: snapshot.unrealized_pnl,
+        equity: snapshot.equity,
+        net_pnl: snapshot.net_pnl,
+        peak_pnl: snapshot.peak_pnl,
+        fee_group: &snapshot.fee_group,
+        taker_fee_rate: snapshot.taker_fee_rate,
+        fees_paid: snapshot.fees_paid,
+        trade_count: snapshot.trade_count,
+        position_side: snapshot.position_side,
+        position_stacks: snapshot.position_stacks,
+        entry_price: snapshot.entry_price,
+        liquidation_price: snapshot.liquidation_price,
+        target_price: snapshot.target_price,
+        mark_price: snapshot.mark_price,
+        flow: snapshot.flow,
+        market_dimensions: &snapshot.market_dimensions,
+        trailing_lock_armed: snapshot.trailing_lock_armed,
+        trailing_peak_pnl: snapshot.trailing_peak_pnl,
+        skills: &snapshot.skills,
+        events: &snapshot.events[..events_cap],
+        stats: &snapshot.stats,
+        agent_indicators: &snapshot.agent_indicators,
+    };
+    serde_json::to_value(view).unwrap_or_else(|_| json!({}))
 }

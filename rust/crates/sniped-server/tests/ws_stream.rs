@@ -461,3 +461,123 @@ async fn ws_arena_supports_concurrent_multi_symbol_streams_without_cross_talk() 
     let _ = agent_zec_ws.close(None).await;
     server.abort();
 }
+
+#[tokio::test]
+async fn agent_stream_lite_mode_skips_smc_tracks_hud_subscription_and_adapts_cadence() {
+    let base_ms = 1_700_000_000_000i64;
+    let clock = Arc::new(ManualClock::new(base_ms));
+    let market = MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock);
+    feed_history(&market, base_ms);
+
+    let arena_clock = Arc::new(ManualArenaClock::new((base_ms / 1000) as f64));
+    let adapter = Arc::new(MarketEngineAdapter::new(market.clone()));
+    let arena = ArenaEngine::with_clock(arena_clock.clone(), adapter);
+    let auth = AuthService::memory(settings());
+    let state = AppState::new(market, arena, auth);
+    let app = build_router(state);
+
+    let (status, _) = post_json(
+        &app,
+        "/auth/register",
+        json!({"email": "lite@example.com", "username": "lite_pilot", "password": "SecurePilot123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, login) = post_json(
+        &app,
+        "/auth/login",
+        json!({"email": "lite@example.com", "password": "SecurePilot123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = login["access_token"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let lite_url = format!(
+        "ws://{addr}/api/v1/arena/agent/stream?access_token={token}&symbol=ETH-USDT&lite=1"
+    );
+    let (mut lite_ws, _) = tokio_tungstenite::connect_async(lite_url).await.unwrap();
+    let init = recv_json(&mut lite_ws, 3000).await;
+    assert_eq!(init["type"], "init");
+    assert_eq!(init["hud_active"], false);
+    assert!(init["features"]["mark_price"].is_number());
+    assert!(init["features"].get("smc").is_none(), "lite=1 must omit server SMC payload");
+    assert_eq!(init["round"]["history"].as_array().unwrap().len(), 300);
+
+    // While FLAT, 1Hz cadence should emit <= 2 tick frames across 1.15s (vs ~4-5 in 4Hz mode).
+    let t_flat_start = std::time::Instant::now();
+    let first_flat_tick = recv_json(&mut lite_ws, 2500).await;
+    let flat_wait_ms = t_flat_start.elapsed().as_millis();
+    assert_eq!(first_flat_tick["type"], "tick");
+    assert!(
+        flat_wait_ms >= 700,
+        "expected ~1Hz (1000ms) flat cadence in lite=1, got {flat_wait_ms}ms"
+    );
+    assert_eq!(first_flat_tick["hud_active"], false);
+    assert!(first_flat_tick["features"].get("smc").is_none());
+    assert!(first_flat_tick["round_summary"].get("history").is_none());
+    assert!(first_flat_tick["round_summary"].get("agent_indicators").is_none());
+
+    // Open a frontend /ws/arena viewer on ETH-USDT -> hud_active becomes true!
+    let viewer_url = format!("ws://{addr}/ws/arena?token={token}&symbol=ETH-USDT");
+    let (mut viewer_ws, _) = tokio_tungstenite::connect_async(viewer_url).await.unwrap();
+    let viewer_snap = recv_json(&mut viewer_ws, 3000).await;
+    assert_eq!(viewer_snap["type"], "snapshot");
+
+    // Open LONG via lite agent stream -> act_result sees hud_active=true & switches push cadence to 4Hz!
+    lite_ws
+        .send(Message::Text(
+            json!({
+                "type": "act",
+                "req_id": "lite-long",
+                "action": "LONG",
+                "actor": "MESOMICRO-V2-ETH",
+                "confidence": 0.88,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let act_res = loop {
+        let frame = recv_json(&mut lite_ws, 2000).await;
+        if frame["type"] == "act_result" {
+            break frame;
+        }
+    };
+    assert_eq!(act_res["ok"], true);
+    assert_eq!(act_res["hud_active"], true);
+    assert_eq!(act_res["round_summary"]["position_side"], "LONG");
+    assert!(act_res["features"].get("smc").is_none());
+
+    // Holding position -> next tick arrives at ~250ms (4Hz)!
+    let t_open_start = std::time::Instant::now();
+    let open_tick = recv_json(&mut lite_ws, 1000).await;
+    let open_wait_ms = t_open_start.elapsed().as_millis();
+    assert_eq!(open_tick["type"], "tick");
+    assert_eq!(open_tick["hud_active"], true);
+    assert!(
+        open_wait_ms < 650,
+        "expected 4Hz (~250ms) open-position cadence in lite=1, got {open_wait_ms}ms"
+    );
+
+    // Close frontend viewer -> hud_active returns to false on subsequent tick.
+    drop(viewer_ws);
+    let mut saw_hud_false = false;
+    for _ in 0..8 {
+        let tick = recv_json(&mut lite_ws, 1000).await;
+        if tick["type"] == "tick" && tick["hud_active"] == false {
+            saw_hud_false = true;
+            break;
+        }
+    }
+    assert!(saw_hud_false, "expected hud_active=false after viewer disconnect");
+
+    let _ = lite_ws.close(None).await;
+    server.abort();
+}

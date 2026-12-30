@@ -12,6 +12,13 @@ pub struct MarketSample {
     pub dimensions: ArenaMarketDimensions,
 }
 
+#[derive(Debug, Clone)]
+pub struct MarketTickInputs {
+    pub sample: MarketSample,
+    pub latest_candle: Option<CandleBar>,
+    pub bbo: Option<(f64, f64)>,
+}
+
 impl Default for MarketSample {
     fn default() -> Self {
         Self {
@@ -35,6 +42,15 @@ pub trait ArenaMarket: Send + Sync {
     /// Fresh live best bid/offer `(bid, ask)` if the feed exposes one.
     fn bbo(&self, _symbol: &str) -> Option<(f64, f64)> {
         None
+    }
+
+    /// Fused market tick inputs fetched outside the ArenaEngine state lock.
+    fn tick_inputs(&self, symbol: &str) -> MarketTickInputs {
+        MarketTickInputs {
+            sample: self.sample(symbol),
+            latest_candle: self.latest_candle(symbol),
+            bbo: self.bbo(symbol),
+        }
     }
 }
 
@@ -166,6 +182,54 @@ impl ArenaMarket for MarketEngineAdapter {
             Some((bbo.bid, bbo.ask))
         } else {
             None
+        }
+    }
+
+    fn tick_inputs(&self, symbol: &str) -> MarketTickInputs {
+        let Ok(parsed) = Symbol::parse_symbol(symbol) else {
+            return MarketTickInputs {
+                sample: MarketSample::default(),
+                latest_candle: None,
+                bbo: None,
+            };
+        };
+        let recent = self.engine.get_recent_candles(parsed, 60);
+        let ticker_price = self
+            .engine
+            .get_ticker(parsed)
+            .map(|ticker| ticker.price)
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let latest_candle = recent.last().cloned();
+        let last_close = latest_candle
+            .as_ref()
+            .map(|bar| bar.close)
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let price = ticker_price.or(last_close).unwrap_or(1500.0);
+        let flow = latest_candle
+            .as_ref()
+            .map(|bar| bar.flow)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        let dimensions = classify_dimensions(&recent, flow, last_close.unwrap_or(price));
+        let bbo = self.engine.get_bbo(parsed).and_then(|bbo| {
+            if bbo.bid.is_finite()
+                && bbo.ask.is_finite()
+                && bbo.bid > 0.0
+                && bbo.ask >= bbo.bid
+            {
+                Some((bbo.bid, bbo.ask))
+            } else {
+                None
+            }
+        });
+        MarketTickInputs {
+            sample: MarketSample {
+                price,
+                flow,
+                dimensions,
+            },
+            latest_candle,
+            bbo,
         }
     }
 }

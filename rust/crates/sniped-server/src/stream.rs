@@ -11,17 +11,18 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sniped_arena::{
-    compute_arena_features, normalize_arena_symbol, policy_patch_from_value,
-    ArenaAgentIndicatorSeries, ArenaEndReason, ArenaEventItem, ArenaMarketDimensions,
-    ArenaPlayerStats, ArenaPositionSide, ArenaRoundSnapshot, ArenaRoundStatus, ArenaSkillSnapshot,
-    ArenaTickPoint,
+    compute_arena_features, compute_lite_arena_features, lite_summary_from_snapshot,
+    normalize_arena_symbol, policy_patch_from_value, ArenaAgentIndicatorSeries, ArenaAgentPolicy,
+    ArenaEndReason, ArenaEventItem, ArenaLiteFeatures, ArenaLiteRoundSummary,
+    ArenaMarketDimensions, ArenaPlayerStats, ArenaPositionSide, ArenaRoundSnapshot,
+    ArenaRoundStatus, ArenaSkillSnapshot, ArenaTickPoint,
 };
 use uuid::Uuid;
 
 use crate::agent_handlers::{execute_agent_command, parse_agent_act_payload};
 use crate::state::{
-    authentication_required, compact_round_summary, extract_bearer_token, validation_error,
-    AppState,
+    authentication_required, compact_round_summary, extract_bearer_token, parse_bool_query,
+    validation_error, AppState,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -268,6 +269,30 @@ where
         .map_err(|_| ())
 }
 
+struct HudWsViewerGuard {
+    arena: sniped_arena::ArenaEngine,
+    user_id: Uuid,
+    symbol: String,
+}
+
+impl HudWsViewerGuard {
+    fn new(arena: sniped_arena::ArenaEngine, user_id: Uuid, symbol: String) -> Self {
+        arena.set_hud_ws_subscribed(user_id, &symbol, true);
+        Self {
+            arena,
+            user_id,
+            symbol,
+        }
+    }
+}
+
+impl Drop for HudWsViewerGuard {
+    fn drop(&mut self) {
+        self.arena
+            .set_hud_ws_subscribed(self.user_id, &self.symbol, false);
+    }
+}
+
 async fn arena_stream_task(
     socket: WebSocket,
     state: AppState,
@@ -296,6 +321,7 @@ async fn arena_stream_task(
             return;
         }
     };
+    let mut hud_guard = HudWsViewerGuard::new(state.arena.clone(), user_id, initial.symbol.clone());
 
     let snapshot_frame = SnapshotFrame {
         kind: "snapshot",
@@ -322,6 +348,10 @@ async fn arena_stream_task(
                     }
                 };
                 let Ok(current) = current else { continue; };
+                if current.symbol != hud_guard.symbol {
+                    hud_guard =
+                        HudWsViewerGuard::new(state.arena.clone(), user_id, current.symbol.clone());
+                }
                 if current.round_id != tracker.round_id {
                     let frame = SnapshotFrame { kind: "snapshot", round: &current };
                     if send_serializable(&mut sender, &frame).await.is_err() {
@@ -419,6 +449,47 @@ pub struct AgentStreamQuery {
     token: Option<String>,
     api_key: Option<String>,
     symbol: Option<String>,
+    lite: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentLiteInitFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    req_id: Option<&'a Value>,
+    policy: &'a ArenaAgentPolicy,
+    round: &'a ArenaRoundSnapshot,
+    features: ArenaLiteFeatures,
+    hud_active: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentLiteTickFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    policy: &'a ArenaAgentPolicy,
+    round_summary: &'a ArenaLiteRoundSummary,
+    recent_bars: &'a [ArenaTickPoint],
+    features: ArenaLiteFeatures,
+    hud_active: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentLiteActResultFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    req_id: Option<Value>,
+    ok: bool,
+    action: &'a str,
+    error: Value,
+    policy: &'a ArenaAgentPolicy,
+    round_summary: ArenaLiteRoundSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round: Option<&'a ArenaRoundSnapshot>,
+    recent_bars: &'a [ArenaTickPoint],
+    features: ArenaLiteFeatures,
+    hud_active: bool,
 }
 
 fn resolve_agent_stream_token(
@@ -463,12 +534,16 @@ pub async fn agent_stream(
         Ok(principal) => principal,
         Err(_) => return authentication_required(),
     };
+    let lite = match parse_bool_query(query.lite.as_deref(), false) {
+        Ok(flag) => flag,
+        Err(message) => return validation_error(message),
+    };
     let symbol = query
         .symbol
         .as_deref()
         .map(normalize_arena_symbol)
         .filter(|value| !value.is_empty());
-    ws.on_upgrade(move |socket| agent_stream_task(socket, state, principal.user_id, symbol))
+    ws.on_upgrade(move |socket| agent_stream_task(socket, state, principal.user_id, symbol, lite))
 }
 
 async fn send_init_frame<S>(
@@ -477,11 +552,31 @@ async fn send_init_frame<S>(
     user_id: Uuid,
     snapshot: &ArenaRoundSnapshot,
     req_id: Option<Value>,
+    lite: bool,
 ) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     let policy = state.arena.get_policy(user_id);
+    if lite {
+        let features = compute_lite_arena_features(
+            &snapshot.history,
+            snapshot.mark_price,
+            snapshot.position_side,
+            snapshot.initial_margin,
+            snapshot.net_pnl,
+        );
+        let hud_active = state.arena.is_hud_subscribed(user_id, &snapshot.symbol);
+        let frame = AgentLiteInitFrame {
+            kind: "init",
+            req_id: req_id.as_ref(),
+            policy: &policy,
+            round: snapshot,
+            features,
+            hud_active,
+        };
+        return send_serializable(sender, &frame).await;
+    }
     let features = compute_arena_features(snapshot);
     let frame = json!({
         "type": "init",
@@ -499,6 +594,7 @@ async fn agent_stream_task(
     state: AppState,
     user_id: Uuid,
     symbol: Option<String>,
+    lite: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let initial = match state
@@ -508,13 +604,16 @@ async fn agent_stream_task(
         Some(snapshot) => snapshot,
         None => return,
     };
-    if send_init_frame(&mut sender, &state, user_id, &initial, None)
+    if send_init_frame(&mut sender, &state, user_id, &initial, None, lite)
         .await
         .is_err()
     {
         return;
     }
     let mut last_round_id = initial.round_id;
+    let mut cur_position_side = initial.position_side;
+    let mut cur_round_status = initial.status;
+    let mut flat_subtick: u8 = 0;
 
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -523,6 +622,59 @@ async fn agent_stream_task(
     loop {
         tokio::select! {
             _ = interval.tick() => {
+                if lite {
+                    // Adaptive cadence: 1Hz (every 4th 250ms tick) when FLAT & RUNNING;
+                    // 4Hz (every 250ms) when holding an open position or awaiting NEXT_ROUND settlement.
+                    if cur_position_side == ArenaPositionSide::Flat
+                        && cur_round_status == ArenaRoundStatus::Running
+                    {
+                        flat_subtick = (flat_subtick + 1) & 3;
+                        if flat_subtick != 0 {
+                            continue;
+                        }
+                    } else {
+                        flat_subtick = 0;
+                    }
+
+                    let Some(polled) = state.arena.poll_agent_lite(
+                        user_id,
+                        symbol.as_deref(),
+                        Some(last_round_id),
+                        true,
+                    ) else {
+                        continue;
+                    };
+                    cur_position_side = polled.position_side;
+                    cur_round_status = polled.status;
+                    if let Some(full_round) = &polled.full_round_if_new {
+                        last_round_id = polled.round_id;
+                        let frame = AgentLiteInitFrame {
+                            kind: "init",
+                            req_id: None,
+                            policy: &polled.policy,
+                            round: full_round,
+                            features: polled.features,
+                            hud_active: polled.hud_active,
+                        };
+                        if send_serializable(&mut sender, &frame).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let frame = AgentLiteTickFrame {
+                            kind: "tick",
+                            policy: &polled.policy,
+                            round_summary: &polled.round_summary,
+                            recent_bars: &polled.recent_bars,
+                            features: polled.features,
+                            hud_active: polled.hud_active,
+                        };
+                        if send_serializable(&mut sender, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
                 let Some(current) = state
                     .arena
                     .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
@@ -595,7 +747,9 @@ async fn agent_stream_task(
                                     .get_active_round_for_symbol(user_id, symbol.as_deref(), true)
                                 {
                                     last_round_id = current.round_id;
-                                    if send_init_frame(&mut sender, &state, user_id, &current, req_id).await.is_err() {
+                                    cur_position_side = current.position_side;
+                                    cur_round_status = current.status;
+                                    if send_init_frame(&mut sender, &state, user_id, &current, req_id, lite).await.is_err() {
                                         break;
                                     }
                                 }
@@ -651,32 +805,58 @@ async fn agent_stream_task(
                                             Ok(updated) => {
                                                 let is_new_round = updated.round_id != last_round_id;
                                                 last_round_id = updated.round_id;
-                                                let recent_bars: Vec<ArenaTickPoint> = updated
-                                                    .history
-                                                    .iter()
-                                                    .rev()
-                                                    .take(3)
-                                                    .cloned()
-                                                    .collect::<Vec<_>>()
-                                                    .into_iter()
-                                                    .rev()
-                                                    .collect();
+                                                cur_position_side = updated.position_side;
+                                                cur_round_status = updated.status;
+                                                if cur_position_side != ArenaPositionSide::Flat {
+                                                    flat_subtick = 0;
+                                                }
+                                                let recent_start = updated.history.len().saturating_sub(3);
+                                                let recent_bars = &updated.history[recent_start..];
                                                 let policy = state.arena.get_policy(user_id);
-                                                let features = compute_arena_features(&updated);
-                                                let frame = json!({
-                                                    "type": "act_result",
-                                                    "req_id": req_id,
-                                                    "ok": true,
-                                                    "action": action,
-                                                    "error": Value::Null,
-                                                    "policy": policy,
-                                                    "round_summary": compact_round_summary(&updated),
-                                                    "round": if is_new_round { Some(updated.clone()) } else { None },
-                                                    "recent_bars": recent_bars,
-                                                    "features": features,
-                                                });
-                                                if send_json(&mut sender, &frame).await.is_err() {
-                                                    break;
+                                                if lite {
+                                                    let features = compute_lite_arena_features(
+                                                        &updated.history,
+                                                        updated.mark_price,
+                                                        updated.position_side,
+                                                        updated.initial_margin,
+                                                        updated.net_pnl,
+                                                    );
+                                                    let hud_active = state
+                                                        .arena
+                                                        .is_hud_subscribed(user_id, &updated.symbol);
+                                                    let lite_frame = AgentLiteActResultFrame {
+                                                        kind: "act_result",
+                                                        req_id,
+                                                        ok: true,
+                                                        action: &action,
+                                                        error: Value::Null,
+                                                        policy: &policy,
+                                                        round_summary: lite_summary_from_snapshot(&updated),
+                                                        round: if is_new_round { Some(&updated) } else { None },
+                                                        recent_bars,
+                                                        features,
+                                                        hud_active,
+                                                    };
+                                                    if send_serializable(&mut sender, &lite_frame).await.is_err() {
+                                                        break;
+                                                    }
+                                                } else {
+                                                    let features = compute_arena_features(&updated);
+                                                    let frame = json!({
+                                                        "type": "act_result",
+                                                        "req_id": req_id,
+                                                        "ok": true,
+                                                        "action": action,
+                                                        "error": Value::Null,
+                                                        "policy": policy,
+                                                        "round_summary": compact_round_summary(&updated),
+                                                        "round": if is_new_round { Some(updated.clone()) } else { None },
+                                                        "recent_bars": recent_bars,
+                                                        "features": features,
+                                                    });
+                                                    if send_json(&mut sender, &frame).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             Err(_) => {

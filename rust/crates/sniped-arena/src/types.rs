@@ -353,6 +353,70 @@ pub struct ArenaAgentIndicatorSeries {
     pub points: Vec<ArenaAgentIndicatorPoint>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ArenaSkillCode {
+    Overdrive,
+    Aegis,
+    Flip,
+    Lock,
+}
+
+impl ArenaSkillCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overdrive => "OVERDRIVE",
+            Self::Aegis => "AEGIS",
+            Self::Flip => "FLIP",
+            Self::Lock => "LOCK",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArenaCompactSkill {
+    pub code: ArenaSkillCode,
+    pub status: ArenaSkillState,
+}
+
+/// Zero-history, zero-indicator lightweight round summary for `lite=1` agent streams.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArenaLiteRoundSummary {
+    pub round_id: Uuid,
+    pub round_number: u32,
+    pub symbol: String,
+    pub status: ArenaRoundStatus,
+    pub end_reason: Option<ArenaEndReason>,
+    pub initial_margin: f64,
+    pub target_profit: f64,
+    pub base_leverage: u32,
+    pub effective_leverage: u32,
+    pub duration_seconds: f64,
+    pub remaining_seconds: f64,
+    pub timer_active: bool,
+    pub balance: f64,
+    pub unrealized_pnl: f64,
+    pub equity: f64,
+    pub net_pnl: f64,
+    pub peak_pnl: f64,
+    pub fee_group: String,
+    pub taker_fee_rate: f64,
+    pub fees_paid: f64,
+    pub trade_count: u32,
+    pub position_side: ArenaPositionSide,
+    pub position_stacks: usize,
+    pub entry_price: Option<f64>,
+    pub liquidation_price: Option<f64>,
+    pub target_price: Option<f64>,
+    pub mark_price: f64,
+    pub flow: f64,
+    pub trailing_lock_armed: bool,
+    pub trailing_peak_pnl: Option<f64>,
+    pub skills: [ArenaCompactSkill; 4],
+    pub events: Vec<ArenaEventItem>,
+    pub stats: ArenaPlayerStats,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArenaRoundSnapshot {
     pub round_id: Uuid,

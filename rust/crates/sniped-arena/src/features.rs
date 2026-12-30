@@ -66,6 +66,48 @@ impl Default for SmcTelemetryFeatures {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ArenaLiteFeatures {
+    pub mark_price: f64,
+    pub unrealized_roe_pct: f64,
+    pub vol_15s_bps: f64,
+}
+
+pub fn compute_lite_arena_features(
+    history: &[ArenaTickPoint],
+    mark: f64,
+    position_side: ArenaPositionSide,
+    initial_margin: f64,
+    net_pnl: f64,
+) -> ArenaLiteFeatures {
+    let win15: &[ArenaTickPoint] = if history.len() > 15 {
+        &history[history.len() - 15..]
+    } else {
+        history
+    };
+    let mut hi15 = f64::NEG_INFINITY;
+    let mut lo15 = f64::INFINITY;
+    for point in win15 {
+        hi15 = hi15.max(point.high);
+        lo15 = lo15.min(point.low);
+    }
+    let vol_15s_bps = if !win15.is_empty() && mark > 0.0 && hi15 >= lo15 {
+        ((hi15 - lo15) / mark) * 10_000.0
+    } else {
+        0.0
+    };
+    let roe_pct = if position_side != ArenaPositionSide::Flat && initial_margin > 0.0 {
+        (net_pnl / initial_margin) * 100.0
+    } else {
+        0.0
+    };
+    ArenaLiteFeatures {
+        mark_price: py_round(mark, 4),
+        unrealized_roe_pct: py_round(roe_pct, 2),
+        vol_15s_bps: py_round(vol_15s_bps, 2),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArenaFeatureVector {
     pub mark_price: f64,
@@ -269,7 +311,7 @@ fn passes_sweep_leg(
     amplitude >= required
 }
 
-fn compute_smc_summary(
+pub fn compute_smc_summary(
     bars: &[ArenaTickPoint],
     mark_price: f64,
     taker_fee_rate: f64,

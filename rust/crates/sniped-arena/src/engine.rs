@@ -9,8 +9,9 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::features::{compute_lite_arena_features, ArenaLiteFeatures};
 use crate::persistence::ArenaPersistenceNotifier;
-use crate::provider::ArenaMarket;
+use crate::provider::{ArenaMarket, MarketTickInputs};
 use crate::types::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +198,26 @@ impl UserState {
 }
 
 const MAX_RETAINED_SETTLED_ROUNDS_PER_USER: usize = 128;
+const HUD_HTTP_POLL_TTL_SECONDS: f64 = 12.0;
+
+#[derive(Debug, Default)]
+struct HudSubscriptionState {
+    ws_viewers: HashMap<(Uuid, String), usize>,
+    http_polls: HashMap<(Uuid, String), f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaLitePollResult {
+    pub round_id: Uuid,
+    pub status: ArenaRoundStatus,
+    pub position_side: ArenaPositionSide,
+    pub policy: ArenaAgentPolicy,
+    pub round_summary: ArenaLiteRoundSummary,
+    pub recent_bars: Vec<ArenaTickPoint>,
+    pub features: ArenaLiteFeatures,
+    pub hud_active: bool,
+    pub full_round_if_new: Option<ArenaRoundSnapshot>,
+}
 
 #[derive(Debug, Default)]
 struct InnerState {
@@ -251,6 +272,7 @@ pub struct ArenaEngine {
     clock: Arc<dyn ArenaClock>,
     market: Arc<dyn ArenaMarket>,
     state: Arc<Mutex<InnerState>>,
+    hud_subs: Arc<Mutex<HudSubscriptionState>>,
     persistence: Option<Arc<dyn ArenaPersistenceNotifier>>,
 }
 
@@ -298,8 +320,58 @@ impl ArenaEngine {
             clock,
             market,
             state: Arc::new(Mutex::new(InnerState::default())),
+            hud_subs: Arc::new(Mutex::new(HudSubscriptionState::default())),
             persistence: None,
         }
+    }
+
+    pub fn set_hud_ws_subscribed(&self, user_id: Uuid, symbol: &str, subscribed: bool) {
+        let norm = normalize_arena_symbol(symbol);
+        if norm.is_empty() {
+            return;
+        }
+        let mut guard = self.hud_subs.lock();
+        let key = (user_id, norm);
+        if subscribed {
+            *guard.ws_viewers.entry(key).or_insert(0) += 1;
+        } else if let Some(count) = guard.ws_viewers.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.ws_viewers.remove(&key);
+            }
+        }
+    }
+
+    pub fn touch_hud_http_poll(&self, user_id: Uuid, symbol: &str) {
+        let norm = normalize_arena_symbol(symbol);
+        if norm.is_empty() {
+            return;
+        }
+        let now_mono = self.clock.now_secs();
+        let mut guard = self.hud_subs.lock();
+        guard.http_polls.insert((user_id, norm), now_mono);
+        if guard.http_polls.len() > 256 {
+            guard
+                .http_polls
+                .retain(|_, last| now_mono - *last <= HUD_HTTP_POLL_TTL_SECONDS * 2.0);
+        }
+    }
+
+    pub fn is_hud_subscribed(&self, user_id: Uuid, symbol: &str) -> bool {
+        let norm = normalize_arena_symbol(symbol);
+        if norm.is_empty() {
+            return false;
+        }
+        let now_mono = self.clock.now_secs();
+        let guard = self.hud_subs.lock();
+        let key = (user_id, norm);
+        if guard.ws_viewers.get(&key).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        guard
+            .http_polls
+            .get(&key)
+            .is_some_and(|last| now_mono - *last <= HUD_HTTP_POLL_TTL_SECONDS)
     }
 
     pub fn with_persistence(
@@ -945,6 +1017,9 @@ impl ArenaEngine {
         let requested_symbol = symbol
             .map(normalize_arena_symbol)
             .filter(|sym| !sym.is_empty());
+        let pre_inputs = requested_symbol
+            .as_deref()
+            .map(|sym| (sym.to_string(), self.market.tick_inputs(sym)));
         let mut settled_dirty = false;
         let active_snapshot = {
             let mut guard = self.state.lock();
@@ -967,7 +1042,18 @@ impl ArenaEngine {
                     let prev_dirty = user.dirty_generation;
                     let record = rounds.get_mut(&round_id)?;
                     if record.status == ArenaRoundStatus::Running {
-                        tick_locked(record, user, self.market.as_ref(), now_mono, &now_utc);
+                        let fetched = match &pre_inputs {
+                            Some((sym, inp)) if *sym == record.symbol => Some(inp),
+                            _ => None,
+                        };
+                        tick_locked_with_opt_inputs(
+                            record,
+                            user,
+                            self.market.as_ref(),
+                            fetched,
+                            now_mono,
+                            &now_utc,
+                        );
                     }
                     let snap = build_snapshot(record, user, now_mono);
                     settled_dirty = user.dirty_generation != prev_dirty;
@@ -995,6 +1081,157 @@ impl ArenaEngine {
                 policy.base_leverage,
                 Some("AGENT".to_string()),
             ));
+        }
+        None
+    }
+
+    /// Ultra-lightweight agent poll for `lite=1` WS streams:
+    /// - Fetches market inputs outside `self.state` lock.
+    /// - Avoids cloning 300-bar history and 1,440-point indicator series on every tick.
+    /// - Avoids running 300-bar SMC computation on the server.
+    pub fn poll_agent_lite(
+        &self,
+        user_id: Uuid,
+        symbol: Option<&str>,
+        last_round_id: Option<Uuid>,
+        auto_create: bool,
+    ) -> Option<ArenaLitePollResult> {
+        let requested_symbol = symbol
+            .map(normalize_arena_symbol)
+            .filter(|sym| !sym.is_empty());
+        let pre_inputs = requested_symbol
+            .as_deref()
+            .map(|sym| (sym.to_string(), self.market.tick_inputs(sym)));
+        let mut settled_dirty = false;
+        let polled = {
+            let mut guard = self.state.lock();
+            let now_mono = self.clock.now_secs();
+            let now_utc = self.clock.now_utc_iso();
+            let target_symbol = requested_symbol
+                .clone()
+                .or_else(|| guard.user_active_symbol.get(&user_id).cloned());
+            let InnerState {
+                rounds,
+                active_rounds_by_user_symbol,
+                users,
+                ..
+            } = &mut *guard;
+            let active_id = target_symbol
+                .and_then(|sym| active_rounds_by_user_symbol.get(&(user_id, sym)).copied());
+            if let Some(round_id) = active_id {
+                if rounds.contains_key(&round_id) {
+                    let user = users.entry(user_id).or_default();
+                    let prev_dirty = user.dirty_generation;
+                    let record = rounds.get_mut(&round_id)?;
+                    if record.status == ArenaRoundStatus::Running {
+                        let fetched = match &pre_inputs {
+                            Some((sym, inp)) if *sym == record.symbol => Some(inp),
+                            _ => None,
+                        };
+                        tick_locked_with_opt_inputs(
+                            record,
+                            user,
+                            self.market.as_ref(),
+                            fetched,
+                            now_mono,
+                            &now_utc,
+                        );
+                    }
+                    settled_dirty = user.dirty_generation != prev_dirty;
+                    let policy = user.policy().clone();
+                    let round_summary = build_lite_round_summary(record, user, now_mono);
+                    let recent_start = record.history.len().saturating_sub(3);
+                    let recent_bars = record.history[recent_start..].to_vec();
+                    let features = compute_lite_arena_features(
+                        &record.history,
+                        round_summary.mark_price,
+                        record.position_side,
+                        record.initial_margin,
+                        round_summary.net_pnl,
+                    );
+                    let full_round_if_new = if last_round_id != Some(record.round_id) {
+                        Some(build_snapshot(record, user, now_mono))
+                    } else {
+                        None
+                    };
+                    Some((
+                        record.round_id,
+                        record.status,
+                        record.position_side,
+                        record.symbol.clone(),
+                        policy,
+                        round_summary,
+                        recent_bars,
+                        features,
+                        full_round_if_new,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if settled_dirty {
+            self.notify_user_dirty(user_id);
+        }
+        if let Some((
+            round_id,
+            status,
+            position_side,
+            sym,
+            policy,
+            round_summary,
+            recent_bars,
+            features,
+            full_round_if_new,
+        )) = polled
+        {
+            let hud_active = self.is_hud_subscribed(user_id, &sym);
+            return Some(ArenaLitePollResult {
+                round_id,
+                status,
+                position_side,
+                policy,
+                round_summary,
+                recent_bars,
+                features,
+                hud_active,
+                full_round_if_new,
+            });
+        }
+        if auto_create {
+            let policy = self.get_policy(user_id);
+            let chosen_symbol = requested_symbol.unwrap_or_else(|| policy.symbol.clone());
+            let snap = self.start_round(
+                user_id,
+                &chosen_symbol,
+                f64::from(policy.initial_margin),
+                policy.base_leverage,
+                Some("AGENT".to_string()),
+            );
+            let hud_active = self.is_hud_subscribed(user_id, &snap.symbol);
+            let round_summary = lite_summary_from_snapshot(&snap);
+            let recent_start = snap.history.len().saturating_sub(3);
+            let recent_bars = snap.history[recent_start..].to_vec();
+            let features = compute_lite_arena_features(
+                &snap.history,
+                snap.mark_price,
+                snap.position_side,
+                snap.initial_margin,
+                snap.net_pnl,
+            );
+            return Some(ArenaLitePollResult {
+                round_id: snap.round_id,
+                status: snap.status,
+                position_side: snap.position_side,
+                policy,
+                round_summary,
+                recent_bars,
+                features,
+                hud_active,
+                full_round_if_new: Some(snap),
+            });
         }
         None
     }
@@ -2632,16 +2869,34 @@ fn tick_locked(
     now_mono: f64,
     now_utc: &str,
 ) {
-    let sample = market.sample(&record.symbol);
-    let price = sample.price;
-    let flow = sample.flow;
+    tick_locked_with_opt_inputs(record, user, market, None, now_mono, now_utc);
+}
+
+fn tick_locked_with_opt_inputs(
+    record: &mut RoundRecord,
+    user: &mut UserState,
+    market: &dyn ArenaMarket,
+    pre_inputs: Option<&MarketTickInputs>,
+    now_mono: f64,
+    now_utc: &str,
+) {
+    let owned_inputs;
+    let inputs = match pre_inputs {
+        Some(inp) => inp,
+        None => {
+            owned_inputs = market.tick_inputs(&record.symbol);
+            &owned_inputs
+        }
+    };
+    let price = inputs.sample.price;
+    let flow = inputs.sample.flow;
     record.last_price = price;
     record.last_flow = flow;
-    record.dimensions = sample.dimensions;
+    record.dimensions = inputs.sample.dimensions.clone();
     let now_text = now_utc.to_string();
-    let latest_candle = market.latest_candle(&record.symbol);
-    let live_bbo = market
-        .bbo(&record.symbol)
+    let latest_candle = inputs.latest_candle.clone();
+    let live_bbo = inputs
+        .bbo
         .and_then(|(bid, ask)| sanitize_bbo(Some(bid), Some(ask)))
         .or_else(|| {
             latest_candle
@@ -2873,6 +3128,165 @@ fn build_skills(record: &RoundRecord, _now_mono: f64) -> Vec<ArenaSkillSnapshot>
             remaining_seconds: 0.0,
         },
     ]
+}
+
+fn build_compact_skills(record: &RoundRecord) -> [ArenaCompactSkill; 4] {
+    let pyramid_status = if record.pyramid_used {
+        ArenaSkillState::Used
+    } else {
+        ArenaSkillState::Ready
+    };
+    let trim_status = if record.trim_used {
+        ArenaSkillState::Used
+    } else {
+        ArenaSkillState::Ready
+    };
+    let flip_status = if record.flip_used {
+        ArenaSkillState::Used
+    } else {
+        ArenaSkillState::Ready
+    };
+    let lock_status = if record.trailing_lock_armed {
+        ArenaSkillState::Active
+    } else if record.lock_used {
+        ArenaSkillState::Used
+    } else {
+        ArenaSkillState::Ready
+    };
+    [
+        ArenaCompactSkill {
+            code: ArenaSkillCode::Overdrive,
+            status: pyramid_status,
+        },
+        ArenaCompactSkill {
+            code: ArenaSkillCode::Aegis,
+            status: trim_status,
+        },
+        ArenaCompactSkill {
+            code: ArenaSkillCode::Flip,
+            status: flip_status,
+        },
+        ArenaCompactSkill {
+            code: ArenaSkillCode::Lock,
+            status: lock_status,
+        },
+    ]
+}
+
+fn build_lite_round_summary(
+    record: &RoundRecord,
+    user: &UserState,
+    now_mono: f64,
+) -> ArenaLiteRoundSummary {
+    let upnl = if record.status == ArenaRoundStatus::Running {
+        compute_unrealized_pnl(record)
+    } else {
+        0.0
+    };
+    let equity = (record.balance + upnl).max(0.0);
+    let net_pnl = equity - record.initial_margin;
+    let remaining = remaining_hold_seconds(record, now_mono);
+    let timer_active =
+        record.status == ArenaRoundStatus::Running && record.position_side != ArenaPositionSide::Flat;
+    let (liquidation_price, target_price) = compute_reference_prices(record);
+    let (fee_group, taker_fee_rate) = resolve_fee_group(&record.symbol);
+    ArenaLiteRoundSummary {
+        round_id: record.round_id,
+        round_number: record.round_number,
+        symbol: record.symbol.clone(),
+        status: record.status,
+        end_reason: record.end_reason,
+        initial_margin: record.initial_margin,
+        target_profit: record.target_profit,
+        base_leverage: record.base_leverage,
+        effective_leverage: effective_leverage(record),
+        duration_seconds: MAX_HOLD_SECONDS,
+        remaining_seconds: py_round(remaining, 1),
+        timer_active,
+        balance: py_round(record.balance, 2),
+        unrealized_pnl: py_round(upnl, 2),
+        equity: py_round(equity, 2),
+        net_pnl: py_round(net_pnl, 2),
+        peak_pnl: py_round(record.peak_pnl, 2),
+        fee_group: fee_group.to_string(),
+        taker_fee_rate,
+        fees_paid: py_round(record.fees_paid, 2),
+        trade_count: record.trade_count,
+        position_side: record.position_side,
+        position_stacks: record.position_stacks,
+        entry_price: record.entry_price.map(|value| py_round(value, 4)),
+        liquidation_price,
+        target_price,
+        mark_price: py_round(record.last_price, 4),
+        flow: py_round(record.last_flow, 4),
+        trailing_lock_armed: record.trailing_lock_armed,
+        trailing_peak_pnl: record.trailing_peak_pnl.map(|value| py_round(value, 2)),
+        skills: build_compact_skills(record),
+        events: record.events.iter().rev().take(8).cloned().collect(),
+        stats: to_stats(&user.stats),
+    }
+}
+
+pub fn lite_summary_from_snapshot(snap: &ArenaRoundSnapshot) -> ArenaLiteRoundSummary {
+    let find_skill = |code: &str| {
+        snap.skills
+            .iter()
+            .find(|sk| sk.code == code)
+            .map(|sk| sk.status)
+            .unwrap_or(ArenaSkillState::Ready)
+    };
+    ArenaLiteRoundSummary {
+        round_id: snap.round_id,
+        round_number: snap.round_number,
+        symbol: snap.symbol.clone(),
+        status: snap.status,
+        end_reason: snap.end_reason,
+        initial_margin: snap.initial_margin,
+        target_profit: snap.target_profit,
+        base_leverage: snap.base_leverage,
+        effective_leverage: snap.effective_leverage,
+        duration_seconds: snap.duration_seconds,
+        remaining_seconds: snap.remaining_seconds,
+        timer_active: snap.timer_active,
+        balance: snap.balance,
+        unrealized_pnl: snap.unrealized_pnl,
+        equity: snap.equity,
+        net_pnl: snap.net_pnl,
+        peak_pnl: snap.peak_pnl,
+        fee_group: snap.fee_group.clone(),
+        taker_fee_rate: snap.taker_fee_rate,
+        fees_paid: snap.fees_paid,
+        trade_count: snap.trade_count,
+        position_side: snap.position_side,
+        position_stacks: snap.position_stacks,
+        entry_price: snap.entry_price,
+        liquidation_price: snap.liquidation_price,
+        target_price: snap.target_price,
+        mark_price: snap.mark_price,
+        flow: snap.flow,
+        trailing_lock_armed: snap.trailing_lock_armed,
+        trailing_peak_pnl: snap.trailing_peak_pnl,
+        skills: [
+            ArenaCompactSkill {
+                code: ArenaSkillCode::Overdrive,
+                status: find_skill("OVERDRIVE"),
+            },
+            ArenaCompactSkill {
+                code: ArenaSkillCode::Aegis,
+                status: find_skill("AEGIS"),
+            },
+            ArenaCompactSkill {
+                code: ArenaSkillCode::Flip,
+                status: find_skill("FLIP"),
+            },
+            ArenaCompactSkill {
+                code: ArenaSkillCode::Lock,
+                status: find_skill("LOCK"),
+            },
+        ],
+        events: snap.events.iter().take(8).cloned().collect(),
+        stats: snap.stats.clone(),
+    }
 }
 
 fn build_snapshot(record: &RoundRecord, user: &mut UserState, now_mono: f64) -> ArenaRoundSnapshot {

@@ -503,6 +503,9 @@ pub async fn get_active_round(
     let round = state
         .arena
         .get_active_round_for_symbol(principal.user_id, symbol, auto_start);
+    if let Some(snap) = &round {
+        state.arena.touch_hud_http_poll(principal.user_id, &snap.symbol);
+    }
     let policy = state.arena.get_policy(principal.user_id);
     let triggers = state.arena.get_triggers(principal.user_id);
     Json(ActiveRoundResponse {
@@ -527,7 +530,12 @@ pub async fn get_round(
         Err(response) => return response,
     };
     match state.arena.get_round(principal.user_id, round_id) {
-        Ok(snapshot) => Json(snapshot).into_response(),
+        Ok(snapshot) => {
+            state
+                .arena
+                .touch_hud_http_poll(principal.user_id, &snapshot.symbol);
+            Json(snapshot).into_response()
+        }
         Err(error) => map_arena_error(error),
     }
 }

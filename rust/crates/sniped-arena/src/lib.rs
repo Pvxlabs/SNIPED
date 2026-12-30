@@ -8,13 +8,15 @@ pub mod provider;
 pub mod types;
 
 pub use engine::{
-    ActionOptions, ArenaClock, ArenaEngine, ArenaError, ManualArenaClock, SystemArenaClock,
+    lite_summary_from_snapshot, ActionOptions, ArenaClock, ArenaEngine, ArenaError,
+    ArenaLitePollResult, ManualArenaClock, SystemArenaClock,
 };
 pub use features::{
-    compute_arena_features, ArenaFeatureVector, SmcLevelZone, SmcTelemetryFeatures,
+    compute_arena_features, compute_lite_arena_features, compute_smc_summary, ArenaFeatureVector,
+    ArenaLiteFeatures, SmcLevelZone, SmcTelemetryFeatures,
 };
 pub use persistence::{
     ArenaPersistenceNotifier, AtomicJsonArenaFile, DEFAULT_ARENA_STATE_PATH,
 };
-pub use provider::{ArenaMarket, MarketEngineAdapter, MarketSample};
+pub use provider::{ArenaMarket, MarketEngineAdapter, MarketSample, MarketTickInputs};
 pub use types::*;
