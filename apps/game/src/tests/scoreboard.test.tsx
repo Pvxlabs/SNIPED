@@ -181,11 +181,23 @@ function makeScoreboard(
   };
 }
 
+function setDocumentVisibility(state: 'visible' | 'hidden'): void {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
 describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
   });
 
   it('labels right-rail global cumulative panel as ACCOUNT NET PnL without standalone TAKER FEES row', async () => {
@@ -668,5 +680,181 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       'https://sniped.example/api/v1/arena/leaderboard/c2a95b39-7c57-4697-bc09-f4dd5ea540e4/scoreboard?limit=250',
     );
     expect((secondCallInit.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  it('pauses 10s polling across leaderboard, drilldown, and MY LEDGER while hidden and refreshes visible views immediately with stale seq protection', async () => {
+    vi.useFakeTimers();
+    const makeLeaderboard = (equity: number): ArenaLeaderboardResponse => ({
+      updated_at: '2026-12-29T12:00:00Z',
+      total_players: 1,
+      active_players: 1,
+      entries: [
+        {
+          rank: 1,
+          user_id: 'u-alpha',
+          username: 'alpha_pilot',
+          display_name: 'Alpha Pilot',
+          is_self: true,
+          initial_capital: 1000,
+          current_equity: equity,
+          cumulative_net_pnl: equity - 1000,
+          roi_pct: ((equity - 1000) / 1000) * 100,
+          total_rounds: 1,
+          wins: 1,
+          losses: 0,
+          win_rate_pct: 100,
+          payoff_ratio: null,
+          profit_factor: null,
+          max_dd_pct: 0,
+          net_ev_usd: 0,
+          active_arenas: 72,
+          actor_tags: ['HUMAN'],
+          last_settled_at: null,
+        },
+      ],
+    });
+    let resolveVisibleLb!: (value: ArenaLeaderboardResponse) => void;
+    let resolveManualLb!: (value: ArenaLeaderboardResponse) => void;
+    const getLeaderboard = vi
+      .fn()
+      .mockResolvedValueOnce(makeLeaderboard(1000))
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaLeaderboardResponse>((resolve) => {
+            resolveVisibleLb = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaLeaderboardResponse>((resolve) => {
+            resolveManualLb = resolve;
+          }),
+      );
+    const playerDrill: ArenaPlayerScoreboardResponse = {
+      ...makeScoreboard(),
+      user_id: 'u-alpha',
+      username: 'alpha_pilot',
+      display_name: 'Alpha Pilot',
+      is_self: true,
+      active_arenas: 72,
+      actor_tags: ['HUMAN'],
+      last_settled_at: null,
+    };
+    const getPlayerScoreboard = vi.fn().mockResolvedValue(playerDrill);
+    const getScoreboard = vi.fn().mockResolvedValue(makeScoreboard());
+    const client = {
+      baseUrl: '',
+      getLeaderboard,
+      getPlayerScoreboard,
+      getScoreboard,
+    } as unknown as ArenaApiClient;
+
+    render(
+      <ScoreboardView
+        client={client}
+        accessToken="tok-vis-sb"
+        fallbackStats={null}
+        onBack={vi.fn()}
+        onUnauthorized={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getLeaderboard).toHaveBeenCalledTimes(1);
+    const view = screen.getByTestId('arena-scoreboard-view');
+    expect(
+      within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
+        'leaderboard-row-alpha_pilot',
+      ).textContent,
+    ).toContain('$1,000.00');
+
+    // LEADERBOARD: hidden pauses the 10s interval completely.
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(getLeaderboard).toHaveBeenCalledTimes(1);
+
+    // Returning visible fires one silent refresh immediately (no REFRESHING label).
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getLeaderboard).toHaveBeenCalledTimes(2);
+    expect(within(view).getByTestId('scoreboard-refresh-btn').textContent).toBe('REFRESH');
+
+    // A newer refresh supersedes the visible-triggered request; the stale one must be dropped.
+    fireEvent.click(within(view).getByTestId('scoreboard-refresh-btn'));
+    expect(getLeaderboard).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveManualLb(makeLeaderboard(1100));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
+        'leaderboard-row-alpha_pilot',
+      ).textContent,
+    ).toContain('$1,100.00');
+    await act(async () => {
+      resolveVisibleLb(makeLeaderboard(900));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
+        'leaderboard-row-alpha_pilot',
+      ).textContent,
+    ).toContain('$1,100.00');
+
+    // Drill-down view: hidden pauses and visible refreshes immediately.
+    fireEvent.click(
+      within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
+        'leaderboard-row-alpha_pilot',
+      ),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getPlayerScoreboard).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(getPlayerScoreboard).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getPlayerScoreboard).toHaveBeenCalledTimes(2);
+
+    // MY LEDGER view: hidden pauses and visible refreshes immediately.
+    fireEvent.click(within(view).getByTestId('scoreboard-tab-my-ledger'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getScoreboard).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(getScoreboard).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getScoreboard).toHaveBeenCalledTimes(2);
   });
 });

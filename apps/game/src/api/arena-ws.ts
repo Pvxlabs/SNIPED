@@ -158,6 +158,7 @@ export interface ArenaStreamClientConfig {
   readonly symbol?: string | null;
   readonly roundId?: string | null;
   readonly heartbeatIntervalMs?: number;
+  readonly connectTimeoutMs?: number;
   readonly reconnectInitialDelayMs?: number;
   readonly reconnectMaximumDelayMs?: number;
   readonly socketFactory?: ArenaStreamSocketFactory;
@@ -227,6 +228,7 @@ export function createArenaStreamClient(
 
 export class ArenaStreamClient {
   private readonly heartbeatIntervalMs: number;
+  private readonly connectTimeoutMs: number;
   private readonly reconnectInitialDelayMs: number;
   private readonly reconnectMaximumDelayMs: number;
   private readonly socketFactory: ArenaStreamSocketFactory;
@@ -236,6 +238,8 @@ export class ArenaStreamClient {
     socketFactory?: ArenaStreamSocketFactory,
   ) {
     this.heartbeatIntervalMs = config.heartbeatIntervalMs ?? ARENA_STREAM_HEARTBEAT_MS;
+    this.connectTimeoutMs =
+      config.connectTimeoutMs ?? Math.max(this.heartbeatIntervalMs, 8_000);
     this.reconnectInitialDelayMs = config.reconnectInitialDelayMs ?? 500;
     this.reconnectMaximumDelayMs = config.reconnectMaximumDelayMs ?? 8_000;
     this.socketFactory =
@@ -254,6 +258,7 @@ export class ArenaStreamClient {
       this.socketFactory,
       handlers,
       this.heartbeatIntervalMs,
+      this.connectTimeoutMs,
       this.reconnectInitialDelayMs,
       this.reconnectMaximumDelayMs,
     );
@@ -263,6 +268,7 @@ export class ArenaStreamClient {
 class ManagedArenaStreamConnection implements ArenaStreamConnection {
   private socket: ArenaStreamSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -273,6 +279,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
     private readonly socketFactory: ArenaStreamSocketFactory,
     private readonly handlers: ArenaStreamHandlers,
     private readonly heartbeatIntervalMs: number,
+    private readonly connectTimeoutMs: number,
     private readonly reconnectInitialDelayMs: number,
     private readonly reconnectMaximumDelayMs: number,
   ) {
@@ -282,6 +289,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
   disconnect(): void {
     this.disconnected = true;
     this.clearReconnectTimer();
+    this.clearConnectTimeoutTimer();
     this.clearHeartbeatTimer();
     this.clearHeartbeatWatchdog();
     const socket = this.socket;
@@ -302,6 +310,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
 
   private open(state: ArenaStreamConnectionState): void {
     if (this.disconnected) return;
+    this.clearConnectTimeoutTimer();
     this.handlers.onConnectionState?.(state);
     let socket: ArenaStreamSocket;
     try {
@@ -314,9 +323,11 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
       return;
     }
     this.socket = socket;
+    this.armConnectTimeout(socket);
 
     socket.onopen = () => {
       if (this.disconnected || socket !== this.socket) return;
+      this.clearConnectTimeoutTimer();
       this.reconnectAttempt = 0;
       this.handlers.onConnectionState?.('CONNECTED');
       this.startHeartbeat();
@@ -336,6 +347,7 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
     socket.onclose = () => {
       if (this.disconnected || socket !== this.socket) return;
       this.socket = null;
+      this.clearConnectTimeoutTimer();
       this.clearHeartbeatTimer();
       this.clearHeartbeatWatchdog();
       this.scheduleReconnect();
@@ -360,6 +372,20 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
       return;
     }
     this.handlers.onPong?.();
+  }
+
+  private armConnectTimeout(socket: ArenaStreamSocket): void {
+    this.clearConnectTimeoutTimer();
+    if (this.disconnected || this.connectTimeoutMs <= 0) return;
+    this.connectTimeoutTimer = setTimeout(() => {
+      this.connectTimeoutTimer = null;
+      if (this.disconnected || socket !== this.socket) return;
+      this.socket = null;
+      this.clearHeartbeatTimer();
+      this.clearHeartbeatWatchdog();
+      this.detachAndCloseSocket(socket, 'Connection timeout.');
+      this.scheduleReconnect();
+    }, this.connectTimeoutMs);
   }
 
   private startHeartbeat(): void {
@@ -406,6 +432,13 @@ class ManagedArenaStreamConnection implements ArenaStreamConnection {
       socket.close(4000, reason);
     } catch {
       // Socket may already be closed.
+    }
+  }
+
+  private clearConnectTimeoutTimer(): void {
+    if (this.connectTimeoutTimer !== null) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
     }
   }
 

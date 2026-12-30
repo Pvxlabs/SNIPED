@@ -468,6 +468,125 @@ describe('ArenaStreamClient', () => {
     connection.disconnect();
   });
 
+  it('times out a handshake that never opens using the max(heartbeat, 8s) default, closes with 4000 and reconnects', () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const factory: ArenaStreamSocketFactory = (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    };
+    const onConnectionState = vi.fn();
+    const connection = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-connect-timeout',
+        symbol: 'ETH-USDT',
+        heartbeatIntervalMs: 1_000,
+        reconnectInitialDelayMs: 100,
+        reconnectMaximumDelayMs: 400,
+      },
+      factory,
+    ).connect({ onConnectionState });
+
+    expect(sockets).toHaveLength(1);
+    vi.advanceTimersByTime(7_999);
+    expect(sockets[0].closeCalls).toHaveLength(0);
+    expect(onConnectionState).not.toHaveBeenCalledWith('RECONNECTING');
+
+    vi.advanceTimersByTime(1);
+    expect(sockets[0].closeCalls).toHaveLength(1);
+    expect(sockets[0].closeCalls[0]?.code).toBe(4000);
+    expect(sockets[0].onopen).toBeNull();
+    expect(sockets[0].onmessage).toBeNull();
+    expect(sockets[0].onerror).toBeNull();
+    expect(sockets[0].onclose).toBeNull();
+    expect(onConnectionState).toHaveBeenCalledWith('RECONNECTING');
+
+    vi.advanceTimersByTime(100);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].closeCalls).toHaveLength(0);
+    connection.disconnect();
+  });
+
+  it('clears the handshake timeout on open and never leaks it across disconnect races', () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const factory: ArenaStreamSocketFactory = (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    };
+
+    // Opening in time must clear the connect timeout.
+    const openedState = vi.fn();
+    const opened = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-open-clears',
+        heartbeatIntervalMs: 0,
+        connectTimeoutMs: 1_000,
+        reconnectInitialDelayMs: 100,
+      },
+      factory,
+    ).connect({ onConnectionState: openedState });
+    sockets[0].open();
+    vi.advanceTimersByTime(5_000);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].closeCalls).toHaveLength(0);
+    expect(openedState).not.toHaveBeenCalledWith('RECONNECTING');
+    opened.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Disconnecting before the timeout fires must clear the timer.
+    const earlyState = vi.fn();
+    const early = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-disconnect-early',
+        heartbeatIntervalMs: 0,
+        connectTimeoutMs: 1_000,
+        reconnectInitialDelayMs: 100,
+      },
+      factory,
+    ).connect({ onConnectionState: earlyState });
+    expect(sockets).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(1);
+    early.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(5_000);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].closeCalls).toHaveLength(1);
+    expect(sockets[1].closeCalls[0]?.code).toBe(1000);
+    expect(earlyState).not.toHaveBeenCalledWith('RECONNECTING');
+    expect(earlyState).toHaveBeenLastCalledWith('DISCONNECTED');
+
+    // Disconnecting after the timeout fired but before backoff reconnect must clear the reconnect timer.
+    const lateState = vi.fn();
+    const late = createArenaStreamClient(
+      {
+        realtimeBaseUrl: 'wss://sniped.example.test',
+        accessToken: 'tok-disconnect-late',
+        heartbeatIntervalMs: 0,
+        connectTimeoutMs: 1_000,
+        reconnectInitialDelayMs: 200,
+      },
+      factory,
+    ).connect({ onConnectionState: lateState });
+    expect(sockets).toHaveLength(3);
+    vi.advanceTimersByTime(1_000);
+    expect(sockets[2].closeCalls).toHaveLength(1);
+    expect(sockets[2].closeCalls[0]?.code).toBe(4000);
+    expect(lateState).toHaveBeenCalledWith('RECONNECTING');
+    expect(vi.getTimerCount()).toBe(1);
+    late.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(5_000);
+    expect(sockets).toHaveLength(3);
+    expect(lateState).toHaveBeenLastCalledWith('DISCONNECTED');
+    expect(lateState.mock.calls.filter((call) => call[0] === 'RECONNECTING')).toHaveLength(1);
+  });
+
   it('never trips the watchdog after disconnect, while CONNECTING, or when heartbeats are disabled', () => {
     vi.useFakeTimers();
     const sockets: FakeSocket[] = [];
@@ -484,6 +603,7 @@ describe('ArenaStreamClient', () => {
         realtimeBaseUrl: 'wss://sniped.example.test',
         accessToken: 'tok-connecting',
         heartbeatIntervalMs: 1_000,
+        connectTimeoutMs: 60_000,
         reconnectInitialDelayMs: 100,
       },
       factory,

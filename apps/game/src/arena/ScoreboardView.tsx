@@ -11,6 +11,21 @@ import {
   type ArenaScoreboardSymbolRow,
 } from '../api/arena-client.ts';
 
+function isPageHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function listenForPageVisible(onVisible: () => void): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const listener = () => {
+    if (document.visibilityState === 'visible') {
+      onVisible();
+    }
+  };
+  document.addEventListener('visibilitychange', listener);
+  return () => document.removeEventListener('visibilitychange', listener);
+}
+
 export interface ScoreboardViewProps {
   readonly client: ArenaApiClient;
   readonly accessToken: string | null;
@@ -476,10 +491,15 @@ export function ScoreboardView({
     }
     void loadLeaderboard(lbDataRef.current !== null);
     const timer = window.setInterval(() => {
+      if (isPageHidden()) return;
       void loadLeaderboard(true);
     }, SCOREBOARD_REFRESH_INTERVAL_MS);
+    const stopVisibility = listenForPageVisible(() => {
+      void loadLeaderboard(true);
+    });
     return () => {
       window.clearInterval(timer);
+      stopVisibility();
       lbSeqRef.current += 1;
     };
   }, [activeTab, drillTarget, loadLeaderboard, supportsLeaderboard]);
@@ -494,10 +514,15 @@ export function ScoreboardView({
     }
     void loadDrillScoreboard(drillUserId, false);
     const timer = window.setInterval(() => {
+      if (isPageHidden()) return;
       void loadDrillScoreboard(drillUserId, true);
     }, SCOREBOARD_REFRESH_INTERVAL_MS);
+    const stopVisibility = listenForPageVisible(() => {
+      void loadDrillScoreboard(drillUserId, true);
+    });
     return () => {
       window.clearInterval(timer);
+      stopVisibility();
       drillSeqRef.current += 1;
     };
   }, [activeTab, drillUserId, loadDrillScoreboard]);
@@ -516,10 +541,15 @@ export function ScoreboardView({
       };
     }
     const timer = window.setInterval(() => {
+      if (isPageHidden()) return;
       void loadMyScoreboard(true);
     }, SCOREBOARD_REFRESH_INTERVAL_MS);
+    const stopVisibility = listenForPageVisible(() => {
+      void loadMyScoreboard(true);
+    });
     return () => {
       window.clearInterval(timer);
+      stopVisibility();
       mySeqRef.current += 1;
     };
   }, [accessToken, activeTab, loadMyScoreboard]);

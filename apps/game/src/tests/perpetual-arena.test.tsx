@@ -101,11 +101,23 @@ function makeSnapshot(overrides: Partial<ArenaRoundSnapshot> = {}): ArenaRoundSn
   };
 }
 
+function setDocumentVisibility(state: 'visible' | 'hidden'): void {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
 describe('PerpetualArena', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
   });
 
   it('starts a 60s 10 USDT 50x round, executes LONG and PYRAMID (OVERDRIVE wire code), and starts next round on WIN', async () => {
@@ -501,7 +513,7 @@ describe('PerpetualArena', () => {
     expect(markText()).not.toBe('$2,500.50');
   });
 
-  it('silently refreshes 1M candles every 30s and drops stale out-of-order responses', async () => {
+  it('silently refreshes 1M candles every 30s while serializing in-flight requests', async () => {
     vi.useFakeTimers();
     const snap = makeSnapshot();
     const makeCandle = (timestamp: string, close: number): ArenaCandle => ({
@@ -586,29 +598,33 @@ describe('PerpetualArena', () => {
     expect(getCandles).toHaveBeenCalledTimes(2);
     expect(loadingText()).toBe('');
 
+    // A second interval while request #2 is still pending must be throttled.
+    await act(async () => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(getCandles).toHaveBeenCalledTimes(2);
+    expect(loadingText()).toBe('');
+
+    await act(async () => {
+      resolveSecond([
+        makeCandle('2026-12-25T10:00:00Z', 100),
+        makeCandle('2026-12-25T10:01:00Z', 101),
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderedCandles()).toBe('2');
+    expect(loadingText()).toBe('');
+
     await act(async () => {
       vi.advanceTimersByTime(30000);
     });
     expect(getCandles).toHaveBeenCalledTimes(3);
-    expect(loadingText()).toBe('');
-
-    // Newest response resolves first, older slow response resolves later and is dropped.
     await act(async () => {
       resolveThird([
         makeCandle('2026-12-25T10:00:00Z', 100),
         makeCandle('2026-12-25T10:01:00Z', 101),
         makeCandle('2026-12-25T10:02:00Z', 102),
-      ]);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(renderedCandles()).toBe('3');
-    expect(loadingText()).toBe('');
-
-    await act(async () => {
-      resolveSecond([
-        makeCandle('2026-12-25T10:00:00Z', 90),
-        makeCandle('2026-12-25T10:01:00Z', 91),
       ]);
       await Promise.resolve();
       await Promise.resolve();
@@ -1234,5 +1250,483 @@ describe('PerpetualArena', () => {
     // Attaches directly to ZEC-USDT's running round without starting a new round or closing ETH-USDT!
     expect(startRound).not.toHaveBeenCalled();
     expect(submitAction).not.toHaveBeenCalled();
+  });
+
+  it('throttles in-flight 1M candle polling across intervals and drops stale seq after symbol switch', async () => {
+    vi.useFakeTimers();
+    const ethSnap = makeSnapshot({
+      round_id: 'round-candle-eth',
+      symbol: 'ETH-USDT',
+      mark_price: 2500.5,
+    });
+    const btcSnap = makeSnapshot({
+      round_id: 'round-candle-btc',
+      symbol: 'BTC-USDT',
+      mark_price: 95000,
+    });
+    const makeCandle = (timestamp: string, close: number): ArenaCandle => ({
+      open: close,
+      high: close + 1,
+      low: close - 1,
+      close,
+      volume: 10,
+      flow: 0.1,
+      timestamp,
+    });
+    let resolveFirst!: (rows: ArenaCandle[]) => void;
+    let resolveSecond!: (rows: ArenaCandle[]) => void;
+    let resolveThird!: (rows: ArenaCandle[]) => void;
+    const getCandles = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaCandle[]>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaCandle[]>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaCandle[]>((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValueOnce(ethSnap).mockResolvedValueOnce(btcSnap),
+      getRound: vi.fn().mockImplementation(() => new Promise<ArenaRoundSnapshot>(() => {})),
+      submitAction: vi.fn().mockResolvedValue(ethSnap),
+      getCandles,
+    } as unknown as ArenaApiClient;
+    const onUnauthorized = vi.fn();
+
+    const { rerender } = render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-throttle-candles"
+        symbol="ETH-USDT"
+        onUnauthorized={onUnauthorized}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByTestId('chart-tf-1m'));
+    expect(getCandles).toHaveBeenCalledTimes(1);
+
+    // A slow request spanning two 30s intervals must not spawn overlapping polls.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(getCandles).toHaveBeenCalledTimes(1);
+
+    // Once it settles, finally clears inFlight and the next interval polls again.
+    await act(async () => {
+      resolveFirst([
+        makeCandle('2026-12-25T10:00:00Z', 100),
+        makeCandle('2026-12-25T10:01:00Z', 101),
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(getCandles).toHaveBeenCalledTimes(2);
+
+    // Switching symbols while request #2 is in flight starts the new first frame immediately.
+    await act(async () => {
+      rerender(
+        <PerpetualArena
+          client={client}
+          accessToken="tok-throttle-candles"
+          symbol="BTC-USDT"
+          onUnauthorized={onUnauthorized}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getCandles).toHaveBeenCalledTimes(3);
+    expect(getCandles).toHaveBeenLastCalledWith('BTC-USDT', '1m', 120);
+
+    const renderedCandles = () =>
+      screen.getByTestId('arena-chart-canvas').getAttribute('data-rendered-candles');
+    await act(async () => {
+      resolveThird([
+        makeCandle('2026-12-25T10:00:00Z', 100),
+        makeCandle('2026-12-25T10:01:00Z', 101),
+        makeCandle('2026-12-25T10:02:00Z', 102),
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderedCandles()).toBe('3');
+
+    // Stale ETH response carries an older seq and must be dropped.
+    await act(async () => {
+      resolveSecond([makeCandle('2026-12-25T10:00:00Z', 99)]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderedCandles()).toBe('3');
+  });
+
+  it('throttles in-flight 3s market modal polling across intervals and drops stale seq after close', async () => {
+    vi.useFakeTimers();
+    const snap = makeSnapshot();
+    const client = {
+      baseUrl: 'https://sniped.test',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockResolvedValue(snap),
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+
+    const makePayload = (mark: number) => ({
+      markets: [
+        {
+          symbol: 'ETH-USDT',
+          category: 'CRYPTO',
+          fee_group: 'A',
+          taker_fee_rate: 0.00015,
+          taker_fee_bps: 1.5,
+          round_trip_fee_bps: 3.0,
+          mark_price: mark,
+          change_60s_pct: 0.1,
+          vol_60s_bps: 8.1,
+          vol_5m_bps: 19.4,
+          volume_60s_usdt: 145000,
+          available: true,
+        },
+      ],
+    });
+    const response = (mark: number) =>
+      new Response(JSON.stringify(makePayload(mark)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    let resolveFirst!: (res: Response) => void;
+    let resolveSecond!: (res: Response) => void;
+    let resolveThird!: (res: Response) => void;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-throttle-markets"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Slow initial fetch spans two 3s intervals -> only one request in flight.
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(response(2500.5));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(dialog).getByText('$2,500.50')).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Close while request #2 is pending: cleanup bumps seq, late response must be dropped.
+    fireEvent.click(within(dialog).getByRole('button', { name: /Close/i }));
+    await act(async () => {
+      resolveSecond(response(1999));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const reopened = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(within(reopened).getByText('$2,500.50')).toBeTruthy();
+    expect(within(reopened).queryByText('$1,999.00')).toBeNull();
+
+    // Reopen request #3 is also throttled while in flight and finally resets on settle.
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveThird(response(2512.75));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(reopened).getByText('$2,512.75')).toBeTruthy();
+  });
+
+  it('pauses 250ms fallback polling while hidden and refreshes immediately on visible', async () => {
+    vi.useFakeTimers();
+    const snap = makeSnapshot();
+    const getRound = vi.fn().mockResolvedValue(snap);
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound,
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-vis-fallback"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1_500);
+    });
+    expect(getRound).not.toHaveBeenCalled();
+
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getRound).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getRound.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('pauses 1M candle polling while hidden and refreshes immediately on visible with stale seq protection', async () => {
+    vi.useFakeTimers();
+    const snap = makeSnapshot();
+    const makeCandle = (timestamp: string, close: number): ArenaCandle => ({
+      open: close,
+      high: close + 1,
+      low: close - 1,
+      close,
+      volume: 10,
+      flow: 0.1,
+      timestamp,
+    });
+    let resolveSecond!: (rows: ArenaCandle[]) => void;
+    let resolveThird!: (rows: ArenaCandle[]) => void;
+    const getCandles = vi
+      .fn()
+      .mockResolvedValueOnce([
+        makeCandle('2026-12-25T10:00:00Z', 100),
+        makeCandle('2026-12-25T10:01:00Z', 101),
+      ])
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaCandle[]>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArenaCandle[]>((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockImplementation(() => new Promise<ArenaRoundSnapshot>(() => {})),
+      submitAction: vi.fn().mockResolvedValue(snap),
+      getCandles,
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-vis-candles"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByTestId('chart-tf-1m'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getCandles).toHaveBeenCalledTimes(1);
+    const renderedCandles = () =>
+      screen.getByTestId('arena-chart-canvas').getAttribute('data-rendered-candles');
+    const loadingText = () =>
+      document.querySelector('.arena-tf-loading')?.textContent ?? '';
+    expect(renderedCandles()).toBe('2');
+
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(90_000);
+    });
+    expect(getCandles).toHaveBeenCalledTimes(1);
+
+    // Returning visible fires one silent refresh immediately.
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getCandles).toHaveBeenCalledTimes(2);
+    expect(loadingText()).toBe('');
+
+    // Toggle timeframe to invalidate seq, then load again.
+    fireEvent.click(screen.getByTestId('chart-tf-1s'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('chart-tf-1m'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getCandles).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveThird([
+        makeCandle('2026-12-25T10:00:00Z', 100),
+        makeCandle('2026-12-25T10:01:00Z', 101),
+        makeCandle('2026-12-25T10:02:00Z', 102),
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderedCandles()).toBe('3');
+
+    // Late response from the visible-refresh request carries an expired seq and is dropped.
+    await act(async () => {
+      resolveSecond([makeCandle('2026-12-25T10:00:00Z', 88)]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderedCandles()).toBe('3');
+  });
+
+  it('pauses 3s market modal polling while hidden and silently refreshes immediately on visible', async () => {
+    vi.useFakeTimers();
+    const snap = makeSnapshot();
+    const client = {
+      baseUrl: 'https://sniped.test',
+      startRound: vi.fn().mockResolvedValue(snap),
+      getRound: vi.fn().mockResolvedValue(snap),
+      submitAction: vi.fn().mockResolvedValue(snap),
+    } as unknown as ArenaApiClient;
+    const makePayload = (mark: number) => ({
+      markets: [
+        {
+          symbol: 'ETH-USDT',
+          category: 'CRYPTO',
+          fee_group: 'A',
+          taker_fee_rate: 0.00015,
+          taker_fee_bps: 1.5,
+          round_trip_fee_bps: 3.0,
+          mark_price: mark,
+          change_60s_pct: 0.1,
+          vol_60s_bps: 8.1,
+          vol_5m_bps: 19.4,
+          volume_60s_usdt: 145000,
+          available: true,
+        },
+      ],
+    });
+    const response = (mark: number) =>
+      new Response(JSON.stringify(makePayload(mark)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(2500.5))
+      .mockResolvedValueOnce(response(2512.75));
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-vis-markets"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
+    const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(within(dialog).getByText('$2,500.50')).toBeTruthy();
+
+    await act(async () => {
+      setDocumentVisibility('hidden');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      setDocumentVisibility('visible');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(dialog.querySelector('.arena-market-loading')).toBeNull();
+    expect(within(dialog).getByText('$2,512.75')).toBeTruthy();
   });
 });

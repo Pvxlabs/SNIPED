@@ -59,6 +59,21 @@ export interface PerpetualArenaProps {
   readonly onLogout?: () => void;
 }
 
+function isPageHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function listenForPageVisible(onVisible: () => void): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const listener = () => {
+    if (document.visibilityState === 'visible') {
+      onVisible();
+    }
+  };
+  document.addEventListener('visibilitychange', listener);
+  return () => document.removeEventListener('visibilitychange', listener);
+}
+
 const fmtPrice = (val: number) =>
   val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -292,6 +307,8 @@ export function PerpetualArena({
   const marketsReqSeqRef = useRef(0);
   const minuteReqSeqRef = useRef(0);
   const fallbackPollSeqRef = useRef(0);
+  const minuteInFlightRef = useRef(false);
+  const marketsInFlightRef = useRef(false);
   const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
   const filteredMarkets = useMemo(() => {
     const query = marketSearch.trim().toUpperCase();
@@ -719,8 +736,8 @@ export function PerpetualArena({
         inFlight = false;
       }
     };
-    const timer = window.setInterval(() => {
-      if (cancelled || inFlight) return;
+    const pollOnce = () => {
+      if (cancelled || inFlight || isPageHidden()) return;
       const reqSeq = ++fallbackPollSeqRef.current;
       inFlight = true;
       if (hasActiveEndpoint) {
@@ -757,11 +774,14 @@ export function PerpetualArena({
           })
           .finally(() => finishRequest(reqSeq));
       }
-    }, 250);
+    };
+    const timer = window.setInterval(pollOnce, 250);
+    const stopVisibility = listenForPageVisible(pollOnce);
     return () => {
       cancelled = true;
       fallbackPollSeqRef.current += 1;
       window.clearInterval(timer);
+      stopVisibility();
     };
   }, [
     accessToken,
@@ -950,6 +970,8 @@ export function PerpetualArena({
     }
     let cancelled = false;
     const loadMinuteCandles = async (silent: boolean) => {
+      if (minuteInFlightRef.current) return;
+      minuteInFlightRef.current = true;
       const seq = ++minuteReqSeqRef.current;
       if (!silent) {
         setMinuteLoading(true);
@@ -968,19 +990,28 @@ export function PerpetualArena({
           handleApiError(err);
         }
       } finally {
-        if (!cancelled && seq === minuteReqSeqRef.current) {
-          setMinuteLoading(false);
+        if (seq === minuteReqSeqRef.current) {
+          minuteInFlightRef.current = false;
+          if (!cancelled) {
+            setMinuteLoading(false);
+          }
         }
       }
     };
     void loadMinuteCandles(false);
     const timer = window.setInterval(() => {
+      if (isPageHidden()) return;
       void loadMinuteCandles(true);
     }, 30000);
+    const stopVisibility = listenForPageVisible(() => {
+      void loadMinuteCandles(true);
+    });
     return () => {
       cancelled = true;
       minuteReqSeqRef.current += 1;
+      minuteInFlightRef.current = false;
       window.clearInterval(timer);
+      stopVisibility();
     };
   }, [accessToken, candleReloadNonce, chartTimeframe, client, effectiveSymbol, handleApiError]);
 
@@ -1337,6 +1368,8 @@ export function PerpetualArena({
     }
     let cancelled = false;
     const refreshMarkets = async (silent: boolean) => {
+      if (marketsInFlightRef.current) return;
+      marketsInFlightRef.current = true;
       const seq = ++marketsReqSeqRef.current;
       if (!silent && marketsRef.current.length === 0) {
         setMarketsLoading(true);
@@ -1359,21 +1392,30 @@ export function PerpetualArena({
           setMarkets(FALLBACK_MARKETS);
         }
       } finally {
-        if (!cancelled && seq === marketsReqSeqRef.current) {
-          setMarketsLoading(false);
+        if (seq === marketsReqSeqRef.current) {
+          marketsInFlightRef.current = false;
+          if (!cancelled) {
+            setMarketsLoading(false);
+          }
         }
       }
     };
 
     void refreshMarkets(false);
     const timer = window.setInterval(() => {
+      if (isPageHidden()) return;
       void refreshMarkets(true);
     }, 3000);
+    const stopVisibility = listenForPageVisible(() => {
+      void refreshMarkets(true);
+    });
 
     return () => {
       cancelled = true;
       marketsReqSeqRef.current += 1;
+      marketsInFlightRef.current = false;
       window.clearInterval(timer);
+      stopVisibility();
     };
   }, [marketModalOpen, accessToken, client.baseUrl]);
 

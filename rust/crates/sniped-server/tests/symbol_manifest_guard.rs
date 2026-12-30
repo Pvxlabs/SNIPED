@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use sniped_core::{MarketCategory, Symbol};
+use sniped_core::{FeeGroup, MarketCategory, Symbol};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -175,6 +175,60 @@ fn parse_frontend_fallback_markets(source: &str) -> Vec<FrontendMarket> {
         "no markets parsed from FALLBACK_MARKETS"
     );
     rows
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrontendRosterEntry {
+    symbol: String,
+    fee_group: String,
+}
+
+fn parse_frontend_arena_roster(source: &str) -> Vec<FrontendRosterEntry> {
+    let start = source
+        .find("const ARENA_ROSTER")
+        .expect("missing ARENA_ROSTER declaration");
+    let tail = &source[start..];
+    let equals = tail.find('=').expect("missing `=` for ARENA_ROSTER");
+    let open_rel = tail[equals..]
+        .find('[')
+        .map(|index| equals + index)
+        .expect("missing array literal for ARENA_ROSTER");
+    let close = matching_delimiter(tail, open_rel, '[', ']');
+    let mut rows = Vec::new();
+    let mut rest = &tail[open_rel + 1..close];
+    while let Some(open) = rest.find('{') {
+        let object_close = matching_delimiter(rest, open, '{', '}');
+        let object = &rest[open + 1..object_close];
+        rows.push(FrontendRosterEntry {
+            symbol: parse_ts_string_field(object, "symbol"),
+            fee_group: parse_ts_string_field(object, "feeGroup"),
+        });
+        rest = &rest[object_close + 1..];
+    }
+    assert!(!rows.is_empty(), "no entries parsed from ARENA_ROSTER");
+    rows
+}
+
+fn parse_fee_group_fallback_default(source: &str) -> String {
+    let start = source
+        .find("function resolveFeeGroupFallback")
+        .expect("missing resolveFeeGroupFallback function");
+    let tail = &source[start..];
+    let end = tail
+        .find('}')
+        .expect("missing closing brace for resolveFeeGroupFallback");
+    let body = &tail[..end];
+    assert!(
+        body.contains("ARENA_ROSTER.find"),
+        "resolveFeeGroupFallback must resolve fee groups from ARENA_ROSTER"
+    );
+    let literals = extract_quoted_strings(body);
+    assert_eq!(
+        literals.len(),
+        1,
+        "resolveFeeGroupFallback must expose exactly one literal fallback fee group, found {literals:?}"
+    );
+    literals[0].clone()
 }
 
 fn ordered_diff(actual: &[String], expected: &[String]) -> Vec<String> {
@@ -359,5 +413,41 @@ fn symbol_manifests_match_across_rust_python_and_frontend() {
             .map(|market| (market.symbol.as_str(), market.category.as_str())),
         Some(("BTC-USDT", "CRYPTO")),
         "FALLBACK_MARKETS must place BTC-USDT first as CRYPTO"
+    );
+
+    let scoreboard_source = read_repo_file("apps/game/src/arena/ScoreboardView.tsx");
+    let arena_roster = parse_frontend_arena_roster(&scoreboard_source);
+    let roster_symbols: Vec<String> = arena_roster
+        .iter()
+        .map(|entry| entry.symbol.clone())
+        .collect();
+    assert_ordered_manifest(
+        "apps/game/src/arena/ScoreboardView.tsx ARENA_ROSTER",
+        &roster_symbols,
+        &canonical,
+    );
+    for entry in &arena_roster {
+        let symbol = Symbol::parse_symbol(&entry.symbol)
+            .unwrap_or_else(|_| panic!("unknown scoreboard roster symbol `{}`", entry.symbol));
+        assert_eq!(
+            entry.fee_group,
+            symbol.fee_group().as_str(),
+            "ARENA_ROSTER feeGroup mismatch for {}: actual `{}`, expected `{}`",
+            entry.symbol,
+            entry.fee_group,
+            symbol.fee_group().as_str()
+        );
+    }
+    let fallback_fee_group = parse_fee_group_fallback_default(&scoreboard_source);
+    assert_eq!(
+        fallback_fee_group,
+        FeeGroup::B.as_str(),
+        "resolveFeeGroupFallback must fall back to Rust FeeGroup::B for unknown symbols"
+    );
+    assert!(
+        arena_roster
+            .iter()
+            .any(|entry| entry.fee_group == fallback_fee_group),
+        "resolveFeeGroupFallback default `{fallback_fee_group}` must exist in ARENA_ROSTER"
     );
 }
