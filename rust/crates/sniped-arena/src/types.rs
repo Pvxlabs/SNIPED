@@ -133,15 +133,12 @@ pub fn now_iso() -> String {
 
 pub fn resolve_fee_group(symbol: &str) -> (&'static str, f64) {
     let sym = symbol.trim().to_ascii_uppercase();
-    if matches!(sym.as_str(), "BTC-USDT" | "ETH-USDT" | "SOL-USDT") {
-        return ("A", 0.00015);
+    if let Ok(parsed) = sniped_core::Symbol::parse_symbol(&sym) {
+        let group = parsed.fee_group();
+        return (group.as_str(), group.taker_fee_rate());
     }
-    const GROUP_C: [&str; 17] = [
-        "NVDA-USDT", "TSLA-USDT", "MSTR-USDT", "MU-USDT", "SKHY-USDT", "SKHYNIX-USDT",
-        "ANT-USDT", "AAPL-USDT", "MSFT-USDT", "AMZN-USDT", "GOOGL-USDT", "META-USDT",
-        "AMD-USDT", "COIN-USDT", "SPY-USDT", "QQQ-USDT", "GLD-USDT",
-    ];
-    if GROUP_C.contains(&sym.as_str()) {
+    // Legacy alias retained for pre-OMD-72 persisted records.
+    if sym == "GLD-USDT" {
         return ("C", 0.000065);
     }
     ("B", 0.00020)

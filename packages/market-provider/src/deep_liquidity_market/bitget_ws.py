@@ -49,17 +49,82 @@ _MAX_HIST_1M_LIMIT = 300
 
 # Full default SNIPED perpetual universe:
 # Group A (BTC/ETH/SOL), Group B (SUI/HYPE/ZEC), Group C RWA (NVDA/TSLA/MSTR/MU).
+# Full OMD-72 SNIPED perpetual universe (Group A 12 Crypto, Group B 12 Crypto,
+# Group C 48 RWA) — unique truth source: orion-mesofm/data_manifest.json.
+MAX_SYMBOLS_PER_WS_SHARD = 12
 DEFAULT_BITGET_SYMBOLS: tuple[str, ...] = (
     "BTC-USDT",
     "ETH-USDT",
     "SOL-USDT",
+    "XRP-USDT",
+    "DOGE-USDT",
+    "PEPE-USDT",
     "SUI-USDT",
     "HYPE-USDT",
+    "TAO-USDT",
+    "ADA-USDT",
+    "ONDO-USDT",
+    "LTC-USDT",
     "ZEC-USDT",
+    "NEAR-USDT",
+    "STRK-USDT",
+    "ENA-USDT",
+    "WLD-USDT",
+    "UNI-USDT",
+    "ALGO-USDT",
+    "ARB-USDT",
+    "BNB-USDT",
+    "LINK-USDT",
+    "AVAX-USDT",
+    "XPL-USDT",
     "NVDA-USDT",
+    "MU-USDT",
     "TSLA-USDT",
     "MSTR-USDT",
-    "MU-USDT",
+    "AMD-USDT",
+    "QQQ-USDT",
+    "SOXS-USDT",
+    "ANT-USDT",
+    "SKHY-USDT",
+    "SKHYNIX-USDT",
+    "XAU-USDT",
+    "TQQQ-USDT",
+    "NVDL-USDT",
+    "MSTU-USDT",
+    "KORU-USDT",
+    "CRCL-USDT",
+    "SAMSUNG-USDT",
+    "SPY-USDT",
+    "BMNR-USDT",
+    "GOOGL-USDT",
+    "INTC-USDT",
+    "HOOD-USDT",
+    "COIN-USDT",
+    "PLTR-USDT",
+    "SQQQ-USDT",
+    "AAPL-USDT",
+    "CL-USDT",
+    "XAG-USDT",
+    "SNXX-USDT",
+    "SPCX-USDT",
+    "SNDK-USDT",
+    "SOXL-USDT",
+    "NBIS-USDT",
+    "OPENAI-USDT",
+    "SOXX-USDT",
+    "MUU-USDT",
+    "IBIT-USDT",
+    "UVXY-USDT",
+    "COPPER-USDT",
+    "BZ-USDT",
+    "EWY-USDT",
+    "META-USDT",
+    "MSFT-USDT",
+    "AVGO-USDT",
+    "TSM-USDT",
+    "AMZN-USDT",
+    "ORCL-USDT",
+    "XPT-USDT",
 )
 
 
@@ -139,6 +204,26 @@ class BitgetWebSocketMarketProvider(BitgetPublicMarketProvider):
                 self._pending_subscribes.put_nowait(bitget_symbol)
             except asyncio.QueueFull:
                 pass
+
+    def ws_shards(self) -> list[list[str]]:
+        """Split subscribed Bitget symbols into <=12-contract shards."""
+        with self._lock:
+            symbols = list(self._subscribed_map.keys())
+        return [
+            symbols[i : i + MAX_SYMBOLS_PER_WS_SHARD]
+            for i in range(0, len(symbols), MAX_SYMBOLS_PER_WS_SHARD)
+        ]
+
+    def get_bbo_freshness(self, symbol: str) -> dict[str, Any]:
+        """Return live BBO freshness status for a symbol."""
+        normalized = _normalize_symbol(symbol)
+        with self._lock:
+            entry = self._bbo_by_symbol.get(normalized)
+        if entry is None:
+            return {"fresh": False, "age_ms": None, "bid": None, "ask": None}
+        age_ms = max(0, int((time.monotonic() - entry[0]) * 1000.0))
+        fresh = age_ms <= int(self._stale_after_seconds * 1000.0)
+        return {"fresh": fresh, "age_ms": age_ms, "bid": entry[1], "ask": entry[2]}
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -758,7 +843,19 @@ class BitgetWebSocketMarketProvider(BitgetPublicMarketProvider):
         return self._classify_latest_state(normalized)
 
     async def _run_ws_loop(self) -> None:
+        shards = self.ws_shards()
+        if not shards:
+            return
+        await asyncio.gather(
+            *(
+                self._run_ws_shard_loop(shard_idx, shard_symbols)
+                for shard_idx, shard_symbols in enumerate(shards)
+            )
+        )
+
+    async def _run_ws_shard_loop(self, shard_idx: int, initial_symbols: list[str]) -> None:
         assert self._stop_event is not None
+        local_symbols = list(initial_symbols)
         backoff = 0.5
         while not self._stop_event.is_set():
             try:
@@ -768,25 +865,23 @@ class BitgetWebSocketMarketProvider(BitgetPublicMarketProvider):
                     ping_interval=None,
                 ) as ws:
                     backoff = 0.5
-                    with self._lock:
-                        symbols = list(self._subscribed_map.keys())
-                    if symbols:
-                        await self._send_subscribe(ws, symbols)
+                    if local_symbols:
+                        await self._send_subscribe(ws, local_symbols)
                     last_ping = time.monotonic()
                     frames_since_yield = 0
-
                     while not self._stop_event.is_set():
-                        if self._pending_subscribes is not None:
+                        if shard_idx == 0 and self._pending_subscribes is not None:
                             new_symbols: list[str] = []
                             while not self._pending_subscribes.empty():
                                 new_symbols.append(self._pending_subscribes.get_nowait())
                             if new_symbols:
+                                for symbol in new_symbols:
+                                    if symbol not in local_symbols:
+                                        local_symbols.append(symbol)
                                 await self._send_subscribe(ws, new_symbols)
-
                         if (time.monotonic() - last_ping) >= self._ping_interval_seconds:
                             await ws.send("ping")
                             last_ping = time.monotonic()
-
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except TimeoutError:
@@ -800,7 +895,12 @@ class BitgetWebSocketMarketProvider(BitgetPublicMarketProvider):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.warning("Bitget WS feed disconnected; reconnecting in %.1fs", backoff)
+                logger.warning(
+                    "Bitget WS shard %d/%d disconnected; reconnecting in %.1fs",
+                    shard_idx + 1,
+                    len(self.ws_shards()),
+                    backoff,
+                )
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
                 except TimeoutError:

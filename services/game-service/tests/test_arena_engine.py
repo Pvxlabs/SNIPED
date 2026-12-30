@@ -336,8 +336,8 @@ def test_taker_fee_vip3_00375_pct_exact_accounting() -> None:
     assert r.stats.cumulative_pnl == -0.30
     assert r.stats.cumulative_fees == 0.30
 
-    # Verify Group B (SUI-USDT: 2.0bp) and Group C (NVDA-USDT: 0.65bp)
-    rb = engine.start_round(user_id=user_id, symbol='SUI-USDT', initial_margin=10.0, base_leverage=100, market_provider=provider)
+    # Verify Group B (ZEC-USDT: 2.0bp) and Group C (NVDA-USDT: 0.65bp)
+    rb = engine.start_round(user_id=user_id, symbol='ZEC-USDT', initial_margin=10.0, base_leverage=100, market_provider=provider)
     assert rb.fee_group == 'B' and rb.taker_fee_rate == 0.00020
     rc = engine.start_round(user_id=user_id, symbol='NVDA-USDT', initial_margin=10.0, base_leverage=100, market_provider=provider)
     assert rc.fee_group == 'C' and rc.taker_fee_rate == 0.000065

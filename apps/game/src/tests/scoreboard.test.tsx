@@ -291,9 +291,20 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       'NET PnL',
       'ADMISSION',
     ]);
-    // Header + all 10 SNIPED symbols shown by default
-    expect(within(arenasTable).getAllByRole('row')).toHaveLength(11);
-    expect(within(view).getByTestId('scoreboard-go-summary').textContent).toContain('1 / 10 GO');
+    // Header + all 72 OMD-72 SNIPED symbols shown by default
+    expect(within(arenasTable).getAllByRole('row')).toHaveLength(73);
+    expect(within(view).getByTestId('scoreboard-go-summary').textContent).toContain('1 / 72 GO');
+    expect(within(view).getByTestId('scoreboard-visible-count').textContent).toContain('72 SHOWN');
+
+    // Group filter GRP C shows 48 RWA symbols, SEARCH narrows further, ALL restores
+    fireEvent.click(within(view).getByTestId('scoreboard-group-C'));
+    expect(within(arenasTable).getAllByRole('row')).toHaveLength(49);
+    expect(within(view).getByTestId('scoreboard-visible-count').textContent).toContain('48 SHOWN');
+    fireEvent.change(within(view).getByTestId('scoreboard-symbol-search'), { target: { value: 'NVDA' } });
+    expect(within(arenasTable).getAllByRole('row')).toHaveLength(2);
+    fireEvent.change(within(view).getByTestId('scoreboard-symbol-search'), { target: { value: '' } });
+    fireEvent.click(within(view).getByTestId('scoreboard-group-ALL'));
+    expect(within(arenasTable).getAllByRole('row')).toHaveLength(73);
 
     const nvdaRow = within(view).getByTestId('arena-row-NVDA-USDT');
     expect(nvdaRow.textContent).toContain('GRP C');
@@ -377,7 +388,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           profit_factor: 2.29,
           max_dd_pct: 4.2,
           net_ev_usd: 0.35,
-          active_arenas: 10,
+          active_arenas: 72,
           actor_tags: ['MICROFM-V4R2', 'S2 · GEMINI'],
           last_settled_at: '2026-12-29T11:58:00Z',
         },
@@ -421,7 +432,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           profit_factor: null,
           max_dd_pct: 0.0,
           net_ev_usd: 0.0,
-          active_arenas: 10,
+          active_arenas: 72,
           actor_tags: ['MESOMICRO-V2'],
           last_settled_at: null,
         },
@@ -454,7 +465,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       username: 'tinzleung',
       display_name: 'tinzleung',
       is_self: false,
-      active_arenas: 10,
+      active_arenas: 72,
       actor_tags: ['MICROFM-V4R2', 'S2 · GEMINI'],
       last_settled_at: '2026-12-29T11:58:00Z',
     };
@@ -561,7 +572,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     expect(rowMeso.textContent).toContain('#03');
     expect(rowMeso.textContent).toContain('MESOMICRO-V2');
     expect(rowMeso.textContent).toContain('@mesomicro_v2');
-    expect(rowMeso.textContent).toContain('10/10 ARENAS');
+    expect(rowMeso.textContent).toContain('72/72 ARENAS');
     expect(rowMeso.textContent).toContain('$1,000.00');
     expect(rowMeso.textContent).toContain('LIVE · 0 SETTLED');
     const mesoAiBadge = within(rowMeso).getByTestId('leaderboard-ai-mesomicro_v2');
@@ -607,7 +618,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     expect(onBack).not.toHaveBeenCalled();
     expect(within(view).getByTestId('scoreboard-leaderboard-table')).toBeTruthy();
 
-    // Click 0-round newcomer MESOMICRO-V2 -> shows all 10 arenas at 0/200 NO-GO cleanly
+    // Click 0-round newcomer MESOMICRO-V2 -> shows all 72 arenas at 0/200 NO-GO cleanly
     fireEvent.click(within(view).getByTestId('leaderboard-row-mesomicro_v2'));
     await act(async () => {
       await Promise.resolve();
@@ -617,7 +628,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     );
     expect(
       within(within(view).getByTestId('scoreboard-arenas-table')).getAllByRole('row'),
-    ).toHaveLength(11);
+    ).toHaveLength(73);
     expect(within(view).getByText('No settled trade history yet.')).toBeTruthy();
 
     // One-click BACK TO LEADERBOARD button returns to leaderboard

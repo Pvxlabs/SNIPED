@@ -3923,3 +3923,88 @@ body,
   line-height: 1.42;
   color: #b7c2c7;
 }
+
+/* === OMD-72 Market Selector Controls === */
+.arena-market-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid #1e272c;
+  background: #0b0f11;
+  flex-shrink: 0;
+}
+
+.arena-market-group-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  border: 1px solid #262e33;
+}
+
+.arena-market-group-btn {
+  appearance: none;
+  border: 0;
+  border-right: 1px solid #262e33;
+  background: transparent;
+  color: #8b989f;
+  height: 26px;
+  padding: 0 9px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.arena-market-group-btn:last-child {
+  border-right: 0;
+}
+
+.arena-market-group-btn:hover {
+  color: #d9e2e6;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.arena-market-group-btn.is-active {
+  background: rgba(200, 255, 46, 0.12);
+  color: #c8ff2e;
+}
+
+.arena-market-search {
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid #262e33;
+  background: #0d1216;
+  color: #e2e9ed;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  outline: none;
+}
+
+.arena-market-search:focus {
+  border-color: #46535b;
+}
+
+.arena-market-count {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #7c8a91;
+  white-space: nowrap;
+}
+
+.arena-market-table td.arena-market-empty {
+  padding: 26px 18px !important;
+  text-align: center !important;
+  color: #7c8a91 !important;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}

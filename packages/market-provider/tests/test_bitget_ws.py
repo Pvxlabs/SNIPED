@@ -107,18 +107,15 @@ def test_bitget_ws_default_universe_and_subscription_channels_include_books1() -
         http_get=lambda _url, _timeout: {"code": "00000", "data": []},
     )
     assert set(provider._subscribed_map.values()) == set(DEFAULT_BITGET_SYMBOLS)
-    assert set(DEFAULT_BITGET_SYMBOLS) == {
-        "BTC-USDT",
-        "ETH-USDT",
-        "SOL-USDT",
-        "SUI-USDT",
-        "HYPE-USDT",
-        "ZEC-USDT",
-        "NVDA-USDT",
-        "TSLA-USDT",
-        "MSTR-USDT",
-        "MU-USDT",
-    }
+    assert len(DEFAULT_BITGET_SYMBOLS) == 72
+    assert "BTC-USDT" in DEFAULT_BITGET_SYMBOLS
+    assert "XPT-USDT" in DEFAULT_BITGET_SYMBOLS
+    assert "NVDA-USDT" in DEFAULT_BITGET_SYMBOLS
+
+    shards = provider.ws_shards()
+    assert len(shards) == 6
+    assert all(0 < len(shard) <= 12 for shard in shards)
+    assert [s for shard in shards for s in shard] == list(provider._subscribed_map.keys())
 
     sent_payloads: list[dict] = []
 
@@ -126,13 +123,17 @@ def test_bitget_ws_default_universe_and_subscription_channels_include_books1() -
         async def send(self, payload: str) -> None:
             sent_payloads.append(json.loads(payload))
 
-    asyncio.run(provider._send_subscribe(_FakeWs(), list(provider._subscribed_map.keys())))
-    assert len(sent_payloads) == 1
-    args = sent_payloads[0]["args"]
-    channels = {(item["channel"], item["instId"]) for item in args}
-    for bitget_symbol in provider._subscribed_map:
-        for channel in ("ticker", "books1", "trade"):
-            assert (channel, bitget_symbol) in channels
+    for shard in shards:
+        before = len(sent_payloads)
+        asyncio.run(provider._send_subscribe(_FakeWs(), shard))
+        assert len(sent_payloads) == before + 1
+        args = sent_payloads[-1]["args"]
+        assert len(args) == len(shard) * 3
+        channels = {(item["channel"], item["instId"]) for item in args}
+        for bitget_symbol in shard:
+            for channel in ("ticker", "books1", "trade"):
+                assert (channel, bitget_symbol) in channels
+    assert provider.get_bbo_freshness("BTC-USDT")["fresh"] is False
 
 
 def test_bitget_ws_books1_bbo_enriches_live_1s_candles() -> None:

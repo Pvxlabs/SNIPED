@@ -1036,7 +1036,16 @@ describe('PerpetualArena', () => {
 
     fireEvent.click(screen.getByTestId('arena-symbol-trigger'));
     const dialog = screen.getByRole('dialog', { name: /Select Arena Market/i });
-    expect(within(dialog).getAllByRole('row')).toHaveLength(11);
+    expect(within(dialog).getAllByRole('row')).toHaveLength(73);
+
+    // Group filter GRP A (12 crypto majors) and SEARCH work inside 72-symbol selector
+    fireEvent.click(within(dialog).getByTestId('arena-market-group-A'));
+    expect(within(dialog).getAllByRole('row')).toHaveLength(13);
+    fireEvent.change(within(dialog).getByTestId('arena-market-search'), { target: { value: 'XRP' } });
+    expect(within(dialog).getAllByRole('row')).toHaveLength(2);
+    fireEvent.change(within(dialog).getByTestId('arena-market-search'), { target: { value: '' } });
+    fireEvent.click(within(dialog).getByTestId('arena-market-group-ALL'));
+    expect(within(dialog).getAllByRole('row')).toHaveLength(73);
 
     const btcRow = within(dialog).getByText('BTC-USDT').closest('tr');
     const zecRow = within(dialog).getByText('ZEC-USDT').closest('tr');

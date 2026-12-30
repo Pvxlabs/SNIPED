@@ -3,9 +3,9 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::json;
 use sniped_arena::{
-    compute_arena_features, ActionOptions, ArenaActionType, ArenaEndReason,
-    ArenaEngine, ArenaMarket, ArenaMarketDimensions, ArenaPolicyPatch, ArenaPositionSide,
-    ArenaRoundStatus, ArenaSkillState, ArenaTickPoint, ManualArenaClock, MarketSample,
+    compute_arena_features, ActionOptions, ArenaActionType, ArenaEndReason, ArenaEngine,
+    ArenaMarket, ArenaMarketDimensions, ArenaPolicyPatch, ArenaPositionSide, ArenaRoundStatus,
+    ArenaSkillState, ArenaTickPoint, ManualArenaClock, MarketSample,
 };
 use sniped_core::CandleBar;
 
@@ -126,10 +126,7 @@ fn engine_with_clock(
     (engine, clock, market)
 }
 
-fn clock_engine(
-    market: Arc<MockMarket>,
-    secs: f64,
-) -> (ArenaEngine, Arc<ManualArenaClock>) {
+fn clock_engine(market: Arc<MockMarket>, secs: f64) -> (ArenaEngine, Arc<ManualArenaClock>) {
     let clock = Arc::new(ManualArenaClock::new(secs));
     let engine = ArenaEngine::with_clock(clock.clone(), market);
     (engine, clock)
@@ -377,7 +374,7 @@ fn taker_fee_groups_a_b_c_are_accounted_exactly() {
     assert_eq!(round.stats.cumulative_pnl, -0.30);
     assert_eq!(round.stats.cumulative_fees, 0.30);
 
-    let round_b = engine.start_round(user_id, "SUI-USDT", 10.0, 100, None);
+    let round_b = engine.start_round(user_id, "ZEC-USDT", 10.0, 100, None);
     assert_eq!(round_b.fee_group, "B");
     assert_eq!(round_b.taker_fee_rate, 0.00020);
     let round_c = engine.start_round(user_id, "NVDA-USDT", 10.0, 100, None);
@@ -735,10 +732,7 @@ fn polling_250ms_same_second_does_not_duplicate_and_cross_second_backfills() {
     }
 
     // Finalize bar 0 and append seconds 1,2,3 after a multi-second poll gap.
-    market.replace_bar(
-        0,
-        bar(base, 1575.0, 1575.18, 1574.98, 1575.15, 5.0, 0.1),
-    );
+    market.replace_bar(0, bar(base, 1575.0, 1575.18, 1574.98, 1575.15, 5.0, 0.1));
     market.push_bar(bar(base + 1, 1575.15, 1575.22, 1575.13, 1575.20, 2.0, 0.1));
     market.push_bar(bar(base + 2, 1575.20, 1575.22, 1575.08, 1575.10, 2.0, 0.1));
     market.push_bar(bar(base + 3, 1575.10, 1575.27, 1575.08, 1575.25, 2.0, 0.1));
@@ -773,8 +767,7 @@ fn integration_with_m1_market_engine_is_continuous_across_seconds() {
     use sniped_market::{ManualClock, MarketEngine, TimeSource};
 
     let clock = Arc::new(ManualClock::new(1_002_000));
-    let market_engine =
-        MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock.clone());
+    let market_engine = MarketEngine::with_clock(MarketConfig::offline_for_tests(), clock.clone());
     market_engine.ingest_text(
         &json!({
             "arg": {"channel": "trade", "instId": "ETHUSDT"},
@@ -874,7 +867,10 @@ fn policy_triggers_indicators_and_attribution_state_structures() {
 
     let series = engine.publish_agent_indicators(
         user_id,
-        &[("ema_fast".to_string(), 1001.2345678), ("alpha".to_string(), 64.5)],
+        &[
+            ("ema_fast".to_string(), 1001.2345678),
+            ("alpha".to_string(), 64.5),
+        ],
         "CUSTOM AGENT",
         Some(&json!({"ema_fast": {"color": "#38bdf8", "overlay": true}})),
         Some("2026-12-26T00:00:00+00:00".to_string()),
@@ -899,13 +895,7 @@ fn policy_triggers_indicators_and_attribution_state_structures() {
         assert_eq!(ema.latest, 1002.0);
     }
     clock.advance(61.0);
-    let series = engine.publish_agent_indicators(
-        user_id,
-        &[],
-        "CUSTOM AGENT",
-        None,
-        None,
-    );
+    let series = engine.publish_agent_indicators(user_id, &[], "CUSTOM AGENT", None, None);
     assert!(series.is_empty());
 
     // Attribution recorded on manual CLOSE.
@@ -941,7 +931,6 @@ fn policy_triggers_indicators_and_attribution_state_structures() {
     assert_eq!(attributions[0].actor, "S1 · MICROFM");
 }
 
-
 #[test]
 fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_tuned_policy() {
     use sniped_arena::AtomicJsonArenaFile;
@@ -957,7 +946,11 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
     // Tune policy multiple times up to v4 — must NEVER reset to v1 or hardcoded v2 on reload.
     for (bias, thresh, reason) in [
         (sniped_arena::ArenaDirectionalBias::LongOnly, 0.64, "tune 1"),
-        (sniped_arena::ArenaDirectionalBias::ShortOnly, 0.71, "tune 2"),
+        (
+            sniped_arena::ArenaDirectionalBias::ShortOnly,
+            0.71,
+            "tune 2",
+        ),
         (sniped_arena::ArenaDirectionalBias::Both, 0.77, "tune 3"),
     ] {
         engine
@@ -990,7 +983,11 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
         if idx == 150 || idx == 300 || idx == 450 {
             clock.advance(86_400.0);
         }
-        let sym = if idx % 2 == 0 { "NVDA-USDT" } else { "ETH-USDT" };
+        let sym = if idx % 2 == 0 {
+            "NVDA-USDT"
+        } else {
+            "ETH-USDT"
+        };
         market.set_price(100.0);
         let round = engine.start_round(user_id, sym, 10.0, 100, Some("S1 · MICROFM".to_string()));
         let side = if idx % 3 == 0 {
@@ -1054,7 +1051,7 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
     assert_eq!(sb.rounds_played, 505);
     assert_eq!(sb.trade_history.len(), 500);
     // All 10 canonical SNIPED arenas are always returned in unified single-ledger breakdown
-    assert_eq!(sb.arenas.len(), 10);
+    assert_eq!(sb.arenas.len(), 72);
     assert_eq!(
         sb.arenas.iter().map(|a| a.rounds).sum::<u32>(),
         505,
@@ -1072,7 +1069,12 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
     assert!(nvda.trading_days >= 3.0);
     assert!(nvda.net_ev_usdt > 0.0);
     assert!(nvda.bootstrap_p05_usdt.unwrap() > 0.0);
-    assert!(nvda.gates.samples_200 && nvda.gates.days_3 && nvda.gates.positive_ev && nvda.gates.positive_p05);
+    assert!(
+        nvda.gates.samples_200
+            && nvda.gates.days_3
+            && nvda.gates.positive_ev
+            && nvda.gates.positive_p05
+    );
     assert_eq!(nvda.status, "GO");
 
     let eth = sb.arenas.iter().find(|r| r.symbol == "ETH-USDT").unwrap();
@@ -1101,17 +1103,23 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
 }
 
 #[test]
-fn ten_symbols_run_concurrently_for_same_user_without_interrupting_each_other() {
+fn all_72_symbols_run_concurrently_for_same_user_without_interrupting_each_other() {
     use sniped_core::Symbol;
 
     let (engine, clock, market) = engine_with_clock(500.0, 0.25, 1_798_500_000.0);
     let user_id = uuid::Uuid::new_v4();
 
-    // Start concurrent rounds across all 10 SNIPED symbols and open alternating LONG/SHORT positions.
+    // Start concurrent rounds across all 72 OMD-72 symbols and open alternating LONG/SHORT positions.
     let mut round_ids = std::collections::HashMap::new();
     for (idx, sym) in Symbol::ARENA_MARKETS.iter().enumerate() {
         let sym_str = sym.as_str();
-        let snap = engine.start_round(user_id, sym_str, 10.0, 100, Some("S1 · MICROFM".to_string()));
+        let snap = engine.start_round(
+            user_id,
+            sym_str,
+            10.0,
+            100,
+            Some("S1 · MICROFM".to_string()),
+        );
         assert_eq!(snap.symbol, sym_str);
         assert_eq!(snap.status, ArenaRoundStatus::Running);
         round_ids.insert(sym_str.to_string(), snap.round_id);
@@ -1128,18 +1136,19 @@ fn ten_symbols_run_concurrently_for_same_user_without_interrupting_each_other() 
         assert_eq!(acted.trade_count, 1);
     }
 
-    // user_active_symbol defaults to the most recently started symbol (MU-USDT) when symbol is omitted.
+    // user_active_symbol defaults to the most recently started symbol when symbol is omitted.
+    let expected_last_active = Symbol::ARENA_MARKETS.last().map(|s| s.as_str()).unwrap();
     let fallback_active = engine.get_active_round(user_id, false).unwrap();
-    assert_eq!(fallback_active.symbol, "MU-USDT");
+    assert_eq!(fallback_active.symbol, expected_last_active);
 
-    // Advance clock 12s and verify all 10 symbol rounds are STILL RUNNING concurrently with independent timers & positions!
+    // Advance clock 12s and verify all 72 symbol rounds are STILL RUNNING concurrently with independent timers & positions!
     clock.advance(12.0);
     market.set_price(501.0);
     for (idx, sym) in Symbol::ARENA_MARKETS.iter().enumerate() {
         let sym_str = sym.as_str();
         let snap = engine
             .get_active_round_for_symbol(user_id, Some(sym_str), false)
-            .expect("each of the 10 symbols must retain its own active round");
+            .expect("each of the 72 symbols must retain its own active round");
         assert_eq!(snap.round_id, round_ids[sym_str]);
         assert_eq!(snap.status, ArenaRoundStatus::Running);
         assert_eq!(snap.remaining_seconds, 48.0);
@@ -1151,7 +1160,7 @@ fn ten_symbols_run_concurrently_for_same_user_without_interrupting_each_other() 
         assert_eq!(snap.position_side, expected_side);
     }
 
-    // Close ZEC-USDT and restart BTC-USDT; verify the other 8 symbols remain untouched and RUNNING with open positions!
+    // Close ZEC-USDT and restart BTC-USDT; verify the other 70 symbols remain untouched and RUNNING with open positions!
     let closed_zec = engine
         .execute_action_for_symbol(
             user_id,
@@ -1181,14 +1190,15 @@ fn ten_symbols_run_concurrently_for_same_user_without_interrupting_each_other() 
     }
 
     let sb = engine.get_scoreboard(user_id, 500);
-    assert_eq!(sb.arenas.len(), 10);
+    assert_eq!(sb.arenas.len(), 72);
     assert_eq!(sb.rounds_played, 1);
     let sum_pnl: f64 = sb.arenas.iter().map(|r| r.net_pnl_usdt).sum();
     assert!((sum_pnl - sb.cumulative_pnl_usdt).abs() < 1e-6);
 }
 
 #[test]
-fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff_pf_dd_and_hydrates_legacy_attributions() {
+fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff_pf_dd_and_hydrates_legacy_attributions(
+) {
     use sniped_arena::{
         infer_ai_identity_tag, normalize_actor_tag, ArenaLeaderboardPlayerSeed,
         ArenaRoundAttribution, PersistedPlayerStats, PersistedUserArenaState,
@@ -1421,12 +1431,12 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
     assert_eq!(r4.active_arenas, 0);
     assert!(r4.actor_tags.is_empty());
 
-    // Player drill-down returns complete 10-arena breakdown + trade history
+    // Player drill-down returns complete 72-arena breakdown + trade history
     let drill = engine.get_player_scoreboard(&seeds[3], Some(mesomicro_id), 500);
     assert_eq!(drill.user_id, v4r2_id);
     assert_eq!(drill.username, "tinzleung");
     assert!(!drill.is_self);
-    assert_eq!(drill.scoreboard.arenas.len(), 10);
+    assert_eq!(drill.scoreboard.arenas.len(), 72);
     assert_eq!(drill.scoreboard.trade_history.len(), 3);
     assert_eq!(drill.scoreboard.payoff_ratio, Some(2.5));
     assert_eq!(drill.scoreboard.profit_factor, Some(5.0));

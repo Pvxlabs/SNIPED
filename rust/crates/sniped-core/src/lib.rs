@@ -32,52 +32,238 @@ pub enum SnipedError {
 
 pub type SnipedResult<T> = Result<T, SnipedError>;
 
-/// The ten SNIPED perpetual symbols tracked by the market engine.
+/// The 72 OMD-72 SNIPED perpetual symbols tracked by the market engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Symbol {
     BtcUsdt,
     EthUsdt,
     SolUsdt,
+    XrpUsdt,
+    DogeUsdt,
+    PepeUsdt,
     SuiUsdt,
     HypeUsdt,
+    TaoUsdt,
+    AdaUsdt,
+    OndoUsdt,
+    LtcUsdt,
+    ZecUsdt,
+    NearUsdt,
+    StrkUsdt,
+    EnaUsdt,
+    WldUsdt,
+    UniUsdt,
+    AlgoUsdt,
+    ArbUsdt,
+    BnbUsdt,
+    LinkUsdt,
+    AvaxUsdt,
+    XplUsdt,
     NvdaUsdt,
+    MuUsdt,
     TslaUsdt,
     MstrUsdt,
-    MuUsdt,
-    ZecUsdt,
+    AmdUsdt,
+    QqqUsdt,
+    SoxsUsdt,
+    AntUsdt,
+    SkhyUsdt,
+    SkhynixUsdt,
+    XauUsdt,
+    TqqqUsdt,
+    NvdlUsdt,
+    MstuUsdt,
+    KoruUsdt,
+    CrclUsdt,
+    SamsungUsdt,
+    SpyUsdt,
+    BmnrUsdt,
+    GooglUsdt,
+    IntcUsdt,
+    HoodUsdt,
+    CoinUsdt,
+    PltrUsdt,
+    SqqqUsdt,
+    AaplUsdt,
+    ClUsdt,
+    XagUsdt,
+    SnxxUsdt,
+    SpcxUsdt,
+    SndkUsdt,
+    SoxlUsdt,
+    NbisUsdt,
+    OpenaiUsdt,
+    SoxxUsdt,
+    MuuUsdt,
+    IbitUsdt,
+    UvxyUsdt,
+    CopperUsdt,
+    BzUsdt,
+    EwyUsdt,
+    MetaUsdt,
+    MsftUsdt,
+    AvgoUsdt,
+    TsmUsdt,
+    AmznUsdt,
+    OrclUsdt,
+    XptUsdt,
 }
 
 impl Symbol {
-    /// All ten symbols subscribed on the Bitget public WebSocket.
-    pub const ALL: [Symbol; 10] = [
+    /// All 72 symbols subscribed on the Bitget public WebSocket.
+    pub const ALL: [Symbol; 72] = [
         Symbol::BtcUsdt,
         Symbol::EthUsdt,
         Symbol::SolUsdt,
+        Symbol::XrpUsdt,
+        Symbol::DogeUsdt,
+        Symbol::PepeUsdt,
         Symbol::SuiUsdt,
         Symbol::HypeUsdt,
+        Symbol::TaoUsdt,
+        Symbol::AdaUsdt,
+        Symbol::OndoUsdt,
+        Symbol::LtcUsdt,
         Symbol::ZecUsdt,
+        Symbol::NearUsdt,
+        Symbol::StrkUsdt,
+        Symbol::EnaUsdt,
+        Symbol::WldUsdt,
+        Symbol::UniUsdt,
+        Symbol::AlgoUsdt,
+        Symbol::ArbUsdt,
+        Symbol::BnbUsdt,
+        Symbol::LinkUsdt,
+        Symbol::AvaxUsdt,
+        Symbol::XplUsdt,
         Symbol::NvdaUsdt,
+        Symbol::MuUsdt,
         Symbol::TslaUsdt,
         Symbol::MstrUsdt,
-        Symbol::MuUsdt,
+        Symbol::AmdUsdt,
+        Symbol::QqqUsdt,
+        Symbol::SoxsUsdt,
+        Symbol::AntUsdt,
+        Symbol::SkhyUsdt,
+        Symbol::SkhynixUsdt,
+        Symbol::XauUsdt,
+        Symbol::TqqqUsdt,
+        Symbol::NvdlUsdt,
+        Symbol::MstuUsdt,
+        Symbol::KoruUsdt,
+        Symbol::CrclUsdt,
+        Symbol::SamsungUsdt,
+        Symbol::SpyUsdt,
+        Symbol::BmnrUsdt,
+        Symbol::GooglUsdt,
+        Symbol::IntcUsdt,
+        Symbol::HoodUsdt,
+        Symbol::CoinUsdt,
+        Symbol::PltrUsdt,
+        Symbol::SqqqUsdt,
+        Symbol::AaplUsdt,
+        Symbol::ClUsdt,
+        Symbol::XagUsdt,
+        Symbol::SnxxUsdt,
+        Symbol::SpcxUsdt,
+        Symbol::SndkUsdt,
+        Symbol::SoxlUsdt,
+        Symbol::NbisUsdt,
+        Symbol::OpenaiUsdt,
+        Symbol::SoxxUsdt,
+        Symbol::MuuUsdt,
+        Symbol::IbitUsdt,
+        Symbol::UvxyUsdt,
+        Symbol::CopperUsdt,
+        Symbol::BzUsdt,
+        Symbol::EwyUsdt,
+        Symbol::MetaUsdt,
+        Symbol::MsftUsdt,
+        Symbol::AvgoUsdt,
+        Symbol::TsmUsdt,
+        Symbol::AmznUsdt,
+        Symbol::OrclUsdt,
+        Symbol::XptUsdt,
     ];
 
     /// Arena markets exposed by `GET /api/v1/arena/markets`.
     ///
-    /// Mirrors Python `SUPPORTED_ARENA_MARKETS` exactly, with BTC-USDT first in
-    /// the CRYPTO group and ZEC-USDT included in the crypto roster.
-    pub const ARENA_MARKETS: [Symbol; 10] = [
+    /// Mirrors the unique truth source `orion-mesofm/data_manifest.json` (OMD-72),
+    /// with BTC-USDT first in Group A (CRYPTO) and all 48 Group C RWA symbols.
+    pub const ARENA_MARKETS: [Symbol; 72] = [
         Symbol::BtcUsdt,
         Symbol::EthUsdt,
         Symbol::SolUsdt,
+        Symbol::XrpUsdt,
+        Symbol::DogeUsdt,
+        Symbol::PepeUsdt,
         Symbol::SuiUsdt,
         Symbol::HypeUsdt,
+        Symbol::TaoUsdt,
+        Symbol::AdaUsdt,
+        Symbol::OndoUsdt,
+        Symbol::LtcUsdt,
         Symbol::ZecUsdt,
+        Symbol::NearUsdt,
+        Symbol::StrkUsdt,
+        Symbol::EnaUsdt,
+        Symbol::WldUsdt,
+        Symbol::UniUsdt,
+        Symbol::AlgoUsdt,
+        Symbol::ArbUsdt,
+        Symbol::BnbUsdt,
+        Symbol::LinkUsdt,
+        Symbol::AvaxUsdt,
+        Symbol::XplUsdt,
         Symbol::NvdaUsdt,
+        Symbol::MuUsdt,
         Symbol::TslaUsdt,
         Symbol::MstrUsdt,
-        Symbol::MuUsdt,
+        Symbol::AmdUsdt,
+        Symbol::QqqUsdt,
+        Symbol::SoxsUsdt,
+        Symbol::AntUsdt,
+        Symbol::SkhyUsdt,
+        Symbol::SkhynixUsdt,
+        Symbol::XauUsdt,
+        Symbol::TqqqUsdt,
+        Symbol::NvdlUsdt,
+        Symbol::MstuUsdt,
+        Symbol::KoruUsdt,
+        Symbol::CrclUsdt,
+        Symbol::SamsungUsdt,
+        Symbol::SpyUsdt,
+        Symbol::BmnrUsdt,
+        Symbol::GooglUsdt,
+        Symbol::IntcUsdt,
+        Symbol::HoodUsdt,
+        Symbol::CoinUsdt,
+        Symbol::PltrUsdt,
+        Symbol::SqqqUsdt,
+        Symbol::AaplUsdt,
+        Symbol::ClUsdt,
+        Symbol::XagUsdt,
+        Symbol::SnxxUsdt,
+        Symbol::SpcxUsdt,
+        Symbol::SndkUsdt,
+        Symbol::SoxlUsdt,
+        Symbol::NbisUsdt,
+        Symbol::OpenaiUsdt,
+        Symbol::SoxxUsdt,
+        Symbol::MuuUsdt,
+        Symbol::IbitUsdt,
+        Symbol::UvxyUsdt,
+        Symbol::CopperUsdt,
+        Symbol::BzUsdt,
+        Symbol::EwyUsdt,
+        Symbol::MetaUsdt,
+        Symbol::MsftUsdt,
+        Symbol::AvgoUsdt,
+        Symbol::TsmUsdt,
+        Symbol::AmznUsdt,
+        Symbol::OrclUsdt,
+        Symbol::XptUsdt,
     ];
 
     /// Normalized SNIPED symbol, e.g. `BTC-USDT`.
@@ -86,13 +272,75 @@ impl Symbol {
             Symbol::BtcUsdt => "BTC-USDT",
             Symbol::EthUsdt => "ETH-USDT",
             Symbol::SolUsdt => "SOL-USDT",
+            Symbol::XrpUsdt => "XRP-USDT",
+            Symbol::DogeUsdt => "DOGE-USDT",
+            Symbol::PepeUsdt => "PEPE-USDT",
             Symbol::SuiUsdt => "SUI-USDT",
             Symbol::HypeUsdt => "HYPE-USDT",
+            Symbol::TaoUsdt => "TAO-USDT",
+            Symbol::AdaUsdt => "ADA-USDT",
+            Symbol::OndoUsdt => "ONDO-USDT",
+            Symbol::LtcUsdt => "LTC-USDT",
+            Symbol::ZecUsdt => "ZEC-USDT",
+            Symbol::NearUsdt => "NEAR-USDT",
+            Symbol::StrkUsdt => "STRK-USDT",
+            Symbol::EnaUsdt => "ENA-USDT",
+            Symbol::WldUsdt => "WLD-USDT",
+            Symbol::UniUsdt => "UNI-USDT",
+            Symbol::AlgoUsdt => "ALGO-USDT",
+            Symbol::ArbUsdt => "ARB-USDT",
+            Symbol::BnbUsdt => "BNB-USDT",
+            Symbol::LinkUsdt => "LINK-USDT",
+            Symbol::AvaxUsdt => "AVAX-USDT",
+            Symbol::XplUsdt => "XPL-USDT",
             Symbol::NvdaUsdt => "NVDA-USDT",
+            Symbol::MuUsdt => "MU-USDT",
             Symbol::TslaUsdt => "TSLA-USDT",
             Symbol::MstrUsdt => "MSTR-USDT",
-            Symbol::MuUsdt => "MU-USDT",
-            Symbol::ZecUsdt => "ZEC-USDT",
+            Symbol::AmdUsdt => "AMD-USDT",
+            Symbol::QqqUsdt => "QQQ-USDT",
+            Symbol::SoxsUsdt => "SOXS-USDT",
+            Symbol::AntUsdt => "ANT-USDT",
+            Symbol::SkhyUsdt => "SKHY-USDT",
+            Symbol::SkhynixUsdt => "SKHYNIX-USDT",
+            Symbol::XauUsdt => "XAU-USDT",
+            Symbol::TqqqUsdt => "TQQQ-USDT",
+            Symbol::NvdlUsdt => "NVDL-USDT",
+            Symbol::MstuUsdt => "MSTU-USDT",
+            Symbol::KoruUsdt => "KORU-USDT",
+            Symbol::CrclUsdt => "CRCL-USDT",
+            Symbol::SamsungUsdt => "SAMSUNG-USDT",
+            Symbol::SpyUsdt => "SPY-USDT",
+            Symbol::BmnrUsdt => "BMNR-USDT",
+            Symbol::GooglUsdt => "GOOGL-USDT",
+            Symbol::IntcUsdt => "INTC-USDT",
+            Symbol::HoodUsdt => "HOOD-USDT",
+            Symbol::CoinUsdt => "COIN-USDT",
+            Symbol::PltrUsdt => "PLTR-USDT",
+            Symbol::SqqqUsdt => "SQQQ-USDT",
+            Symbol::AaplUsdt => "AAPL-USDT",
+            Symbol::ClUsdt => "CL-USDT",
+            Symbol::XagUsdt => "XAG-USDT",
+            Symbol::SnxxUsdt => "SNXX-USDT",
+            Symbol::SpcxUsdt => "SPCX-USDT",
+            Symbol::SndkUsdt => "SNDK-USDT",
+            Symbol::SoxlUsdt => "SOXL-USDT",
+            Symbol::NbisUsdt => "NBIS-USDT",
+            Symbol::OpenaiUsdt => "OPENAI-USDT",
+            Symbol::SoxxUsdt => "SOXX-USDT",
+            Symbol::MuuUsdt => "MUU-USDT",
+            Symbol::IbitUsdt => "IBIT-USDT",
+            Symbol::UvxyUsdt => "UVXY-USDT",
+            Symbol::CopperUsdt => "COPPER-USDT",
+            Symbol::BzUsdt => "BZ-USDT",
+            Symbol::EwyUsdt => "EWY-USDT",
+            Symbol::MetaUsdt => "META-USDT",
+            Symbol::MsftUsdt => "MSFT-USDT",
+            Symbol::AvgoUsdt => "AVGO-USDT",
+            Symbol::TsmUsdt => "TSM-USDT",
+            Symbol::AmznUsdt => "AMZN-USDT",
+            Symbol::OrclUsdt => "ORCL-USDT",
+            Symbol::XptUsdt => "XPT-USDT",
         }
     }
 
@@ -102,13 +350,75 @@ impl Symbol {
             Symbol::BtcUsdt => "BTCUSDT",
             Symbol::EthUsdt => "ETHUSDT",
             Symbol::SolUsdt => "SOLUSDT",
+            Symbol::XrpUsdt => "XRPUSDT",
+            Symbol::DogeUsdt => "DOGEUSDT",
+            Symbol::PepeUsdt => "PEPEUSDT",
             Symbol::SuiUsdt => "SUIUSDT",
             Symbol::HypeUsdt => "HYPEUSDT",
+            Symbol::TaoUsdt => "TAOUSDT",
+            Symbol::AdaUsdt => "ADAUSDT",
+            Symbol::OndoUsdt => "ONDOUSDT",
+            Symbol::LtcUsdt => "LTCUSDT",
+            Symbol::ZecUsdt => "ZECUSDT",
+            Symbol::NearUsdt => "NEARUSDT",
+            Symbol::StrkUsdt => "STRKUSDT",
+            Symbol::EnaUsdt => "ENAUSDT",
+            Symbol::WldUsdt => "WLDUSDT",
+            Symbol::UniUsdt => "UNIUSDT",
+            Symbol::AlgoUsdt => "ALGOUSDT",
+            Symbol::ArbUsdt => "ARBUSDT",
+            Symbol::BnbUsdt => "BNBUSDT",
+            Symbol::LinkUsdt => "LINKUSDT",
+            Symbol::AvaxUsdt => "AVAXUSDT",
+            Symbol::XplUsdt => "XPLUSDT",
             Symbol::NvdaUsdt => "NVDAUSDT",
+            Symbol::MuUsdt => "MUUSDT",
             Symbol::TslaUsdt => "TSLAUSDT",
             Symbol::MstrUsdt => "MSTRUSDT",
-            Symbol::MuUsdt => "MUUSDT",
-            Symbol::ZecUsdt => "ZECUSDT",
+            Symbol::AmdUsdt => "AMDUSDT",
+            Symbol::QqqUsdt => "QQQUSDT",
+            Symbol::SoxsUsdt => "SOXSUSDT",
+            Symbol::AntUsdt => "ANTUSDT",
+            Symbol::SkhyUsdt => "SKHYUSDT",
+            Symbol::SkhynixUsdt => "SKHYNIXUSDT",
+            Symbol::XauUsdt => "XAUUSDT",
+            Symbol::TqqqUsdt => "TQQQUSDT",
+            Symbol::NvdlUsdt => "NVDLUSDT",
+            Symbol::MstuUsdt => "MSTUUSDT",
+            Symbol::KoruUsdt => "KORUUSDT",
+            Symbol::CrclUsdt => "CRCLUSDT",
+            Symbol::SamsungUsdt => "SAMSUNGUSDT",
+            Symbol::SpyUsdt => "SPYUSDT",
+            Symbol::BmnrUsdt => "BMNRUSDT",
+            Symbol::GooglUsdt => "GOOGLUSDT",
+            Symbol::IntcUsdt => "INTCUSDT",
+            Symbol::HoodUsdt => "HOODUSDT",
+            Symbol::CoinUsdt => "COINUSDT",
+            Symbol::PltrUsdt => "PLTRUSDT",
+            Symbol::SqqqUsdt => "SQQQUSDT",
+            Symbol::AaplUsdt => "AAPLUSDT",
+            Symbol::ClUsdt => "CLUSDT",
+            Symbol::XagUsdt => "XAGUSDT",
+            Symbol::SnxxUsdt => "SNXXUSDT",
+            Symbol::SpcxUsdt => "SPCXUSDT",
+            Symbol::SndkUsdt => "SNDKUSDT",
+            Symbol::SoxlUsdt => "SOXLUSDT",
+            Symbol::NbisUsdt => "NBISUSDT",
+            Symbol::OpenaiUsdt => "OPENAIUSDT",
+            Symbol::SoxxUsdt => "SOXXUSDT",
+            Symbol::MuuUsdt => "MUUUSDT",
+            Symbol::IbitUsdt => "IBITUSDT",
+            Symbol::UvxyUsdt => "UVXYUSDT",
+            Symbol::CopperUsdt => "COPPERUSDT",
+            Symbol::BzUsdt => "BZUSDT",
+            Symbol::EwyUsdt => "EWYUSDT",
+            Symbol::MetaUsdt => "METAUSDT",
+            Symbol::MsftUsdt => "MSFTUSDT",
+            Symbol::AvgoUsdt => "AVGOUSDT",
+            Symbol::TsmUsdt => "TSMUSDT",
+            Symbol::AmznUsdt => "AMZNUSDT",
+            Symbol::OrclUsdt => "ORCLUSDT",
+            Symbol::XptUsdt => "XPTUSDT",
         }
     }
 
@@ -147,9 +457,54 @@ impl Symbol {
 
     pub const fn category(self) -> MarketCategory {
         match self {
-            Symbol::NvdaUsdt | Symbol::TslaUsdt | Symbol::MstrUsdt | Symbol::MuUsdt => {
-                MarketCategory::Rwa
-            }
+            Symbol::NvdaUsdt
+            | Symbol::MuUsdt
+            | Symbol::TslaUsdt
+            | Symbol::MstrUsdt
+            | Symbol::AmdUsdt
+            | Symbol::QqqUsdt
+            | Symbol::SoxsUsdt
+            | Symbol::AntUsdt
+            | Symbol::SkhyUsdt
+            | Symbol::SkhynixUsdt
+            | Symbol::XauUsdt
+            | Symbol::TqqqUsdt
+            | Symbol::NvdlUsdt
+            | Symbol::MstuUsdt
+            | Symbol::KoruUsdt
+            | Symbol::CrclUsdt
+            | Symbol::SamsungUsdt
+            | Symbol::SpyUsdt
+            | Symbol::BmnrUsdt
+            | Symbol::GooglUsdt
+            | Symbol::IntcUsdt
+            | Symbol::HoodUsdt
+            | Symbol::CoinUsdt
+            | Symbol::PltrUsdt
+            | Symbol::SqqqUsdt
+            | Symbol::AaplUsdt
+            | Symbol::ClUsdt
+            | Symbol::XagUsdt
+            | Symbol::SnxxUsdt
+            | Symbol::SpcxUsdt
+            | Symbol::SndkUsdt
+            | Symbol::SoxlUsdt
+            | Symbol::NbisUsdt
+            | Symbol::OpenaiUsdt
+            | Symbol::SoxxUsdt
+            | Symbol::MuuUsdt
+            | Symbol::IbitUsdt
+            | Symbol::UvxyUsdt
+            | Symbol::CopperUsdt
+            | Symbol::BzUsdt
+            | Symbol::EwyUsdt
+            | Symbol::MetaUsdt
+            | Symbol::MsftUsdt
+            | Symbol::AvgoUsdt
+            | Symbol::TsmUsdt
+            | Symbol::AmznUsdt
+            | Symbol::OrclUsdt
+            | Symbol::XptUsdt => MarketCategory::Rwa,
             _ => MarketCategory::Crypto,
         }
     }
@@ -233,16 +588,81 @@ impl FeeGroup {
         round_to(self.taker_fee_rate() * 20_000.0, 2)
     }
 
-    /// Resolve the fee group for a symbol.
-    ///
-    /// Group A: BTC/ETH/SOL, Group C: RWA symbols, everything else: Group B.
+    /// Resolve the fee group for a symbol (OMD-72 manifest truth source).
     pub const fn resolve(symbol: Symbol) -> FeeGroup {
         match symbol {
-            Symbol::BtcUsdt | Symbol::EthUsdt | Symbol::SolUsdt => FeeGroup::A,
-            Symbol::NvdaUsdt | Symbol::TslaUsdt | Symbol::MstrUsdt | Symbol::MuUsdt => {
-                FeeGroup::C
-            }
-            Symbol::SuiUsdt | Symbol::HypeUsdt | Symbol::ZecUsdt => FeeGroup::B,
+            Symbol::BtcUsdt => FeeGroup::A,
+            Symbol::EthUsdt => FeeGroup::A,
+            Symbol::SolUsdt => FeeGroup::A,
+            Symbol::XrpUsdt => FeeGroup::A,
+            Symbol::DogeUsdt => FeeGroup::A,
+            Symbol::PepeUsdt => FeeGroup::A,
+            Symbol::SuiUsdt => FeeGroup::A,
+            Symbol::HypeUsdt => FeeGroup::A,
+            Symbol::TaoUsdt => FeeGroup::A,
+            Symbol::AdaUsdt => FeeGroup::A,
+            Symbol::OndoUsdt => FeeGroup::A,
+            Symbol::LtcUsdt => FeeGroup::A,
+            Symbol::ZecUsdt => FeeGroup::B,
+            Symbol::NearUsdt => FeeGroup::B,
+            Symbol::StrkUsdt => FeeGroup::B,
+            Symbol::EnaUsdt => FeeGroup::B,
+            Symbol::WldUsdt => FeeGroup::B,
+            Symbol::UniUsdt => FeeGroup::B,
+            Symbol::AlgoUsdt => FeeGroup::B,
+            Symbol::ArbUsdt => FeeGroup::B,
+            Symbol::BnbUsdt => FeeGroup::B,
+            Symbol::LinkUsdt => FeeGroup::B,
+            Symbol::AvaxUsdt => FeeGroup::B,
+            Symbol::XplUsdt => FeeGroup::B,
+            Symbol::NvdaUsdt => FeeGroup::C,
+            Symbol::MuUsdt => FeeGroup::C,
+            Symbol::TslaUsdt => FeeGroup::C,
+            Symbol::MstrUsdt => FeeGroup::C,
+            Symbol::AmdUsdt => FeeGroup::C,
+            Symbol::QqqUsdt => FeeGroup::C,
+            Symbol::SoxsUsdt => FeeGroup::C,
+            Symbol::AntUsdt => FeeGroup::C,
+            Symbol::SkhyUsdt => FeeGroup::C,
+            Symbol::SkhynixUsdt => FeeGroup::C,
+            Symbol::XauUsdt => FeeGroup::C,
+            Symbol::TqqqUsdt => FeeGroup::C,
+            Symbol::NvdlUsdt => FeeGroup::C,
+            Symbol::MstuUsdt => FeeGroup::C,
+            Symbol::KoruUsdt => FeeGroup::C,
+            Symbol::CrclUsdt => FeeGroup::C,
+            Symbol::SamsungUsdt => FeeGroup::C,
+            Symbol::SpyUsdt => FeeGroup::C,
+            Symbol::BmnrUsdt => FeeGroup::C,
+            Symbol::GooglUsdt => FeeGroup::C,
+            Symbol::IntcUsdt => FeeGroup::C,
+            Symbol::HoodUsdt => FeeGroup::C,
+            Symbol::CoinUsdt => FeeGroup::C,
+            Symbol::PltrUsdt => FeeGroup::C,
+            Symbol::SqqqUsdt => FeeGroup::C,
+            Symbol::AaplUsdt => FeeGroup::C,
+            Symbol::ClUsdt => FeeGroup::C,
+            Symbol::XagUsdt => FeeGroup::C,
+            Symbol::SnxxUsdt => FeeGroup::C,
+            Symbol::SpcxUsdt => FeeGroup::C,
+            Symbol::SndkUsdt => FeeGroup::C,
+            Symbol::SoxlUsdt => FeeGroup::C,
+            Symbol::NbisUsdt => FeeGroup::C,
+            Symbol::OpenaiUsdt => FeeGroup::C,
+            Symbol::SoxxUsdt => FeeGroup::C,
+            Symbol::MuuUsdt => FeeGroup::C,
+            Symbol::IbitUsdt => FeeGroup::C,
+            Symbol::UvxyUsdt => FeeGroup::C,
+            Symbol::CopperUsdt => FeeGroup::C,
+            Symbol::BzUsdt => FeeGroup::C,
+            Symbol::EwyUsdt => FeeGroup::C,
+            Symbol::MetaUsdt => FeeGroup::C,
+            Symbol::MsftUsdt => FeeGroup::C,
+            Symbol::AvgoUsdt => FeeGroup::C,
+            Symbol::TsmUsdt => FeeGroup::C,
+            Symbol::AmznUsdt => FeeGroup::C,
+            Symbol::OrclUsdt => FeeGroup::C,
+            Symbol::XptUsdt => FeeGroup::C,
         }
     }
 }
@@ -310,6 +730,12 @@ pub struct MarketMeta {
     pub vol_5m_bps: Option<f64>,
     pub volume_60s_usdt: Option<f64>,
     pub available: bool,
+    /// Whether the latest live Bitget BBO for this symbol is fresh.
+    #[serde(default)]
+    pub bbo_fresh: bool,
+    /// Age in milliseconds of the latest received live BBO, if any.
+    #[serde(default)]
+    pub bbo_age_ms: Option<i64>,
 }
 
 impl MarketMeta {
@@ -330,6 +756,8 @@ impl MarketMeta {
             vol_5m_bps: None,
             volume_60s_usdt: None,
             available: false,
+            bbo_fresh: false,
+            bbo_age_ms: None,
         }
     }
 }
@@ -338,6 +766,18 @@ impl MarketMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaMarketsResponse {
     pub markets: Vec<MarketMeta>,
+    /// Number of Bitget public WS shard connections configured (<=12 symbols each).
+    #[serde(default)]
+    pub ws_shards_total: usize,
+    /// Number of Bitget public WS shard connections currently online.
+    #[serde(default)]
+    pub ws_shards_connected: usize,
+    /// Cumulative reconnect attempts across all WS shards.
+    #[serde(default)]
+    pub ws_reconnect_attempts: u64,
+    /// Number of symbols with a fresh live BBO right now.
+    #[serde(default)]
+    pub live_bbo_symbols: usize,
 }
 
 /// `GET /api/v1/arena/candles` response envelope.
@@ -445,31 +885,58 @@ mod tests {
     #[test]
     fn fee_group_mapping_matches_python_contract() {
         // Group A (1.5 bps / 3.0 bps round-trip)
-        for symbol in [Symbol::BtcUsdt, Symbol::EthUsdt, Symbol::SolUsdt] {
+        for symbol in [
+            Symbol::BtcUsdt,
+            Symbol::EthUsdt,
+            Symbol::SolUsdt,
+            Symbol::XrpUsdt,
+            Symbol::DogeUsdt,
+            Symbol::PepeUsdt,
+            Symbol::SuiUsdt,
+            Symbol::HypeUsdt,
+            Symbol::TaoUsdt,
+            Symbol::AdaUsdt,
+            Symbol::OndoUsdt,
+            Symbol::LtcUsdt,
+        ] {
             assert_eq!(symbol.fee_group(), FeeGroup::A);
             assert_eq!(symbol.fee_group().taker_fee_rate(), 0.00015);
             assert_eq!(symbol.fee_group().taker_fee_bps(), 1.5);
             assert_eq!(symbol.fee_group().round_trip_fee_bps(), 3.0);
         }
         // Group B (2.0 bps / 4.0 bps round-trip)
-        for symbol in [Symbol::SuiUsdt, Symbol::HypeUsdt, Symbol::ZecUsdt] {
+        for symbol in [
+            Symbol::ZecUsdt,
+            Symbol::NearUsdt,
+            Symbol::StrkUsdt,
+            Symbol::EnaUsdt,
+            Symbol::WldUsdt,
+            Symbol::UniUsdt,
+            Symbol::AlgoUsdt,
+            Symbol::ArbUsdt,
+            Symbol::BnbUsdt,
+            Symbol::LinkUsdt,
+            Symbol::AvaxUsdt,
+            Symbol::XplUsdt,
+        ] {
             assert_eq!(symbol.fee_group(), FeeGroup::B);
             assert_eq!(symbol.fee_group().taker_fee_rate(), 0.00020);
             assert_eq!(symbol.fee_group().taker_fee_bps(), 2.0);
             assert_eq!(symbol.fee_group().round_trip_fee_bps(), 4.0);
         }
         // Group C RWA (0.65 bps / 1.3 bps round-trip)
-        for symbol in [
-            Symbol::NvdaUsdt,
-            Symbol::TslaUsdt,
-            Symbol::MstrUsdt,
-            Symbol::MuUsdt,
-        ] {
-            assert_eq!(symbol.fee_group(), FeeGroup::C);
-            assert_eq!(symbol.category(), MarketCategory::Rwa);
-            assert_eq!(symbol.fee_group().taker_fee_rate(), 0.000065);
-            assert_eq!(symbol.fee_group().taker_fee_bps(), 0.65);
-            assert_eq!(symbol.fee_group().round_trip_fee_bps(), 1.3);
+        let group_c = Symbol::ARENA_MARKETS
+            .iter()
+            .filter(|symbol| symbol.fee_group() == FeeGroup::C)
+            .count();
+        assert_eq!(group_c, 48);
+        for symbol in Symbol::ARENA_MARKETS {
+            if symbol.fee_group() == FeeGroup::C {
+                assert_eq!(symbol.category(), MarketCategory::Rwa);
+                assert_eq!(symbol.fee_group().taker_fee_rate(), 0.000065);
+                assert_eq!(symbol.fee_group().taker_fee_bps(), 0.65);
+                assert_eq!(symbol.fee_group().round_trip_fee_bps(), 1.3);
+            }
         }
     }
 
@@ -480,11 +947,12 @@ mod tests {
         assert_eq!(Symbol::SuiUsdt.category(), MarketCategory::Crypto);
         assert_eq!(Symbol::HypeUsdt.category(), MarketCategory::Crypto);
         assert_eq!(Symbol::ZecUsdt.category(), MarketCategory::Crypto);
-        assert_eq!(Symbol::ALL.len(), 10);
-        assert_eq!(Symbol::ARENA_MARKETS.len(), 10);
+        assert_eq!(Symbol::ALL.len(), 72);
+        assert_eq!(Symbol::ARENA_MARKETS.len(), 72);
         assert_eq!(Symbol::ARENA_MARKETS[0], Symbol::BtcUsdt);
         assert!(Symbol::ARENA_MARKETS.contains(&Symbol::BtcUsdt));
         assert!(Symbol::ARENA_MARKETS.contains(&Symbol::ZecUsdt));
+        assert!(Symbol::ARENA_MARKETS.contains(&Symbol::XptUsdt));
     }
 
     #[test]
@@ -492,9 +960,14 @@ mod tests {
         assert_eq!(Symbol::parse_symbol("eth-usdt").unwrap(), Symbol::EthUsdt);
         assert_eq!(Symbol::parse_symbol(" BTCUSDT ").unwrap(), Symbol::BtcUsdt);
         assert_eq!(Symbol::parse_symbol("zec-usdt").unwrap(), Symbol::ZecUsdt);
+        assert_eq!(Symbol::parse_symbol("doge-usdt").unwrap(), Symbol::DogeUsdt);
         assert_eq!(Symbol::from_bitget_id("ZECUSDT"), Some(Symbol::ZecUsdt));
         assert_eq!(Symbol::from_bitget_id("MSTRUSDT"), Some(Symbol::MstrUsdt));
-        assert!(Symbol::parse_symbol("DOGE-USDT").is_err());
+        assert_eq!(
+            Symbol::from_bitget_id("SKHYNIXUSDT"),
+            Some(Symbol::SkhynixUsdt)
+        );
+        assert!(Symbol::parse_symbol("NOTREAL-USDT").is_err());
     }
 
     #[test]
@@ -516,7 +989,10 @@ mod tests {
         let value = serde_json::to_value(&bar).unwrap();
         assert!(value.as_object().unwrap().contains_key("bid"));
         assert!(value.get("bid").unwrap().is_null());
-        assert_eq!(value.get("ts_ns").unwrap().as_i64(), Some(1_798_243_200_000_000_000));
+        assert_eq!(
+            value.get("ts_ns").unwrap().as_i64(),
+            Some(1_798_243_200_000_000_000)
+        );
     }
 
     #[test]

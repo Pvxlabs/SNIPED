@@ -1,7 +1,7 @@
 //! Non-blocking market engine coordinating WS ingestion, REST backfill and snapshot reads.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,12 +62,59 @@ impl TimeSource for ManualClock {
     }
 }
 
+/// Live Bitget public WebSocket shard connection telemetry.
+#[derive(Debug, Default)]
+pub(crate) struct WsFeedStatus {
+    total_shards: AtomicUsize,
+    connected_shards: AtomicUsize,
+    reconnect_attempts: AtomicU64,
+}
+
+impl WsFeedStatus {
+    pub(crate) fn set_total_shards(&self, total: usize) {
+        self.total_shards.store(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn on_connected(&self) {
+        self.connected_shards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn on_disconnected(&self) {
+        let _ =
+            self.connected_shards
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_sub(1))
+                });
+    }
+
+    pub(crate) fn on_reconnect_attempt(&self) {
+        self.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> WsFeedStatusSnapshot {
+        WsFeedStatusSnapshot {
+            total_shards: self.total_shards.load(Ordering::Relaxed),
+            connected_shards: self.connected_shards.load(Ordering::Relaxed),
+            reconnect_attempts: self.reconnect_attempts.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Snapshot of Bitget public WebSocket shard health exposed by the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WsFeedStatusSnapshot {
+    pub total_shards: usize,
+    pub connected_shards: usize,
+    pub reconnect_attempts: u64,
+}
+
 struct EngineInner {
     config: MarketConfig,
     clock: Arc<dyn TimeSource>,
     states: RwLock<HashMap<Symbol, Arc<Mutex<SymbolState>>>>,
     rest: RestClient,
     seed_attempts: Mutex<HashMap<Symbol, Instant>>,
+    ws_status: Arc<WsFeedStatus>,
 }
 
 /// Handle returned by [`MarketEngine::spawn_background`].
@@ -104,6 +151,8 @@ impl MarketEngine {
             states.insert(symbol, Arc::new(Mutex::new(SymbolState::new())));
         }
         let rest = RestClient::new(&config);
+        let ws_status = Arc::new(WsFeedStatus::default());
+        ws_status.set_total_shards(ws::symbol_shards().len());
         MarketEngine {
             inner: Arc::new(EngineInner {
                 config,
@@ -111,6 +160,7 @@ impl MarketEngine {
                 states: RwLock::new(states),
                 rest,
                 seed_attempts: Mutex::new(HashMap::new()),
+                ws_status,
             }),
         }
     }
@@ -252,6 +302,22 @@ impl MarketEngine {
         guard.fresh_bbo(self.inner.config.stale_after)
     }
 
+    /// Live BBO freshness flag plus age in milliseconds for one symbol.
+    pub fn bbo_freshness(&self, symbol: Symbol) -> (bool, Option<i64>) {
+        let state = self.state_for(symbol);
+        let guard = state.lock();
+        guard.bbo_freshness(self.inner.config.stale_after)
+    }
+
+    /// Current Bitget public WS shard connection status.
+    pub fn ws_status(&self) -> WsFeedStatusSnapshot {
+        self.inner.ws_status.snapshot()
+    }
+
+    pub(crate) fn ws_status_handle(&self) -> Arc<WsFeedStatus> {
+        self.inner.ws_status.clone()
+    }
+
     /// Fetch recent 1m candles via REST with TTL cache/failure cooldown.
     pub async fn get_historical_1m(&self, symbol: Symbol, limit: usize) -> Vec<Hist1mRow> {
         self.inner.rest.get_historical_1m(symbol, limit).await
@@ -283,6 +349,9 @@ impl MarketEngine {
     /// Spawn the WS receiver loop and REST fills seeding loop.
     pub fn spawn_background(self: &Arc<Self>) -> MarketHandles {
         let ws_engine = self.clone();
+        self.inner
+            .ws_status
+            .set_total_shards(ws::symbol_shards().len());
         let ws_task = tokio::spawn(async move {
             ws::run_ws_loop(ws_engine).await;
         });

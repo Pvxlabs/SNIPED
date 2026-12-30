@@ -8,7 +8,9 @@ pub mod state;
 pub mod ws;
 
 pub use aggregate::{aggregate_bars, merge_historical_1m};
-pub use engine::{ManualClock, MarketEngine, MarketHandles, SystemClock, TimeSource};
+pub use engine::{
+    ManualClock, MarketEngine, MarketHandles, SystemClock, TimeSource, WsFeedStatusSnapshot,
+};
 pub use parse::{parse_frame, TradeRow, WsEvent};
 pub use rest::{Hist1mRow, RestClient};
 pub use state::{BboBucket, CandleBucket, SymbolState, TickerQuote, TickerSnapshot};

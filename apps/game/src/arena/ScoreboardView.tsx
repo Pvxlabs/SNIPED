@@ -50,13 +50,75 @@ const ARENA_ROSTER: readonly { readonly symbol: string; readonly feeGroup: strin
   { symbol: 'BTC-USDT', feeGroup: 'A' },
   { symbol: 'ETH-USDT', feeGroup: 'A' },
   { symbol: 'SOL-USDT', feeGroup: 'A' },
-  { symbol: 'SUI-USDT', feeGroup: 'B' },
-  { symbol: 'HYPE-USDT', feeGroup: 'B' },
+  { symbol: 'XRP-USDT', feeGroup: 'A' },
+  { symbol: 'DOGE-USDT', feeGroup: 'A' },
+  { symbol: 'PEPE-USDT', feeGroup: 'A' },
+  { symbol: 'SUI-USDT', feeGroup: 'A' },
+  { symbol: 'HYPE-USDT', feeGroup: 'A' },
+  { symbol: 'TAO-USDT', feeGroup: 'A' },
+  { symbol: 'ADA-USDT', feeGroup: 'A' },
+  { symbol: 'ONDO-USDT', feeGroup: 'A' },
+  { symbol: 'LTC-USDT', feeGroup: 'A' },
   { symbol: 'ZEC-USDT', feeGroup: 'B' },
+  { symbol: 'NEAR-USDT', feeGroup: 'B' },
+  { symbol: 'STRK-USDT', feeGroup: 'B' },
+  { symbol: 'ENA-USDT', feeGroup: 'B' },
+  { symbol: 'WLD-USDT', feeGroup: 'B' },
+  { symbol: 'UNI-USDT', feeGroup: 'B' },
+  { symbol: 'ALGO-USDT', feeGroup: 'B' },
+  { symbol: 'ARB-USDT', feeGroup: 'B' },
+  { symbol: 'BNB-USDT', feeGroup: 'B' },
+  { symbol: 'LINK-USDT', feeGroup: 'B' },
+  { symbol: 'AVAX-USDT', feeGroup: 'B' },
+  { symbol: 'XPL-USDT', feeGroup: 'B' },
   { symbol: 'NVDA-USDT', feeGroup: 'C' },
+  { symbol: 'MU-USDT', feeGroup: 'C' },
   { symbol: 'TSLA-USDT', feeGroup: 'C' },
   { symbol: 'MSTR-USDT', feeGroup: 'C' },
-  { symbol: 'MU-USDT', feeGroup: 'C' },
+  { symbol: 'AMD-USDT', feeGroup: 'C' },
+  { symbol: 'QQQ-USDT', feeGroup: 'C' },
+  { symbol: 'SOXS-USDT', feeGroup: 'C' },
+  { symbol: 'ANT-USDT', feeGroup: 'C' },
+  { symbol: 'SKHY-USDT', feeGroup: 'C' },
+  { symbol: 'SKHYNIX-USDT', feeGroup: 'C' },
+  { symbol: 'XAU-USDT', feeGroup: 'C' },
+  { symbol: 'TQQQ-USDT', feeGroup: 'C' },
+  { symbol: 'NVDL-USDT', feeGroup: 'C' },
+  { symbol: 'MSTU-USDT', feeGroup: 'C' },
+  { symbol: 'KORU-USDT', feeGroup: 'C' },
+  { symbol: 'CRCL-USDT', feeGroup: 'C' },
+  { symbol: 'SAMSUNG-USDT', feeGroup: 'C' },
+  { symbol: 'SPY-USDT', feeGroup: 'C' },
+  { symbol: 'BMNR-USDT', feeGroup: 'C' },
+  { symbol: 'GOOGL-USDT', feeGroup: 'C' },
+  { symbol: 'INTC-USDT', feeGroup: 'C' },
+  { symbol: 'HOOD-USDT', feeGroup: 'C' },
+  { symbol: 'COIN-USDT', feeGroup: 'C' },
+  { symbol: 'PLTR-USDT', feeGroup: 'C' },
+  { symbol: 'SQQQ-USDT', feeGroup: 'C' },
+  { symbol: 'AAPL-USDT', feeGroup: 'C' },
+  { symbol: 'CL-USDT', feeGroup: 'C' },
+  { symbol: 'XAG-USDT', feeGroup: 'C' },
+  { symbol: 'SNXX-USDT', feeGroup: 'C' },
+  { symbol: 'SPCX-USDT', feeGroup: 'C' },
+  { symbol: 'SNDK-USDT', feeGroup: 'C' },
+  { symbol: 'SOXL-USDT', feeGroup: 'C' },
+  { symbol: 'NBIS-USDT', feeGroup: 'C' },
+  { symbol: 'OPENAI-USDT', feeGroup: 'C' },
+  { symbol: 'SOXX-USDT', feeGroup: 'C' },
+  { symbol: 'MUU-USDT', feeGroup: 'C' },
+  { symbol: 'IBIT-USDT', feeGroup: 'C' },
+  { symbol: 'UVXY-USDT', feeGroup: 'C' },
+  { symbol: 'COPPER-USDT', feeGroup: 'C' },
+  { symbol: 'BZ-USDT', feeGroup: 'C' },
+  { symbol: 'EWY-USDT', feeGroup: 'C' },
+  { symbol: 'META-USDT', feeGroup: 'C' },
+  { symbol: 'MSFT-USDT', feeGroup: 'C' },
+  { symbol: 'AVGO-USDT', feeGroup: 'C' },
+  { symbol: 'TSM-USDT', feeGroup: 'C' },
+  { symbol: 'AMZN-USDT', feeGroup: 'C' },
+  { symbol: 'ORCL-USDT', feeGroup: 'C' },
+  { symbol: 'XPT-USDT', feeGroup: 'C' },
 ];
 
 interface NormalizedArenaRow {
@@ -80,10 +142,7 @@ interface NormalizedArenaRow {
 
 function resolveFeeGroupFallback(symbol: string): string {
   const found = ARENA_ROSTER.find((item) => item.symbol === symbol);
-  if (found) return found.feeGroup;
-  if (['NVDA-USDT', 'TSLA-USDT', 'MSTR-USDT', 'MU-USDT'].includes(symbol)) return 'C';
-  if (['BTC-USDT', 'ETH-USDT', 'SOL-USDT'].includes(symbol)) return 'A';
-  return 'B';
+  return found ? found.feeGroup : 'B';
 }
 
 function fmtUsd(value: number): string {
@@ -289,6 +348,8 @@ export function ScoreboardView({
   drillDataRef.current = drillData;
 
   const [selectedSymbol, setSelectedSymbol] = useState<string>('ALL');
+  const [symbolGroupFilter, setSymbolGroupFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
+  const [symbolSearch, setSymbolSearch] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const loadLeaderboard = useCallback(
@@ -731,24 +792,40 @@ export function ScoreboardView({
     return rows;
   }, [rawArenas]);
 
+  const visibleArenaRows = useMemo<readonly NormalizedArenaRow[]>(() => {
+    const query = symbolSearch.trim().toUpperCase();
+    return arenaRows.filter((row) => {
+      if (symbolGroupFilter !== 'ALL' && row.feeGroup !== symbolGroupFilter) return false;
+      if (!query) return true;
+      return row.symbol.toUpperCase().includes(query);
+    });
+  }, [arenaRows, symbolGroupFilter, symbolSearch]);
+
   const activeArenaCount = useMemo(
-    () => arenaRows.filter((row) => row.rounds > 0).length,
-    [arenaRows],
+    () => visibleArenaRows.filter((row) => row.rounds > 0).length,
+    [visibleArenaRows],
   );
   const goArenaCount = useMemo(
-    () => arenaRows.filter((row) => row.status === 'GO').length,
-    [arenaRows],
+    () => visibleArenaRows.filter((row) => row.status === 'GO').length,
+    [visibleArenaRows],
   );
 
   const filterSymbols = useMemo(() => {
-    const ordered: string[] = arenaRows.map((row) => row.symbol);
+    const query = symbolSearch.trim().toUpperCase();
+    const matchesFilter = (symbol: string): boolean => {
+      const row = arenaRows.find((item) => item.symbol === symbol);
+      if (symbolGroupFilter !== 'ALL' && row?.feeGroup !== symbolGroupFilter) return false;
+      if (!query) return true;
+      return symbol.toUpperCase().includes(query);
+    };
+    const ordered: string[] = visibleArenaRows.map((row) => row.symbol);
     for (const row of tradeHistory) {
-      if (!ordered.includes(row.symbol)) {
+      if (!ordered.includes(row.symbol) && matchesFilter(row.symbol)) {
         ordered.push(row.symbol);
       }
     }
     return ordered;
-  }, [arenaRows, tradeHistory]);
+  }, [arenaRows, symbolGroupFilter, symbolSearch, tradeHistory, visibleArenaRows]);
 
   useEffect(() => {
     if (selectedSymbol !== 'ALL' && !filterSymbols.includes(selectedSymbol)) {
@@ -791,8 +868,8 @@ export function ScoreboardView({
   const subtitleText = isLeaderboardList
     ? 'GLOBAL MULTI-PLAYER STANDINGS · UNIFIED $1,000 BASELINE · LIVE EXECUTION TELEMETRY'
     : isDrilldown
-      ? `PLAYER LEDGER INSPECTOR · ${drillDisplayName.toUpperCase()} · READ-ONLY 10-ARENA ATTRIBUTION`
-      : 'UNIFIED ACCOUNT LEDGER · 10-ARENA LIVE ADMISSION · TRADE ATTRIBUTION';
+      ? `PLAYER LEDGER INSPECTOR · ${drillDisplayName.toUpperCase()} · READ-ONLY 72-ARENA ATTRIBUTION`
+      : 'UNIFIED ACCOUNT LEDGER · 72-ARENA LIVE ADMISSION · TRADE ATTRIBUTION';
 
   return (
     <section className="sb-page" data-testid="arena-scoreboard-view" aria-label="Arena Scoreboard">
@@ -920,7 +997,7 @@ export function ScoreboardView({
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">BASELINE CAPITAL</span>
                 <strong className="sb-kpi-value">$1,000.00</strong>
-                <small className="sb-kpi-sub">UNIFIED 10-SYMBOL LEDGER</small>
+                <small className="sb-kpi-sub">UNIFIED 72-SYMBOL LEDGER</small>
               </div>
             </section>
 
@@ -928,7 +1005,7 @@ export function ScoreboardView({
               <div className="sb-panel-head">
                 <div>
                   <h2>GLOBAL LEADERBOARD</h2>
-                  <span>Click any player row to inspect 10-arena breakdown &amp; settled fills</span>
+                  <span>Click any player row to inspect 72-arena breakdown &amp; settled fills</span>
                 </div>
                 <div className="sb-head-chips">
                   <span className="sb-chip">{lbSummary.totalPlayers} PLAYERS</span>
@@ -976,7 +1053,7 @@ export function ScoreboardView({
                             data-testid={`leaderboard-row-${entry.username}`}
                             className={`sb-clickable-row sb-lb-row${entry.is_self ? ' is-self' : ''}${isZeroRounds && entry.active_arenas === 0 ? ' is-idle' : ''}`}
                             onClick={() => handleOpenDrilldown(entry)}
-                            title={`Inspect ${primaryName} 10-arena ledger & trade history`}
+                            title={`Inspect ${primaryName} 72-arena ledger & trade history`}
                           >
                             <td className={`sb-rank-cell${entry.rank === 1 ? ' is-top' : ''}`}>
                               #{String(entry.rank).padStart(2, '0')}
@@ -1019,7 +1096,7 @@ export function ScoreboardView({
                                     <span className="sb-live-dot" aria-hidden="true" />
                                   )}
                                   {hasDistinctHandle ? `@${entry.username} · ` : ''}
-                                  {entry.active_arenas}/10 ARENAS
+                                  {entry.active_arenas}/72 ARENAS
                                 </span>
                               </div>
                             </td>
@@ -1217,18 +1294,50 @@ export function ScoreboardView({
                 <div>
                   <h2>PER-ARENA BREAKDOWN</h2>
                   <span>
-                    Unified 10-arena ledger &amp; 4-gate live admission (Rounds ≥ 200 · Days ≥ 3 · Net EV &gt; 0 · 95% P05 &gt; 0)
+                    Unified 72-arena ledger &amp; 4-gate live admission (Rounds ≥ 200 · Days ≥ 3 · Net EV &gt; 0 · 95% P05 &gt; 0)
                   </span>
                 </div>
                 <div className="sb-head-chips">
+                  <div
+                    className="sb-group-tabs"
+                    role="group"
+                    aria-label="Arena Fee Group Filter"
+                  >
+                    {(['ALL', 'A', 'B', 'C'] as const).map((group) => (
+                      <button
+                        key={group}
+                        type="button"
+                        className={`sb-group-btn${
+                          symbolGroupFilter === group ? ' is-active' : ''
+                        }`}
+                        data-testid={`scoreboard-group-${group}`}
+                        aria-pressed={symbolGroupFilter === group}
+                        onClick={() => setSymbolGroupFilter(group)}
+                      >
+                        {group === 'ALL' ? 'ALL' : `GRP ${group}`}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="search"
+                    className="sb-search-input"
+                    data-testid="scoreboard-symbol-search"
+                    aria-label="Search Arena Symbol"
+                    placeholder="SEARCH SYMBOL..."
+                    value={symbolSearch}
+                    onChange={(event) => setSymbolSearch(event.target.value)}
+                  />
+                  <span className="sb-chip" data-testid="scoreboard-visible-count">
+                    {visibleArenaRows.length} SHOWN
+                  </span>
                   <span className="sb-chip">
-                    {activeArenaCount} / {arenaRows.length} ACTIVE
+                    {activeArenaCount} / {visibleArenaRows.length} ACTIVE
                   </span>
                   <span
                     className={`sb-chip${goArenaCount > 0 ? ' is-accent' : ''}`}
                     data-testid="scoreboard-go-summary"
                   >
-                    {goArenaCount} / {arenaRows.length} GO
+                    {goArenaCount} / {visibleArenaRows.length} GO
                   </span>
                 </div>
               </div>
@@ -1250,7 +1359,7 @@ export function ScoreboardView({
                     </tr>
                   </thead>
                   <tbody>
-                    {arenaRows.map((row) => {
+                    {visibleArenaRows.map((row) => {
                       const isFiltered = selectedSymbol === row.symbol;
                       const isIdle = row.rounds === 0;
                       const isGo = row.status === 'GO';
@@ -1370,6 +1479,13 @@ export function ScoreboardView({
                         </tr>
                       );
                     })}
+                    {visibleArenaRows.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="sb-empty-row">
+                          NO ARENA SYMBOLS MATCH FILTER
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>

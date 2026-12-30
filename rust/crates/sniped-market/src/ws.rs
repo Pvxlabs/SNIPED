@@ -12,7 +12,9 @@ use tokio::net::TcpStream;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async_tls_with_config, connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::engine::MarketEngine;
 
@@ -88,7 +90,9 @@ fn split_ws_url(ws_url: &str) -> Option<(bool, String, u16, String)> {
 }
 
 fn parse_http_proxy(proxy: &str) -> Option<(String, u16, Option<String>)> {
-    let rest = proxy.strip_prefix("http://").or_else(|| proxy.strip_prefix("HTTP://"))?;
+    let rest = proxy
+        .strip_prefix("http://")
+        .or_else(|| proxy.strip_prefix("HTTP://"))?;
     let authority = rest.split('/').next().unwrap_or(rest);
     let (auth, host_port) = match authority.rsplit_once('@') {
         Some((auth, host_port)) => (Some(auth.to_string()), host_port),
@@ -153,7 +157,10 @@ async fn connect_via_http_proxy(ws_url: &str, proxy: &str) -> Result<(WsStream, 
     Ok((stream, response))
 }
 
-async fn connect_ws(ws_url: &str, connect_timeout: Duration) -> Result<(WsStream, Response), String> {
+async fn connect_ws(
+    ws_url: &str,
+    connect_timeout: Duration,
+) -> Result<(WsStream, Response), String> {
     let proxy = split_ws_url(ws_url)
         .filter(|(is_tls, ..)| *is_tls)
         .and_then(|(_, host, ..)| proxy_for_host(&host));
@@ -171,9 +178,21 @@ async fn connect_ws(ws_url: &str, connect_timeout: Duration) -> Result<(WsStream
     }
 }
 
-fn subscribe_payload() -> String {
-    let mut args = Vec::with_capacity(Symbol::ALL.len() * 3);
-    for symbol in Symbol::ALL {
+/// Maximum contracts subscribed on a single Bitget public WS connection.
+pub const MAX_SYMBOLS_PER_SHARD: usize = 12;
+
+/// Split all tracked symbols into deterministic shards of at most 12 contracts.
+pub fn symbol_shards() -> Vec<Vec<Symbol>> {
+    Symbol::ALL
+        .chunks(MAX_SYMBOLS_PER_SHARD)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+/// Build a Bitget subscribe payload for one shard (3 channels per symbol).
+pub fn subscribe_payload_for(symbols: &[Symbol]) -> String {
+    let mut args = Vec::with_capacity(symbols.len() * 3);
+    for symbol in symbols {
         for channel in ["ticker", "books1", "trade"] {
             args.push(json!({
                 "instType": "USDT-FUTURES",
@@ -194,21 +213,38 @@ fn backoff_next(current: Duration, max: Duration) -> Duration {
     }
 }
 
-/// Run the WS loop forever: subscribe to all 10 symbols x 3 channels, send a
-/// text `ping` every 20s, and reconnect with exponential backoff on failure.
-pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
+/// Run one <=12-symbol Bitget WS shard forever with independent ping/backoff reconnect.
+async fn run_shard_loop(
+    engine: Arc<MarketEngine>,
+    shard_index: usize,
+    total_shards: usize,
+    symbols: Vec<Symbol>,
+) {
     let config = engine.config().clone();
-    let subscribe = subscribe_payload();
+    let subscribe = subscribe_payload_for(&symbols);
+    let status = engine.ws_status_handle();
     let mut backoff = config.ws_backoff_initial;
 
     loop {
         match connect_ws(&config.ws_url, config.timeout).await {
             Ok((ws_stream, _response)) => {
                 backoff = config.ws_backoff_initial;
-                tracing::info!("Bitget WS connected: {}", config.ws_url);
+                status.on_connected();
+                tracing::info!(
+                    "Bitget WS shard {}/{} connected: {} ({} symbols, {} subscriptions)",
+                    shard_index + 1,
+                    total_shards,
+                    config.ws_url,
+                    symbols.len(),
+                    symbols.len() * 3
+                );
                 let (mut write, mut read) = ws_stream.split();
                 if let Err(error) = write.send(Message::Text(subscribe.clone().into())).await {
-                    tracing::warn!("Bitget WS subscribe failed: {error}");
+                    tracing::warn!(
+                        "Bitget WS shard {}/{} subscribe failed: {error}",
+                        shard_index + 1,
+                        total_shards
+                    );
                 } else {
                     let mut ping = interval(config.ping_interval);
                     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -218,7 +254,11 @@ pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
                         tokio::select! {
                             _ = ping.tick() => {
                                 if let Err(error) = write.send(Message::Text("ping".into())).await {
-                                    tracing::warn!("Bitget WS ping failed: {error}");
+                                    tracing::warn!(
+                                        "Bitget WS shard {}/{} ping failed: {error}",
+                                        shard_index + 1,
+                                        total_shards
+                                    );
                                     break;
                                 }
                             }
@@ -228,7 +268,11 @@ pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
                                         let trimmed = text.trim();
                                         if trimmed.eq_ignore_ascii_case("ping") {
                                             if let Err(error) = write.send(Message::Text("pong".into())).await {
-                                                tracing::warn!("Bitget WS pong reply failed: {error}");
+                                                tracing::warn!(
+                                                    "Bitget WS shard {}/{} pong reply failed: {error}",
+                                                    shard_index + 1,
+                                                    total_shards
+                                                );
                                                 break;
                                             }
                                         } else {
@@ -242,17 +286,29 @@ pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
                                     }
                                     Some(Ok(Message::Ping(payload))) => {
                                         if let Err(error) = write.send(Message::Pong(payload)).await {
-                                            tracing::warn!("Bitget WS pong failed: {error}");
+                                            tracing::warn!(
+                                                "Bitget WS shard {}/{} pong failed: {error}",
+                                                shard_index + 1,
+                                                total_shards
+                                            );
                                             break;
                                         }
                                     }
                                     Some(Ok(Message::Close(_))) | None => {
-                                        tracing::warn!("Bitget WS stream closed");
+                                        tracing::warn!(
+                                            "Bitget WS shard {}/{} stream closed",
+                                            shard_index + 1,
+                                            total_shards
+                                        );
                                         break;
                                     }
                                     Some(Ok(_)) => {}
                                     Some(Err(error)) => {
-                                        tracing::warn!("Bitget WS receive error: {error}");
+                                        tracing::warn!(
+                                            "Bitget WS shard {}/{} receive error: {error}",
+                                            shard_index + 1,
+                                            total_shards
+                                        );
                                         break;
                                     }
                                 }
@@ -260,17 +316,41 @@ pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
                         }
                     }
                 }
+                status.on_disconnected();
+                tracing::warn!(
+                    "Bitget WS shard {}/{} disconnected; reconnecting in {:?}",
+                    shard_index + 1,
+                    total_shards,
+                    backoff
+                );
             }
             Err(error) => {
                 tracing::warn!(
-                    "Bitget WS connect failed ({error}); retrying in {:?}",
+                    "Bitget WS shard {}/{} connect failed ({error}); retrying in {:?}",
+                    shard_index + 1,
+                    total_shards,
                     backoff
                 );
             }
         }
+        status.on_reconnect_attempt();
         tokio::time::sleep(backoff).await;
         backoff = backoff_next(backoff, config.ws_backoff_max);
     }
+}
+
+/// Run all Bitget public WS shards concurrently (`ceil(72/12) = 6` shards, each <=12 symbols).
+pub async fn run_ws_loop(engine: Arc<MarketEngine>) {
+    let shards = symbol_shards();
+    let total_shards = shards.len();
+    engine.ws_status_handle().set_total_shards(total_shards);
+    let futures = shards
+        .into_iter()
+        .enumerate()
+        .map(|(shard_index, symbols)| {
+            run_shard_loop(engine.clone(), shard_index, total_shards, symbols)
+        });
+    futures_util::future::join_all(futures).await;
 }
 
 #[cfg(test)]
@@ -278,18 +358,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subscribe_covers_ten_symbols_and_three_channels() {
-        let payload: serde_json::Value = serde_json::from_str(&subscribe_payload()).unwrap();
-        assert_eq!(payload["op"], "subscribe");
-        let args = payload["args"].as_array().unwrap();
-        assert_eq!(args.len(), 30);
-        for symbol in Symbol::ALL {
-            for channel in ["ticker", "books1", "trade"] {
-                assert!(args.iter().any(|arg| {
-                    arg["instType"] == "USDT-FUTURES"
-                        && arg["channel"] == channel
-                        && arg["instId"] == symbol.bitget_id()
-                }));
+    fn shards_cover_all_72_symbols_at_max_12_per_connection() {
+        let shards = symbol_shards();
+        assert_eq!(shards.len(), 6);
+        assert!(shards
+            .iter()
+            .all(|shard| !shard.is_empty() && shard.len() <= 12));
+        let covered: Vec<Symbol> = shards.iter().flatten().copied().collect();
+        assert_eq!(covered.len(), Symbol::ALL.len());
+        assert_eq!(covered, Symbol::ALL.to_vec());
+
+        for shard in &shards {
+            let payload: serde_json::Value =
+                serde_json::from_str(&subscribe_payload_for(shard)).unwrap();
+            assert_eq!(payload["op"], "subscribe");
+            let args = payload["args"].as_array().unwrap();
+            assert_eq!(args.len(), shard.len() * 3);
+            assert!(args.len() <= 36);
+            for symbol in shard {
+                for channel in ["ticker", "books1", "trade"] {
+                    assert!(args.iter().any(|arg| {
+                        arg["instType"] == "USDT-FUTURES"
+                            && arg["channel"] == channel
+                            && arg["instId"] == symbol.bitget_id()
+                    }));
+                }
             }
         }
     }

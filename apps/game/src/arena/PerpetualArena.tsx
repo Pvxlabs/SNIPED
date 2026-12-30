@@ -90,13 +90,75 @@ const FALLBACK_MARKETS: ArenaMarketSummary[] = [
   { symbol: 'BTC-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'ETH-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'SOL-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
-  { symbol: 'SUI-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
-  { symbol: 'HYPE-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'XRP-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'DOGE-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'PEPE-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SUI-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'HYPE-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'TAO-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ADA-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ONDO-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'LTC-USDT', category: 'CRYPTO', fee_group: 'A', taker_fee_rate: 0.00015, taker_fee_bps: 1.5, round_trip_fee_bps: 3.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'ZEC-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'NEAR-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'STRK-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ENA-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'WLD-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'UNI-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ALGO-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ARB-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'BNB-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'LINK-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'AVAX-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'XPL-USDT', category: 'CRYPTO', fee_group: 'B', taker_fee_rate: 0.0002, taker_fee_bps: 2.0, round_trip_fee_bps: 4.0, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'NVDA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'TSLA-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
   { symbol: 'MSTR-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
-  { symbol: 'MU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'AMD-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'QQQ-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SOXS-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ANT-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SKHY-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SKHYNIX-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'XAU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'TQQQ-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'NVDL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MSTU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'KORU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'CRCL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SAMSUNG-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SPY-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'BMNR-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'GOOGL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'INTC-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'HOOD-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'COIN-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'PLTR-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SQQQ-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'AAPL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'CL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'XAG-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SNXX-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SPCX-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SNDK-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SOXL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'NBIS-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'OPENAI-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'SOXX-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MUU-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'IBIT-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'UVXY-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'COPPER-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'BZ-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'EWY-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'META-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'MSFT-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'AVGO-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'TSM-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'AMZN-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'ORCL-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
+  { symbol: 'XPT-USDT', category: 'RWA', fee_group: 'C', taker_fee_rate: 0.000065, taker_fee_bps: 0.65, round_trip_fee_bps: 1.3, mark_price: null, change_60s_pct: null, vol_60s_bps: null, vol_5m_bps: null, volume_60s_usdt: null, available: true },
 ];
 
 function pickSettlementQuip(round: ArenaRoundSnapshot): string {
@@ -215,6 +277,8 @@ export function PerpetualArena({
   const [marketModalOpen, setMarketModalOpen] = useState(false);
   const [markets, setMarkets] = useState<ArenaMarketSummary[]>([]);
   const [marketsLoading, setMarketsLoading] = useState(false);
+  const [marketGroupFilter, setMarketGroupFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
+  const [marketSearch, setMarketSearch] = useState('');
   const [internalSymbol, setInternalSymbol] = useState<string>(symbol);
   const [switchingSymbol, setSwitchingSymbol] = useState<boolean>(false);
   useEffect(() => {
@@ -229,6 +293,18 @@ export function PerpetualArena({
   const minuteReqSeqRef = useRef(0);
   const fallbackPollSeqRef = useRef(0);
   const displayMarkets = markets.length > 0 ? markets : FALLBACK_MARKETS;
+  const filteredMarkets = useMemo(() => {
+    const query = marketSearch.trim().toUpperCase();
+    return displayMarkets.filter((market) => {
+      const group = (market.fee_group || '').trim().toUpperCase();
+      if (marketGroupFilter !== 'ALL' && group !== marketGroupFilter) return false;
+      if (!query) return true;
+      return (
+        market.symbol.toUpperCase().includes(query) ||
+        market.category.toUpperCase().includes(query)
+      );
+    });
+  }, [displayMarkets, marketGroupFilter, marketSearch]);
   const activeFee = resolveActiveFee(effectiveSymbol, round, displayMarkets);
   const activeFeeGrp = activeFee.feeGroup;
   const activeFeeRate = activeFee.takerFeeRate;
@@ -1513,6 +1589,41 @@ export function PerpetualArena({
                     </div>
                   </div>
 
+                  <div className="arena-market-controls" data-testid="arena-market-controls">
+                    <div
+                      className="arena-market-group-tabs"
+                      role="group"
+                      aria-label="Market Fee Group Filter"
+                    >
+                      {(['ALL', 'A', 'B', 'C'] as const).map((group) => (
+                        <button
+                          key={group}
+                          type="button"
+                          className={`arena-market-group-btn${
+                            marketGroupFilter === group ? ' is-active' : ''
+                          }`}
+                          data-testid={`arena-market-group-${group}`}
+                          aria-pressed={marketGroupFilter === group}
+                          onClick={() => setMarketGroupFilter(group)}
+                        >
+                          {group === 'ALL' ? 'ALL' : `GRP ${group}`}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="search"
+                      className="arena-market-search"
+                      data-testid="arena-market-search"
+                      aria-label="Search Arena Symbol"
+                      placeholder="SEARCH SYMBOL..."
+                      value={marketSearch}
+                      onChange={(event) => setMarketSearch(event.target.value)}
+                    />
+                    <span className="arena-market-count">
+                      {filteredMarkets.length} / {displayMarkets.length}
+                    </span>
+                  </div>
+
                   <div className="arena-market-table-wrap">
                     <table className="arena-market-table">
                       <thead>
@@ -1525,7 +1636,7 @@ export function PerpetualArena({
                         </tr>
                       </thead>
                       <tbody>
-                        {displayMarkets.map((m) => {
+                        {filteredMarkets.map((m) => {
                           const isCurrent = m.symbol === effectiveSymbol;
                           const chg = m.change_60s_pct;
                           return (
@@ -1572,6 +1683,13 @@ export function PerpetualArena({
                             </tr>
                           );
                         })}
+                        {filteredMarkets.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="arena-market-empty">
+                              NO MATCHING ARENA MARKETS
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                     {marketsLoading && markets.length === 0 && (

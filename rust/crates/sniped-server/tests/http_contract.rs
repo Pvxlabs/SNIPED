@@ -137,7 +137,10 @@ async fn auth_routes_match_python_contract() {
                 .uri("/auth/login")
                 .header("origin", "http://localhost:5173")
                 .header("access-control-request-method", "POST")
-                .header("access-control-request-headers", "authorization,content-type")
+                .header(
+                    "access-control-request-headers",
+                    "authorization,content-type",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -145,16 +148,21 @@ async fn auth_routes_match_python_contract() {
         .unwrap();
     assert!(preflight.status().is_success());
     assert_eq!(
-        preflight.headers().get("access-control-allow-origin").unwrap(),
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
         "http://localhost:5173"
     );
     assert_eq!(
-        preflight.headers().get("access-control-allow-credentials").unwrap(),
+        preflight
+            .headers()
+            .get("access-control-allow-credentials")
+            .unwrap(),
         "true"
     );
 
-    let (status, headers, body) =
-        request_full(&app, Method::GET, "/auth/me", None, None).await;
+    let (status, headers, body) = request_full(&app, Method::GET, "/auth/me", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(headers.get("www-authenticate").unwrap(), "Bearer");
     assert_eq!(body, json!({"detail": "Authentication is required."}));
@@ -244,8 +252,7 @@ async fn auth_routes_match_python_contract() {
     assert_eq!(me["user_id"], created["user_id"]);
 
     for path in ["/api/v1/user/profile", "/auth/profile"] {
-        let (status, _, profile) =
-            request_full(&app, Method::GET, path, Some(&access), None).await;
+        let (status, _, profile) = request_full(&app, Method::GET, path, Some(&access), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             profile,
@@ -275,7 +282,10 @@ async fn auth_routes_match_python_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["display_name"], "Chart Pilot");
-    assert_eq!(updated["avatar"], "https://cdn.example.com/avatars/pilot.png");
+    assert_eq!(
+        updated["avatar"],
+        "https://cdn.example.com/avatars/pilot.png"
+    );
 
     let (status, _, _rejected) = request_full(
         &app,
@@ -348,8 +358,18 @@ async fn arena_http_routes_match_python_contract() {
     let candle_list = candles["candles"].as_array().unwrap();
     assert_eq!(candle_list.len(), 4);
     let expected_candle_keys: Vec<&str> = vec![
-        "open", "high", "low", "close", "volume", "flow", "timestamp", "ts_ns", "bid", "ask",
-        "bid_qty", "ask_qty",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "flow",
+        "timestamp",
+        "ts_ns",
+        "bid",
+        "ask",
+        "bid_qty",
+        "ask_qty",
     ];
     for candle in candle_list {
         let object = candle.as_object().unwrap();
@@ -362,15 +382,22 @@ async fn arena_http_routes_match_python_contract() {
         assert_eq!(pair[0]["close"], pair[1]["open"]);
     }
 
-    let (status, _, _) =
-        request_full(&app, Method::GET, "/api/v1/arena/markets", None, None).await;
+    let (status, _, _) = request_full(&app, Method::GET, "/api/v1/arena/markets", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, _, markets) =
-        request_full(&app, Method::GET, "/api/v1/arena/markets", Some(&token), None).await;
+    let (status, _, markets) = request_full(
+        &app,
+        Method::GET,
+        "/api/v1/arena/markets",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let market_list = markets["markets"].as_array().unwrap();
-    assert_eq!(market_list.len(), 10);
+    assert_eq!(market_list.len(), 72);
+    assert_eq!(markets["ws_shards_total"], 6);
+    assert_eq!(markets["live_bbo_symbols"], 1);
     let expected_market_keys: Vec<&str> = vec![
         "symbol",
         "category",
@@ -384,6 +411,8 @@ async fn arena_http_routes_match_python_contract() {
         "vol_5m_bps",
         "volume_60s_usdt",
         "available",
+        "bbo_fresh",
+        "bbo_age_ms",
     ];
     for market in market_list {
         let object = market.as_object().unwrap();
@@ -672,7 +701,10 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     for key in &expected_policy_keys {
         assert!(policy.get(*key).is_some(), "missing policy key {key}");
     }
-    assert_eq!(policy.as_object().unwrap().len(), expected_policy_keys.len());
+    assert_eq!(
+        policy.as_object().unwrap().len(),
+        expected_policy_keys.len()
+    );
 
     let (status, _, tuned) = request_full(
         &app,
@@ -725,7 +757,11 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert!(slipped["detail"].as_str().unwrap().to_lowercase().contains("slippage"));
+    assert!(slipped["detail"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("slippage"));
 
     let (status, _, acted) = request_full(
         &app,
@@ -748,7 +784,10 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|event| event["message"].as_str().unwrap().contains("S1 · MICROFM 84%")));
+        .any(|event| event["message"]
+            .as_str()
+            .unwrap()
+            .contains("S1 · MICROFM 84%")));
 
     let (status, _, closed) = request_full(
         &app,
@@ -792,7 +831,11 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert!(paused_resp["detail"].as_str().unwrap().to_lowercase().contains("paused"));
+    assert!(paused_resp["detail"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("paused"));
 
     let (status, _, triggers) = request_full(
         &app,
@@ -834,7 +877,10 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(bad_formula["detail"].as_str().unwrap().contains("Unknown function"));
+    assert!(bad_formula["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown function"));
 
     let (status, _, cleared) = request_full(
         &app,
@@ -881,8 +927,14 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
     let api_key = key_response["api_key"].as_str().unwrap().to_string();
     assert!(api_key.starts_with("dl_ak_"));
 
-    let (status, _, _stats) =
-        request_full(&app, Method::GET, "/api/v1/arena/stats", Some(&api_key), None).await;
+    let (status, _, _stats) = request_full(
+        &app,
+        Method::GET,
+        "/api/v1/arena/stats",
+        Some(&api_key),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = request_full(
         &app,
@@ -952,7 +1004,10 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
         "actor",
         "reason",
     ] {
-        assert!(tune_props.contains_key(key), "missing tune_policy property {key}");
+        assert!(
+            tune_props.contains_key(key),
+            "missing tune_policy property {key}"
+        );
     }
     assert_eq!(tune_tool["inputSchema"]["required"], json!(["reason"]));
 
@@ -1078,10 +1133,7 @@ async fn agent_and_mcp_compatibility_routes_match_contract() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|event| event["message"]
-            .as_str()
-            .unwrap()
-            .contains("POLICY v")));
+        .any(|event| event["message"].as_str().unwrap().contains("POLICY v")));
 }
 
 #[tokio::test]
@@ -1125,8 +1177,14 @@ async fn arena_markets_computes_5m_and_60s_volatility_from_300s_window() {
 
     let app = build_router(state);
     let (_user_id, token) = register_and_login(&app).await;
-    let (status, _, body) =
-        request_full(&app, Method::GET, "/api/v1/arena/markets", Some(&token), None).await;
+    let (status, _, body) = request_full(
+        &app,
+        Method::GET,
+        "/api/v1/arena/markets",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let markets = body["markets"].as_array().unwrap();
 
@@ -1162,7 +1220,6 @@ async fn arena_markets_computes_5m_and_60s_volatility_from_300s_window() {
     }
 }
 
-
 #[tokio::test]
 async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_survive_restart() {
     use sniped_server::persistence::build_persistent_arena_engine;
@@ -1187,7 +1244,7 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
 
     let (_user_id, token) = register_and_login(&app1).await;
 
-    // 1. Scoreboard requires auth and starts at $1,000.00 equity with all 10 unified arenas and NO shadow_fleet
+    // 1. Scoreboard requires auth and starts at $1,000.00 equity with all 72 unified arenas and NO shadow_fleet
     let (status, _, _) =
         request_full(&app1, Method::GET, "/api/v1/arena/scoreboard", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1207,7 +1264,7 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
     assert_eq!(initial_sb["rounds_played"], 0);
     assert!(initial_sb.get("shadow_fleet").is_none());
     let initial_arenas = initial_sb["arenas"].as_array().unwrap();
-    assert_eq!(initial_arenas.len(), 10);
+    assert_eq!(initial_arenas.len(), 72);
     assert!(initial_arenas
         .iter()
         .all(|row| row["rounds"] == 0 && row["status"] == "NO-GO" && row["net_pnl_usdt"] == 0.0));
@@ -1417,7 +1474,7 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
     assert!((eq - (1000.0 + cum_pnl)).abs() < 0.01);
 
     let arenas = restored_sb["arenas"].as_array().unwrap();
-    assert_eq!(arenas.len(), 10);
+    assert_eq!(arenas.len(), 72);
     let sum_arena_pnl: f64 = arenas
         .iter()
         .map(|row| row["net_pnl_usdt"].as_f64().unwrap())
@@ -1442,12 +1499,15 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
 }
 
 #[tokio::test]
-async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and_leak_zero_secrets() {
+async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and_leak_zero_secrets()
+{
     use sniped_server::persistence::build_persistent_arena_engine;
     use std::time::Duration;
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("sniped_leaderboard_persist_{}", uuid::Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sniped_leaderboard_persist_{}",
+        uuid::Uuid::new_v4()
+    ));
     let json_path = tmp_dir.join("arena_state.json");
 
     let clock = Arc::new(ManualClock::new(1_798_900_000_000));
@@ -1577,7 +1637,10 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     let (status, _, _) = request_full(
         &app1,
         Method::POST,
-        &format!("/api/v1/arena/rounds/{}/action", r1["round_id"].as_str().unwrap()),
+        &format!(
+            "/api/v1/arena/rounds/{}/action",
+            r1["round_id"].as_str().unwrap()
+        ),
         Some(&v4r2_agent_key),
         Some(json!({"action_type": "CLOSE"})),
     )
@@ -1608,7 +1671,10 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     let _ = request_full(
         &app1,
         Method::POST,
-        &format!("/api/v1/arena/rounds/{}/action", r2["round_id"].as_str().unwrap()),
+        &format!(
+            "/api/v1/arena/rounds/{}/action",
+            r2["round_id"].as_str().unwrap()
+        ),
         Some(&v4r2_agent_key),
         Some(json!({"action_type": "CLOSE"})),
     )
@@ -1754,7 +1820,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_eq!(v4r2_drill["username"], "tinzleung");
     assert_eq!(v4r2_drill["is_self"], false);
     assert_eq!(v4r2_drill["rounds_played"], 2);
-    assert_eq!(v4r2_drill["arenas"].as_array().unwrap().len(), 10);
+    assert_eq!(v4r2_drill["arenas"].as_array().unwrap().len(), 72);
     assert_eq!(v4r2_drill["trade_history"].as_array().unwrap().len(), 2);
 
     let (status, _, meso_drill) = request_full(
@@ -1771,14 +1837,17 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_eq!(meso_drill["display_name"], "MESOMICRO-V2");
     assert_eq!(meso_drill["account_equity_usdt"], 1000.0);
     assert_eq!(meso_drill["rounds_played"], 0);
-    assert_eq!(meso_drill["arenas"].as_array().unwrap().len(), 10);
+    assert_eq!(meso_drill["arenas"].as_array().unwrap().len(), 72);
     assert_eq!(meso_drill["trade_history"].as_array().unwrap().len(), 0);
 
     // Unknown user_id returns 404; malformed UUID returns 422
     let (status, _, _) = request_full(
         &app1,
         Method::GET,
-        &format!("/api/v1/arena/leaderboard/{}/scoreboard", uuid::Uuid::new_v4()),
+        &format!(
+            "/api/v1/arena/leaderboard/{}/scoreboard",
+            uuid::Uuid::new_v4()
+        ),
         Some(&meso_tok),
         None,
     )

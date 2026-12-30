@@ -54,6 +54,9 @@ fn candle_hi_lo(candles: &[CandleBar], fallback_price: f64) -> (f64, f64) {
 
 fn build_market_meta(engine: &sniped_market::MarketEngine, symbol: Symbol) -> MarketMeta {
     let mut meta = MarketMeta::for_symbol(symbol);
+    let (bbo_fresh, bbo_age_ms) = engine.bbo_freshness(symbol);
+    meta.bbo_fresh = bbo_fresh;
+    meta.bbo_age_ms = bbo_age_ms;
     let candles_5m = engine.get_recent_candles(symbol, 300);
     let Some(last) = candles_5m.last() else {
         return meta;
@@ -103,12 +106,24 @@ pub async fn list_markets(State(state): State<AppState>, headers: HeaderMap) -> 
     if let Err(response) = require_principal(&state, &headers, true).await {
         return response;
     }
-    let markets = Symbol::ARENA_MARKETS
+    let markets: Vec<MarketMeta> = Symbol::ARENA_MARKETS
         .iter()
         .copied()
         .map(|symbol| build_market_meta(&state.market, symbol))
         .collect();
-    Json(ArenaMarketsResponse { markets }).into_response()
+    let ws = state.market.ws_status();
+    let live_bbo_symbols = Symbol::ARENA_MARKETS
+        .iter()
+        .filter(|symbol| state.market.get_bbo(**symbol).is_some())
+        .count();
+    Json(ArenaMarketsResponse {
+        markets,
+        ws_shards_total: ws.total_shards,
+        ws_shards_connected: ws.connected_shards,
+        ws_reconnect_attempts: ws.reconnect_attempts,
+        live_bbo_symbols,
+    })
+    .into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -235,8 +250,16 @@ fn pin_last_candle(candles: &mut [CandleBar], live_price: f64, live_bbo: Option<
         (Some(bid), Some(ask)) => ask >= bid,
         _ => false,
     };
-    let used_bid = if has_valid_live_bbo { live_bid } else { last.bid };
-    let used_ask = if has_valid_live_bbo { live_ask } else { last.ask };
+    let used_bid = if has_valid_live_bbo {
+        live_bid
+    } else {
+        last.bid
+    };
+    let used_ask = if has_valid_live_bbo {
+        live_ask
+    } else {
+        last.ask
+    };
     let used_bid_qty = if used_bid.is_some() && used_bid == live_bid {
         live_bbo.and_then(|bbo| optional_non_negative(bbo.bid_qty))
     } else {
@@ -374,11 +397,10 @@ pub async fn get_player_scoreboard(
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "Player profile does not exist."),
         Err(error) => return map_auth_error(error),
     };
-    let response: ArenaPlayerScoreboardResponse = state.arena.get_player_scoreboard(
-        &to_leaderboard_seed(identity),
-        viewer_user_id,
-        limit,
-    );
+    let response: ArenaPlayerScoreboardResponse =
+        state
+            .arena
+            .get_player_scoreboard(&to_leaderboard_seed(identity), viewer_user_id, limit);
     Json(response).into_response()
 }
 

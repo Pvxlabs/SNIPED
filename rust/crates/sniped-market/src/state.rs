@@ -92,13 +92,7 @@ impl SymbolState {
     }
 
     /// Upsert a second bucket with a price and optional buy/sell volume.
-    pub fn upsert_candle(
-        &mut self,
-        sec_epoch: i64,
-        price: f64,
-        buy_vol: f64,
-        sell_vol: f64,
-    ) {
+    pub fn upsert_candle(&mut self, sec_epoch: i64, price: f64, buy_vol: f64, sell_vol: f64) {
         if !price.is_finite() || price <= 0.0 {
             return;
         }
@@ -276,6 +270,21 @@ impl SymbolState {
         }
     }
 
+    /// Age in milliseconds of the latest received BBO, if any.
+    pub fn latest_bbo_age_ms(&self) -> Option<i64> {
+        self.latest_bbo
+            .map(|stamped| stamped.observed.elapsed().as_millis().min(i64::MAX as u128) as i64)
+    }
+
+    /// `(fresh, age_ms)` freshness status for the latest BBO.
+    pub fn bbo_freshness(&self, stale_after: std::time::Duration) -> (bool, Option<i64>) {
+        let age_ms = self.latest_bbo_age_ms();
+        let fresh = self
+            .latest_bbo
+            .is_some_and(|stamped| stamped.observed.elapsed() <= stale_after);
+        (fresh, age_ms)
+    }
+
     /// Return the freshest ticker quote if newer than `stale_after`.
     pub fn fresh_ticker(&self, stale_after: std::time::Duration) -> Option<TickerSnapshot> {
         let ticker = self.latest_ticker?;
@@ -313,25 +322,24 @@ impl SymbolState {
 
         let mut out = Vec::new();
         for sec in start_sec..=end_sec {
-            let (open, high, low, close, volume, flow) =
-                if let Some(raw) = self.buckets.get(&sec) {
-                    let open = prev_close.unwrap_or(raw.open);
-                    let high = raw.high.max(open);
-                    let low = raw.low.min(open);
-                    let close = raw.close;
-                    let total = raw.buy_vol + raw.sell_vol;
-                    let flow = if total > 0.0 {
-                        (raw.buy_vol - raw.sell_vol) / total
-                    } else {
-                        0.0
-                    };
-                    prev_close = Some(close);
-                    (open, high, low, close, total, flow)
-                } else if let Some(prev) = prev_close {
-                    (prev, prev, prev, prev, 0.0, 0.0)
+            let (open, high, low, close, volume, flow) = if let Some(raw) = self.buckets.get(&sec) {
+                let open = prev_close.unwrap_or(raw.open);
+                let high = raw.high.max(open);
+                let low = raw.low.min(open);
+                let close = raw.close;
+                let total = raw.buy_vol + raw.sell_vol;
+                let flow = if total > 0.0 {
+                    (raw.buy_vol - raw.sell_vol) / total
                 } else {
-                    continue;
+                    0.0
                 };
+                prev_close = Some(close);
+                (open, high, low, close, total, flow)
+            } else if let Some(prev) = prev_close {
+                (prev, prev, prev, prev, 0.0, 0.0)
+            } else {
+                continue;
+            };
 
             if let Some(bbo) = self.bbo_buckets.get(&sec) {
                 last_bbo = Some(*bbo);
@@ -473,17 +481,16 @@ mod tests {
         assert_eq!(bars[0].volume, 4.0);
         assert_eq!(bars[0].flow, 0.5);
 
-        state.record_books(
-            1000,
-            Some(99.4),
-            Some(99.6),
-            Some(10.0),
-            Some(12.0),
-            now,
-        );
+        state.record_books(1000, Some(99.4), Some(99.6), Some(10.0), Some(12.0), now);
         // Missing bid/ask fall back to previous BBO
         state.record_books(1001, None, None, None, None, now);
-        assert_eq!(state.fresh_bbo(std::time::Duration::from_secs(10)).unwrap().bid, 99.4);
+        assert_eq!(
+            state
+                .fresh_bbo(std::time::Duration::from_secs(10))
+                .unwrap()
+                .bid,
+            99.4
+        );
         assert_eq!(state.build_continuous(2, 1001)[1].ask_qty, Some(12.0));
     }
 }
