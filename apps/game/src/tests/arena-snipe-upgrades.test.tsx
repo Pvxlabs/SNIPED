@@ -503,4 +503,38 @@ describe('SNIPED arena upgrades', () => {
       screen.getByText(/EXTEND · HOLD TIMER RESET 60\.0s \(1x · \$0\.00 FEE\)/),
     ).toBeInTheDocument();
   });
+
+  it('displays elapsed hold duration cleanly without 60s red countdown alarm', async () => {
+    const heldSnap = makeSnapshot({
+      position_side: 'LONG',
+      position_stacks: 1,
+      duration_seconds: 3600,
+      remaining_seconds: 3415,
+      timer_active: true,
+      entry_price: 2500,
+      mark_price: 2502,
+      fees_paid: 0.15,
+    });
+    const client = {
+      baseUrl: '',
+      startRound: vi.fn().mockResolvedValue(heldSnap),
+      getRound: vi.fn().mockResolvedValue(heldSnap),
+      submitAction: vi.fn().mockResolvedValue(heldSnap),
+    } as unknown as ArenaApiClient;
+
+    render(
+      <PerpetualArena
+        client={client}
+        accessToken="tok-test"
+        symbol="ETH-USDT"
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    const clock = await screen.findByTestId('arena-hold-clock');
+    expect(clock).toHaveTextContent('3:05');
+    expect(clock).toHaveClass('timer-ok');
+    expect(clock).not.toHaveClass('timer-warn');
+    expect(clock).not.toHaveClass('timer-critical');
+  });
 });

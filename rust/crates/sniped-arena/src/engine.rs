@@ -132,7 +132,6 @@ struct RoundRecord {
     target_profit: f64,
     base_leverage: u32,
     balance: f64,
-    window_elapsed_seconds: f64,
     window_started_mono: Option<f64>,
     total_hold_elapsed_seconds: f64,
     position_side: ArenaPositionSide,
@@ -921,7 +920,6 @@ impl ArenaEngine {
             target_profit: margin,
             base_leverage: leverage,
             balance: margin,
-            window_elapsed_seconds: 0.0,
             window_started_mono: None,
             total_hold_elapsed_seconds: 0.0,
             position_side: ArenaPositionSide::Flat,
@@ -1750,7 +1748,6 @@ impl ArenaEngine {
                     record.mae_roe_pct = 0.0;
                     record.fees_paid = 0.0;
                     record.trade_count = 0;
-                    record.window_elapsed_seconds = 0.0;
                     record.window_started_mono = None;
                     record.total_hold_elapsed_seconds = 0.0;
                     record.last_traded_side = ArenaPositionSide::Flat;
@@ -1764,22 +1761,9 @@ impl ArenaEngine {
                 }
             }
             ArenaActionType::Extend => {
-                if record.position_side != ArenaPositionSide::Flat
-                    && record.entry_price.is_some()
-                    && record.entry_notional > 0.0
-                {
-                    flush_active_hold_span(record, now_mono);
-                    record.window_elapsed_seconds = 0.0;
-                    record.window_started_mono = Some(now_mono);
-                    let stacks = record.position_stacks;
-                    append_event(
-                        record,
-                        &format!(
-                            "{actor_label}EXTEND · HOLD TIMER RESET 60.0s ({stacks}x · $0.00 FEE){reason_sfx}"
-                        ),
-                        "protocol",
-                    );
-                }
+                // Backward-compatible safe no-op: the 60s single-window forced close
+                // has been removed; positions are governed by strategy exits, SL/LOCK,
+                // target/liquidation, and the physical MAX_TOTAL_HOLD_SECONDS (3600s) cap.
             }
             ArenaActionType::Overdrive => {
                 // Wire code OVERDRIVE now executes a real PYRAMID add (+50% base notional).
@@ -2416,10 +2400,8 @@ fn effective_leverage(record: &RoundRecord) -> u32 {
 fn flush_active_hold_span(record: &mut RoundRecord, now_mono: f64) {
     if let Some(started) = record.window_started_mono.take() {
         let raw_span = (now_mono - started).max(0.0);
-        let max_window_add = (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
         let max_total_add = (MAX_TOTAL_HOLD_SECONDS - record.total_hold_elapsed_seconds).max(0.0);
-        let span = raw_span.min(max_window_add).min(max_total_add);
-        record.window_elapsed_seconds += span;
+        let span = raw_span.min(max_total_add);
         record.total_hold_elapsed_seconds += span;
     }
 }
@@ -2432,26 +2414,15 @@ fn current_total_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
         .window_started_mono
         .map(|started| (now_mono - started).max(0.0))
         .unwrap_or(0.0);
-    let max_window_add = (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
     let max_total_add = (MAX_TOTAL_HOLD_SECONDS - record.total_hold_elapsed_seconds).max(0.0);
-    record.total_hold_elapsed_seconds + raw_span.min(max_window_add).min(max_total_add)
+    record.total_hold_elapsed_seconds + raw_span.min(max_total_add)
 }
 
 fn remaining_hold_seconds(record: &RoundRecord, now_mono: f64) -> f64 {
     if let Some(finished) = record.finished_remaining_seconds {
         return finished;
     }
-    if record.position_side == ArenaPositionSide::Flat {
-        return (MAX_HOLD_SECONDS - record.window_elapsed_seconds).max(0.0);
-    }
-    let active_span = record
-        .window_started_mono
-        .map(|started| (now_mono - started).max(0.0))
-        .unwrap_or(0.0);
-    let window_rem = (MAX_HOLD_SECONDS - (record.window_elapsed_seconds + active_span)).max(0.0);
-    let total_rem =
-        (MAX_TOTAL_HOLD_SECONDS - (record.total_hold_elapsed_seconds + active_span)).max(0.0);
-    window_rem.min(total_rem)
+    (MAX_TOTAL_HOLD_SECONDS - current_total_hold_seconds(record, now_mono)).max(0.0)
 }
 
 fn current_bbo(record: &RoundRecord) -> Option<(f64, f64)> {
@@ -2553,7 +2524,6 @@ fn enter_direction(
         && record.entry_notional > 0.0
     {
         flush_active_hold_span(record, now_mono);
-        record.window_elapsed_seconds = 0.0;
         record.window_started_mono = Some(now_mono);
         if record.position_stacks < MAX_COMBO_STACKS {
             let add_margin = record.clip_margin;
@@ -2589,7 +2559,7 @@ fn enter_direction(
         } else {
             append_event(
                 record,
-                &format!("MAX COMBO x{MAX_COMBO_STACKS} · HOLD TIMER RESET 60.0s"),
+                &format!("MAX COMBO x{MAX_COMBO_STACKS}"),
                 tone,
             );
         }
@@ -2608,7 +2578,6 @@ fn enter_direction(
     record.position_stacks = 1;
     record.entry_price = Some(fill_price);
     record.entry_notional = open_notional;
-    record.window_elapsed_seconds = 0.0;
     record.window_started_mono = Some(now_mono);
     record.trade_count += 1;
     if record.trailing_lock_armed {
@@ -2845,13 +2814,7 @@ fn evaluate_settlement(
     }
     if remaining <= 0.0 {
         if record.position_side != ArenaPositionSide::Flat {
-            let max_label =
-                if current_total_hold_seconds(record, now_mono) >= MAX_TOTAL_HOLD_SECONDS {
-                    "MAX HOLD 3600s"
-                } else {
-                    "MAX HOLD 60s"
-                };
-            close_position(record, now_mono, max_label, "");
+            close_position(record, now_mono, "MAX HOLD 3600s", "");
         }
         let outcome = if (record.balance - record.initial_margin) > 0.0 {
             ArenaRoundStatus::Win
@@ -3200,7 +3163,7 @@ fn build_lite_round_summary(
         target_profit: record.target_profit,
         base_leverage: record.base_leverage,
         effective_leverage: effective_leverage(record),
-        duration_seconds: MAX_HOLD_SECONDS,
+        duration_seconds: MAX_TOTAL_HOLD_SECONDS,
         remaining_seconds: py_round(remaining, 1),
         timer_active,
         balance: py_round(record.balance, 2),
@@ -3312,7 +3275,7 @@ fn build_snapshot(record: &RoundRecord, user: &mut UserState, now_mono: f64) -> 
         target_profit: record.target_profit,
         base_leverage: record.base_leverage,
         effective_leverage: effective_leverage(record),
-        duration_seconds: MAX_HOLD_SECONDS,
+        duration_seconds: MAX_TOTAL_HOLD_SECONDS,
         remaining_seconds: py_round(remaining, 1),
         timer_active,
         balance: py_round(record.balance, 2),

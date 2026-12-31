@@ -281,7 +281,7 @@ async fn arena_stream_snapshot_delta_ping_and_agent_stream_interop() {
     assert_eq!(act_result["req_id"], "a1");
     assert_eq!(act_result["round_summary"]["position_side"], "LONG");
 
-    // Advance 53s and send EXTEND over agent WebSocket stream -> remaining resets to 60.0s with 1x & $0 additional fee.
+    // Advance 53s and send legacy EXTEND over agent WebSocket stream -> accepted as safe no-op (3600s cap, $0 fee).
     arena_clock.advance(53.0);
     agent_ws
         .send(Message::Text(
@@ -291,7 +291,7 @@ async fn arena_stream_snapshot_delta_ping_and_agent_stream_interop() {
                 "action": "EXTEND",
                 "actor": "MESOMICRO-V2-ETH",
                 "confidence": 0.90,
-                "reason": "WS zero-fee 60s extend",
+                "reason": "WS legacy extend noop",
             })
             .to_string()
             .into(),
@@ -307,7 +307,8 @@ async fn arena_stream_snapshot_delta_ping_and_agent_stream_interop() {
     assert_eq!(ext_result["ok"], true);
     assert_eq!(ext_result["req_id"], "a2-extend");
     assert_eq!(ext_result["action"], "EXTEND");
-    assert_eq!(ext_result["round_summary"]["remaining_seconds"], 60.0);
+    assert_eq!(ext_result["round_summary"]["duration_seconds"], 3600.0);
+    assert_eq!(ext_result["round_summary"]["remaining_seconds"], 3547.0);
     assert_eq!(ext_result["round_summary"]["position_stacks"], 1);
     assert_eq!(
         ext_result["round_summary"]["fees_paid"],

@@ -74,6 +74,16 @@ function listenForPageVisible(onVisible: () => void): () => void {
   return () => document.removeEventListener('visibilitychange', listener);
 }
 
+const formatHoldDuration = (seconds: number): string => {
+  const clamped = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  if (clamped < 60) {
+    return `${clamped.toFixed(1)}s`;
+  }
+  const mins = Math.floor(clamped / 60);
+  const secs = Math.floor(clamped % 60);
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+};
+
 const fmtPrice = (val: number) =>
   val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -211,9 +221,9 @@ function pickSettlementQuip(round: ArenaRoundSnapshot): string {
     }
     const pool = [
       'Market makers just paid for your coffee. Smooth exit.',
-      '60 seconds, clean loot, zero sweat. Nice work.',
-      'Bagged and tagged before the bell. Wallet approves.',
-      'In, out, paid. Exactly how a 60s snipe should look.',
+      'Clean loot, zero sweat. Nice work.',
+      'Bagged and tagged on your terms. Wallet approves.',
+      'In, out, paid. Clean execution.',
     ];
     return pool[h % pool.length];
   }
@@ -227,12 +237,12 @@ function pickSettlementQuip(round: ArenaRoundSnapshot): string {
     return pool[h % pool.length];
   }
   if (round.trade_count === 0) {
-    return '60 seconds of intense staring contest. Pull the trigger next round!';
+    return 'Intense staring contest. Pull the trigger next round!';
   }
   const pool = [
     'Market borrowed your lunch money. Go get it back.',
     'Wrong side of the 1s chop. Shake it off and re-aim.',
-    'Close, no cigar. Next 60 seconds look way juicier.',
+    'Close, no cigar. Next setup looks way juicier.',
     'Tuition paid to the orderbook gods. Ready when you are.',
   ];
   return pool[h % pool.length];
@@ -858,14 +868,14 @@ export function PerpetualArena({
             atCap
               ? `MAX COMBO x5 · @ $${fmtPrice(active.mark_price)}`
               : `COMBO x${nextStacks} · +$${marginChoice} @ $${fmtPrice(active.mark_price)}`,
-            `TOTAL $${nextTotalMargin.toFixed(0)} · ${active.effective_leverage}x · 60s RESET`,
+            `TOTAL $${nextTotalMargin.toFixed(0)} · ${active.effective_leverage}x`,
             'combo',
             active.mark_price,
           );
         } else {
           pushCallout(
             `SNIPED @ $${fmtPrice(active.mark_price)}`,
-            `${action} ${active.effective_leverage}x · 60s`,
+            `${action} ${active.effective_leverage}x`,
             action === 'LONG' ? 'long' : 'short',
             active.mark_price,
           );
@@ -875,7 +885,7 @@ export function PerpetualArena({
         triggerLaserFx('FLIP');
         pushCallout(
           `FLIPPED @ $${fmtPrice(active.mark_price)}`,
-          'FLIP // 1.0x · REAL BBO · 60s RESET',
+          'FLIP // 1.0x · REAL BBO',
           'flip',
           active.mark_price,
         );
@@ -906,8 +916,8 @@ export function PerpetualArena({
       } else if (action === 'EXTEND') {
         arenaSfx.playSkill('EXTEND');
         pushCallout(
-          'EXTEND // 60s',
-          'HOLD TIMER RESET · $0.00 FEE',
+          'EXTEND // NO-OP',
+          'NO 60s CAP · $0.00 FEE',
           'combo',
           active.mark_price,
         );
@@ -1275,17 +1285,13 @@ export function PerpetualArena({
   const equity = round?.equity ?? margin;
   const equityPct = Math.max(0, Math.min(100, winEquity > 0 ? (equity / winEquity) * 100 : 50));
   const netPnl = round?.net_pnl ?? 0;
-  const remaining = round?.remaining_seconds ?? 60;
+  const duration = round?.duration_seconds ?? 3600;
+  const remaining = round?.remaining_seconds ?? duration;
+  const holdElapsed = Math.max(0, duration - remaining);
   const side = round?.position_side ?? 'FLAT';
   const stacks = round?.position_stacks ?? (side === 'FLAT' ? 0 : 1);
   const timerActive = round?.timer_active ?? (isRunning && side !== 'FLAT');
-  const timerTone = !timerActive
-    ? 'timer-standby'
-    : remaining <= 5
-      ? 'timer-critical'
-      : remaining <= 15
-        ? 'timer-warn'
-        : 'timer-ok';
+  const timerTone = !timerActive ? 'timer-standby' : 'timer-ok';
   const lev = round?.effective_leverage ?? leverageChoice;
   const canConfigure = !isRunning || side === 'FLAT';
 
@@ -1486,7 +1492,7 @@ export function PerpetualArena({
       ) : (
       <div className="arena-workspace">
         <section className="arena-left">
-          {/* Core 10 USDT Equity Gauge + 60s Clock + Position Summary */}
+          {/* Core 10 USDT Equity Gauge + Hold Duration Clock + Position Summary */}
           <div className="arena-hud">
             <div className="arena-equity-box">
               <div className="arena-hud-row">
@@ -1509,8 +1515,16 @@ export function PerpetualArena({
               </div>
             </div>
 
-            <div className={`arena-clock ${timerTone}`}>
-              <strong>{remaining.toFixed(1)}s</strong>
+            <div
+              className={`arena-clock ${timerTone}`}
+              data-testid="arena-hold-clock"
+              title={
+                timerActive
+                  ? `Elapsed hold duration (${holdElapsed.toFixed(1)}s)`
+                  : 'Hold duration (paused while FLAT)'
+              }
+            >
+              <strong>{formatHoldDuration(holdElapsed)}</strong>
             </div>
 
             <div className="arena-position-box">
@@ -1978,7 +1992,7 @@ export function PerpetualArena({
                   <strong>{side === 'LONG' ? `COMBO x${Math.min(5, stacks + 1)}` : 'LONG //'}</strong>
                   {side === 'LONG' ? (
                     <span className="command-combo-meta">
-                      {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
+                      {stacks >= 5 ? 'MAX x5' : `+$${marginChoice} · ${lev}x`}
                     </span>
                   ) : (
                     <span className="command-lev">{lev}x</span>
@@ -1999,7 +2013,7 @@ export function PerpetualArena({
                   <strong>{side === 'SHORT' ? `COMBO x${Math.min(5, stacks + 1)}` : 'SHORT //'}</strong>
                   {side === 'SHORT' ? (
                     <span className="command-combo-meta">
-                      {stacks >= 5 ? 'MAX x5 · 60s' : `+$${marginChoice} · ${lev}x`}
+                      {stacks >= 5 ? 'MAX x5' : `+$${marginChoice} · ${lev}x`}
                     </span>
                   ) : (
                     <span className="command-lev">{lev}x</span>

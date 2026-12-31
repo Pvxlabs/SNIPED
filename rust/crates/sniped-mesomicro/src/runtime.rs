@@ -757,7 +757,7 @@ impl SymbolArenaSession {
             .get("remaining_seconds")
             .or_else(|| rnd.get("duration_seconds"))
             .and_then(Value::as_f64)
-            .unwrap_or(60.0);
+            .unwrap_or(3600.0);
         let trailing_lock_armed = rnd
             .get("trailing_lock_armed")
             .and_then(Value::as_bool)

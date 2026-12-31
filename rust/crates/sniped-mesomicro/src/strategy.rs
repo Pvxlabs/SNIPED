@@ -32,9 +32,6 @@ pub const MAX_SPREAD_BPS: f64 = 4.5;
 pub const MAX_VOL_15S_BPS: f64 = 60.0;
 pub const BAR_BUFFER_CAP: usize = 360;
 pub const MESO_HISTORY_BARS: usize = 10_800;
-pub const EXTEND_WINDOW_SEC: f64 = 10.0;
-pub const EXTEND_FALLBACK_GUARD_SEC: f64 = 1.5;
-pub const RENEW_MIN_INTERVAL_SEC: f64 = 5.0;
 pub const ARM2_MIN_HOLD_QSOCKET_SEC: f64 = 30.0;
 
 pub const GROUP_C_MAX_SPREAD_BPS: f64 = 8.0;
@@ -1139,7 +1136,6 @@ pub struct DualTrackPositionState {
     pub mae_roe_100x: f64,
     pub last_q_eval_bar_ts: String,
     pub last_q_values: Vec<f32>,
-    pub last_renew_mono: f64,
 }
 
 pub struct MesoMicroV2Strategy {
@@ -1272,18 +1268,10 @@ impl MesoMicroV2Strategy {
     pub fn on_act_result(&mut self, ok: bool, action: &str) {
         let act = action.trim().to_ascii_uppercase();
         if !ok {
-            if act == "EXTEND" {
-                if let Some(st) = &mut self.position_state {
-                    st.last_renew_mono = 0.0;
-                }
-            } else if act == "LONG" || act == "SHORT" {
-                if self.pending_open_side.is_some() {
-                    self.pending_open_side = None;
-                    self.position_state = None;
-                    self.group_a_coord.rollback_rejected_open(&self.base_sym);
-                } else if let Some(st) = &mut self.position_state {
-                    st.last_renew_mono = 0.0;
-                }
+            if (act == "LONG" || act == "SHORT") && self.pending_open_side.is_some() {
+                self.pending_open_side = None;
+                self.position_state = None;
+                self.group_a_coord.rollback_rejected_open(&self.base_sym);
             }
             return;
         }
@@ -1570,7 +1558,6 @@ impl MesoMicroV2Strategy {
             mae_roe_100x: u_roe0.min(0.0),
             last_q_eval_bar_ts: String::new(),
             last_q_values: Vec::new(),
-            last_renew_mono: 0.0,
         });
     }
 
@@ -1990,40 +1977,6 @@ impl MesoMicroV2Strategy {
                         now_wall,
                     ));
                 }
-
-                // 5. Pure 1x Zero-Fee EXTEND
-                let can_send_extend = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC;
-                if remaining > EXTEND_FALLBACK_GUARD_SEC
-                    && remaining <= EXTEND_WINDOW_SEC
-                    && (st.hold_elapsed_sec + 2.0) < (st.max_hold_sec as f64)
-                    && can_send_extend
-                {
-                    st.last_renew_mono = now_mono;
-                    let reason = format!(
-                        "ARM5_EXTEND_60S 1x net_bp={pos_net_bp:+.2} hold={:.0}s rem={remaining:.1}s",
-                        st.hold_elapsed_sec
-                    );
-                    tracing::info!("[{}] EXTEND {reason}", self.actor_name);
-                    return Some(ActionDecision::new("EXTEND", 0.92, reason));
-                }
-
-                if (0.0..=EXTEND_FALLBACK_GUARD_SEC).contains(&remaining) {
-                    let detail = format!(
-                        "rem={remaining:.1}s<={EXTEND_FALLBACK_GUARD_SEC}s net_bp={pos_net_bp:+.2}bp hold={:.1}s",
-                        st.hold_elapsed_sec
-                    );
-                    return Some(self.emit_exit(
-                        &side,
-                        rid,
-                        "CLOSE",
-                        0.88,
-                        "ARM5_EXPIRY_FALLBACK_GUARD",
-                        &detail,
-                        pos_net_bp,
-                        now_mono,
-                        now_wall,
-                    ));
-                }
                 None
             }
             StrategyTrack::Arm2HardMode2 => {
@@ -2110,7 +2063,8 @@ impl MesoMicroV2Strategy {
                     .last()
                     .map(|b| b.timestamp.as_str())
                     .unwrap_or("");
-                let rem_to_180 = T_MAX_V2_SEC - st.hold_elapsed_sec;
+                let rem_to_180 = (T_MAX_V2_SEC - st.hold_elapsed_sec).max(0.0);
+                let rem_horizon = rem_to_180.min(remaining);
                 if let Some(ev) = ev {
                     if st.hold_elapsed_sec >= ARM2_MIN_HOLD_QSOCKET_SEC
                         && last_bar_ts != st.last_q_eval_bar_ts
@@ -2121,7 +2075,7 @@ impl MesoMicroV2Strategy {
                             u_roe_100x_pct,
                             st.mfe_roe_100x,
                             st.mae_roe_100x,
-                            remaining,
+                            rem_horizon,
                             st.hold_elapsed_sec,
                             1,
                             fee_bp,
@@ -2137,13 +2091,12 @@ impl MesoMicroV2Strategy {
                         st.last_q_values = qv.to_vec();
 
                         let upnl_roe_100x = u_roe_100x_pct + fee_bp;
-                        let can_hold =
-                            remaining > EXTEND_FALLBACK_GUARD_SEC && rem_to_180 > 0.0;
+                        let can_hold = rem_horizon > 0.0;
                         let can_lock = ctx.lock_skill_ready
                             && !ctx.trailing_lock_armed
                             && pos_net_bp > 0.0
                             && (0.75 * upnl_roe_100x) >= (rt_fee_bp + LOCK_BUFFER_V2_ROE_PCT)
-                            && remaining > 3.0;
+                            && rem_horizon > 3.0;
                         let vmask: [bool; NUM_ACTIONS] = [can_hold, true, false, can_lock, false];
 
                         let mut best_act = ACTION_HOLD;
@@ -2192,40 +2145,6 @@ impl MesoMicroV2Strategy {
                             ));
                         }
                     }
-                }
-
-                // 4. Pure 1x Zero-Fee EXTEND to 180s
-                let can_send_extend = (now_mono - st.last_renew_mono) >= RENEW_MIN_INTERVAL_SEC;
-                if remaining > EXTEND_FALLBACK_GUARD_SEC
-                    && remaining <= EXTEND_WINDOW_SEC
-                    && (st.hold_elapsed_sec + 2.0) < T_MAX_V2_SEC
-                    && can_send_extend
-                {
-                    st.last_renew_mono = now_mono;
-                    let reason = format!(
-                        "ARM2_EXTEND_60S 1x net_bp={pos_net_bp:+.2} hold={:.0}s rem={remaining:.1}s",
-                        st.hold_elapsed_sec
-                    );
-                    tracing::info!("[{}] EXTEND {reason}", self.actor_name);
-                    return Some(ActionDecision::new("EXTEND", 0.92, reason));
-                }
-
-                if (0.0..=EXTEND_FALLBACK_GUARD_SEC).contains(&remaining) {
-                    let detail = format!(
-                        "rem={remaining:.1}s<={EXTEND_FALLBACK_GUARD_SEC}s net_bp={pos_net_bp:+.2}bp hold={:.1}s",
-                        st.hold_elapsed_sec
-                    );
-                    return Some(self.emit_exit(
-                        &side,
-                        rid,
-                        "CLOSE",
-                        0.88,
-                        "ARM2_EXPIRY_FALLBACK_GUARD",
-                        &detail,
-                        pos_net_bp,
-                        now_mono,
-                        now_wall,
-                    ));
                 }
                 None
             }

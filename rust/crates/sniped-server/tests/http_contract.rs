@@ -553,7 +553,8 @@ async fn arena_http_routes_match_python_contract() {
     assert_eq!(round["taker_fee_rate"], 0.00015);
     assert_eq!(round["position_side"], "FLAT");
     assert_eq!(round["timer_active"], false);
-    assert_eq!(round["remaining_seconds"], 60.0);
+    assert_eq!(round["duration_seconds"], 3600.0);
+    assert_eq!(round["remaining_seconds"], 3600.0);
     let skills = round["skills"].as_array().unwrap();
     assert_eq!(
         skills
@@ -629,9 +630,24 @@ async fn arena_http_routes_match_python_contract() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(missing, json!({"detail": "Arena round not found."}));
 
-    // Force TIME_UP settlement, then verify finished-round action returns 409.
+    // Advancing past 60s (64.5s) must NOT force-close the position anymore.
     clock.set_ms(1_064_500);
     arena_clock.set(1_064.5);
+    let (status, _, still_running) = request_full(
+        &app,
+        Method::GET,
+        &format!("/api/v1/arena/rounds/{round_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(still_running["status"], "RUNNING");
+    assert_eq!(still_running["position_side"], "LONG");
+
+    // Force 3600s safety-cap TIME_UP settlement, then verify finished-round action returns 409.
+    clock.set_ms(4_605_000);
+    arena_clock.set(4_605.0);
     let (status, _, settled) = request_full(
         &app,
         Method::GET,
@@ -1935,7 +1951,7 @@ async fn extend_action_works_over_http_round_and_agent_act_routes() {
     assert_eq!(opened["position_stacks"], 1);
     assert_eq!(opened["fees_paid"], 0.15);
 
-    // Advance 51s -> remaining 9.0s -> EXTEND via /api/v1/arena/rounds/{id}/action
+    // Advance 51s -> remaining 3549.0s -> legacy EXTEND via /api/v1/arena/rounds/{id}/action is a safe no-op
     clock.set_ms(2_051_000);
     arena_clock.set(2051.0);
     let (status, _, ext1) = request_full(
@@ -1947,12 +1963,13 @@ async fn extend_action_works_over_http_round_and_agent_act_routes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(ext1["remaining_seconds"], 60.0);
+    assert_eq!(ext1["duration_seconds"], 3600.0);
+    assert_eq!(ext1["remaining_seconds"], 3549.0);
     assert_eq!(ext1["position_stacks"], 1);
     assert_eq!(ext1["fees_paid"], 0.15);
     assert_eq!(ext1["trade_count"], 1);
 
-    // Advance another 54s (total 105s) -> EXTEND via /api/v1/arena/agent/act
+    // Advance another 54s (total 105s > 60s) -> still RUNNING; legacy EXTEND via /api/v1/arena/agent/act is a safe no-op
     clock.set_ms(2_105_000);
     arena_clock.set(2105.0);
     let (status, _, ext2) = request_full(
@@ -1965,14 +1982,15 @@ async fn extend_action_works_over_http_round_and_agent_act_routes() {
             "symbol": "ETH-USDT",
             "actor": "MESOMICRO-V2-ETH",
             "confidence": 0.91,
-            "reason": "ARM5_EXTEND_60S",
+            "reason": "LEGACY_EXTEND_NOOP",
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ext2["accepted"], true);
     assert_eq!(ext2["applied_action"], "EXTEND");
-    assert_eq!(ext2["observation"]["round"]["remaining_seconds"], 60.0);
+    assert_eq!(ext2["observation"]["round"]["status"], "RUNNING");
+    assert_eq!(ext2["observation"]["round"]["remaining_seconds"], 3495.0);
     assert_eq!(ext2["observation"]["round"]["position_stacks"], 1);
     assert_eq!(ext2["observation"]["round"]["fees_paid"], 0.15);
 

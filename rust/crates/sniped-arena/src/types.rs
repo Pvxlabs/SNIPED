@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub const MAX_HOLD_SECONDS: f64 = 60.0;
 pub const MAX_TOTAL_HOLD_SECONDS: f64 = 3600.0;
+/// Unified physical max-hold safety cap (60s single-window forced close removed).
+pub const MAX_HOLD_SECONDS: f64 = MAX_TOTAL_HOLD_SECONDS;
 pub const MAX_COMBO_STACKS: usize = 5;
 pub const MAX_EXCHANGE_LEVERAGE: u32 = 200;
 pub const DEFAULT_MARGIN_USDT: f64 = 10.0;

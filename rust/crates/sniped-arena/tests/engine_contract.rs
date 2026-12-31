@@ -144,7 +144,8 @@ fn empty_position_does_not_drain_timer_and_100x_target_liquidation_match() {
     clock.advance(120.0);
     let round = engine.get_round(user_id, round.round_id).unwrap();
     assert_eq!(round.status, ArenaRoundStatus::Running);
-    assert_eq!(round.remaining_seconds, 60.0);
+    assert_eq!(round.duration_seconds, 3600.0);
+    assert_eq!(round.remaining_seconds, 3600.0);
     assert!(!round.timer_active);
 
     let round = engine
@@ -314,7 +315,10 @@ fn five_stack_magazine_cap_and_50x_overdrive_metadata() {
             )
             .unwrap();
         assert_eq!(round.position_stacks, expected_stacks);
-        assert_eq!(round.remaining_seconds, 60.0);
+        assert_eq!(
+            round.remaining_seconds,
+            3600.0 - 15.0 * ((expected_stacks - 1) as f64)
+        );
     }
     assert_eq!(round.initial_margin, 50.0);
     assert_eq!(round.trade_count, 5);
@@ -330,7 +334,7 @@ fn five_stack_magazine_cap_and_50x_overdrive_metadata() {
     assert_eq!(round.position_stacks, 5);
     assert_eq!(round.initial_margin, 50.0);
     assert_eq!(round.trade_count, 5);
-    assert_eq!(round.remaining_seconds, 60.0);
+    assert_eq!(round.remaining_seconds, 3520.0);
     assert!(round
         .events
         .iter()
@@ -1151,7 +1155,7 @@ fn all_72_symbols_run_concurrently_for_same_user_without_interrupting_each_other
             .expect("each of the 72 symbols must retain its own active round");
         assert_eq!(snap.round_id, round_ids[sym_str]);
         assert_eq!(snap.status, ArenaRoundStatus::Running);
-        assert_eq!(snap.remaining_seconds, 48.0);
+        assert_eq!(snap.remaining_seconds, 3588.0);
         let expected_side = if idx % 2 == 0 {
             ArenaPositionSide::Long
         } else {
@@ -1443,13 +1447,15 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
 }
 
 #[test]
-fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces_3600s_cap() {
+fn no_60s_forced_close_extend_is_safe_noop_and_3600s_cap_enforced() {
     let (engine, clock, market) = engine_with_clock(1000.0, 0.2, 5000.0);
     market.set_bbo(999.5, 1000.5);
     let user_id = uuid::Uuid::new_v4();
 
     // 1. EXTEND on Flat position is a safe no-op without corrupting the round.
     let round = engine.start_round(user_id, "ETH-USDT", 10.0, 100, None);
+    assert_eq!(round.duration_seconds, 3600.0);
+    assert_eq!(round.remaining_seconds, 3600.0);
     let flat_ext = engine
         .execute_action(
             user_id,
@@ -1468,13 +1474,14 @@ fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces
     assert_eq!(flat_ext.position_stacks, 0);
     assert_eq!(flat_ext.fees_paid, 0.0);
     assert_eq!(flat_ext.trade_count, 0);
-    assert_eq!(flat_ext.remaining_seconds, 60.0);
+    assert_eq!(flat_ext.remaining_seconds, 3600.0);
     assert!(!flat_ext
         .events
         .iter()
         .any(|ev| ev.message.contains("EXTEND · HOLD TIMER RESET")));
 
-    // 2. Open 1x LONG ($10 @ 100x = $1000 notional, $0.15 entry fee), hold across five 60s renewals to 296.0s.
+    // 2. Open 1x LONG ($10 @ 100x = $1000 notional, $0.15 entry fee), hold 296.0s continuously
+    //    WITHOUT any EXTEND renewal -> never force-closed at 60s; legacy EXTEND is a safe no-op.
     let opened = engine
         .execute_action(
             user_id,
@@ -1495,38 +1502,36 @@ fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces
     assert_eq!(opened.fees_paid, 0.15);
     assert_eq!(opened.trade_count, 1);
     let features = compute_arena_features(&opened);
-    assert!(features.valid_actions.contains(&"EXTEND".to_string()));
+    assert!(!features.valid_actions.contains(&"EXTEND".to_string()));
 
-    // Advance 52s x 5 = 260s via EXTEND, then 36s more = 296.0s total cumulative hold.
-    for step in 1..=5 {
-        clock.advance(52.0);
-        let pre = engine.get_round(user_id, round.round_id).unwrap();
-        assert_eq!(pre.remaining_seconds, 8.0);
-        let extended = engine
-            .execute_action(
-                user_id,
-                round.round_id,
-                ArenaActionType::Extend,
-                ActionOptions {
-                    actor: Some("MESOMICRO-V2-ETH".to_string()),
-                    confidence: Some(0.90),
-                    reason: Some(format!("ARM5_EXTEND_60S #{step}")),
-                    ..ActionOptions::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(extended.status, ArenaRoundStatus::Running);
-        assert_eq!(extended.remaining_seconds, 60.0);
-        assert_eq!(extended.position_stacks, 1);
-        assert_eq!(extended.entry_price, Some(1000.5));
-        assert_eq!(extended.initial_margin, 10.0);
-        assert_eq!(extended.balance, opened.balance);
-        assert_eq!(extended.fees_paid, 0.15);
-        assert_eq!(extended.trade_count, 1);
-        assert!(extended.events[0].message.contains(
-            "[MESOMICRO-V2-ETH 90%] EXTEND · HOLD TIMER RESET 60.0s (1x · $0.00 FEE) · ARM5_EXTEND_60S"
-        ));
-    }
+    // Advance past 60s -> 260s without EXTEND -> still RUNNING!
+    clock.advance(260.0);
+    let mid = engine.get_round(user_id, round.round_id).unwrap();
+    assert_eq!(mid.status, ArenaRoundStatus::Running);
+    assert_eq!(mid.remaining_seconds, 3340.0);
+
+    // Calling legacy EXTEND while holding is a safe no-op (does not reset timer, add stacks, or charge fees).
+    let extended = engine
+        .execute_action(
+            user_id,
+            round.round_id,
+            ArenaActionType::Extend,
+            ActionOptions {
+                actor: Some("LEGACY-CLIENT".to_string()),
+                confidence: Some(0.90),
+                reason: Some("legacy-extend".to_string()),
+                ..ActionOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(extended.status, ArenaRoundStatus::Running);
+    assert_eq!(extended.remaining_seconds, 3340.0);
+    assert_eq!(extended.position_stacks, 1);
+    assert_eq!(extended.entry_price, Some(1000.5));
+    assert_eq!(extended.initial_margin, 10.0);
+    assert_eq!(extended.balance, opened.balance);
+    assert_eq!(extended.fees_paid, 0.15);
+    assert_eq!(extended.trade_count, 1);
 
     clock.advance(36.0);
     market.set_bbo(1003.5, 1004.5);
@@ -1544,13 +1549,14 @@ fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces
         )
         .unwrap();
     assert_eq!(closed.position_side, ArenaPositionSide::Flat);
+    assert_eq!(closed.remaining_seconds, 3600.0);
     let attrs = engine.get_recent_attributions(user_id, 5);
     assert_eq!(attrs.len(), 1);
     assert_eq!(attrs[0].hold_seconds, 296.0);
     assert_eq!(attrs[0].trade_count, 1);
     assert_eq!(attrs[0].end_reason, "AGENT_CLOSE");
 
-    // 3. Also verify COMBO cumulative hold_seconds & MAX_TOTAL_HOLD_SECONDS = 3600.0s physical TimeUp cap.
+    // 3. Verify MAX_TOTAL_HOLD_SECONDS = 3600.0s physical TimeUp safety cap without any EXTEND calls.
     let cap_round = engine.start_round(user_id, "SOL-USDT", 10.0, 100, None);
     market.set_bbo(199.9, 200.1);
     engine
@@ -1561,24 +1567,13 @@ fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces
             ActionOptions::default(),
         )
         .unwrap();
-    // 71 EXTENDs every 50s -> 3550.0s cumulative hold.
-    for _ in 0..71 {
-        clock.advance(50.0);
-        let snap = engine
-            .execute_action(
-                user_id,
-                cap_round.round_id,
-                ArenaActionType::Extend,
-                ActionOptions::default(),
-            )
-            .unwrap();
-        assert_eq!(snap.status, ArenaRoundStatus::Running);
-        assert_eq!(snap.position_stacks, 1);
-        assert_eq!(snap.fees_paid, 0.15);
-    }
-    // At 3595.0s, calling EXTEND cannot push remaining_seconds past the 3600.0s hard total cap (only 5.0s left).
-    clock.advance(45.0);
-    let near_cap = engine
+    clock.advance(3595.0);
+    let near_cap = engine.get_round(user_id, cap_round.round_id).unwrap();
+    assert_eq!(near_cap.status, ArenaRoundStatus::Running);
+    assert_eq!(near_cap.remaining_seconds, 5.0);
+
+    // Calling EXTEND near the 3600s cap is a no-op and cannot extend past 3600.0s.
+    let near_cap_ext = engine
         .execute_action(
             user_id,
             cap_round.round_id,
@@ -1586,8 +1581,8 @@ fn extend_resets_60s_timer_zero_fee_zero_add_tracks_cumulative_hold_and_enforces
             ActionOptions::default(),
         )
         .unwrap();
-    assert_eq!(near_cap.status, ArenaRoundStatus::Running);
-    assert_eq!(near_cap.remaining_seconds, 5.0);
+    assert_eq!(near_cap_ext.status, ArenaRoundStatus::Running);
+    assert_eq!(near_cap_ext.remaining_seconds, 5.0);
 
     // Reaching 3600.0s triggers clean TimeUp settlement with hold_seconds == 3600.0.
     clock.advance(5.0);

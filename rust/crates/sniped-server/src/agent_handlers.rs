@@ -848,7 +848,7 @@ fn mcp_tools() -> Value {
         },
         {
             "name": "arena_act",
-            "description": "Execute an immediate action: LONG, SHORT, CLOSE, EXTEND (zero-add zero-fee 60s hold timer reset), OVERDRIVE (real PYRAMID +50% BBO add), AEGIS (real TRIM 50% BBO close), FLIP (real 1.0x BBO reverse), LOCK (real trailing profit), NEXT_ROUND or HOLD.",
+            "description": "Execute an immediate action: LONG, SHORT, CLOSE, EXTEND (legacy backward-compatible no-op; 60s forced close removed, 3600s safety cap), OVERDRIVE (real PYRAMID +50% BBO add), AEGIS (real TRIM 50% BBO close), FLIP (real 1.0x BBO reverse), LOCK (real trailing profit), NEXT_ROUND or HOLD.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

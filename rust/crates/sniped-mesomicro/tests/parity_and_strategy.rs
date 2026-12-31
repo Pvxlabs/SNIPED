@@ -1070,7 +1070,7 @@ fn omd72_universe_dual_track_routing_and_group_a_max_concurrent_3() {
 }
 
 // ============================================================================
-// 3. Arm 5 Crypto Exits, 1x Zero-Fee EXTEND, and Post-Loss Same-Dir Cooldown
+// 3. Arm 5 Crypto Exits (No 60s EXTEND) and Post-Loss Same-Dir Cooldown
 // ============================================================================
 
 fn make_fresh_meso_pkt(sym: &str, now_ms: i64, z60: f32, z180: f32, atr15_bps: f64) -> MesoLivePacket {
@@ -1092,7 +1092,7 @@ fn make_fresh_meso_pkt(sym: &str, now_ms: i64, z60: f32, z180: f32, atr15_bps: f
 }
 
 #[test]
-fn arm5_crypto_exits_extend_and_post_loss_cooldown_contract() {
+fn arm5_crypto_exits_no_extend_and_post_loss_cooldown_contract() {
     let bundle = load_real_bundle();
     let meso_store = MesoStateStore::new();
     let coord = GroupAConcurrencyCoordinator::default();
@@ -1135,18 +1135,18 @@ fn arm5_crypto_exits_extend_and_post_loss_cooldown_contract() {
     };
 
     // 1. Open position at t=100.0 mono, small +10bp net (roe_pct = 11.5% - 1.5% close fee = +10.0bp)
-    let dec = strat.on_tick(&mk_tick("LONG", "RUNNING", 11.5, 55.0, None), 100.0, now_wall);
+    let dec = strat.on_tick(&mk_tick("LONG", "RUNNING", 11.5, 3595.0, None), 100.0, now_wall);
     assert!(dec.is_none());
 
-    // 2. Remaining drops into (1.5s, 10.0s] -> emits pure 1x zero-fee EXTEND
-    let dec_ext = strat
-        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 8.2, None), 152.0, now_wall + 52.0)
-        .expect("must emit EXTEND");
-    assert_eq!(dec_ext.action, "EXTEND");
-    assert!(dec_ext.reason.contains("ARM5_EXTEND_60S"));
-    // Immediate next tick within 5s debounce must NOT spam EXTEND
+    // 2. Across 52s and 65s hold (and even with low remaining_seconds), Arm 5 must NOT emit EXTEND or 60s expiry close.
     assert!(strat
-        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 7.9, None), 152.25, now_wall + 52.25)
+        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 3548.0, None), 152.0, now_wall + 52.0)
+        .is_none());
+    assert!(strat
+        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 8.2, None), 155.0, now_wall + 55.0)
+        .is_none());
+    assert!(strat
+        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 1.0, None), 165.0, now_wall + 65.0)
         .is_none());
 
     // 3. Stall Cut at >= 120s when MFE < +5bp and net_bp <= -6bp
@@ -1170,14 +1170,36 @@ fn arm5_crypto_exits_extend_and_post_loss_cooldown_contract() {
 
     // 4. +50bp Trailing Activation -> peaks at +60bp -> pulls back to +37bp (<= 60 - 22 = +38bp floor) -> ARM5_TRAIL_STOP
     assert!(strat
-        .on_tick(&mk_tick("LONG", "RUNNING", 61.5, 48.0, None), 165.0, now_wall + 65.0) // +60.0bp net -> trail_armed=true
+        .on_tick(&mk_tick("LONG", "RUNNING", 61.5, 3530.0, None), 170.0, now_wall + 70.0) // +60.0bp net -> trail_armed=true
         .is_none());
     assert!(strat.position_state.as_ref().unwrap().trail_armed);
     let dec_trail = strat
-        .on_tick(&mk_tick("LONG", "RUNNING", 39.0, 44.0, None), 169.0, now_wall + 69.0) // +37.5bp <= +38.0bp
+        .on_tick(&mk_tick("LONG", "RUNNING", 39.0, 3526.0, None), 174.0, now_wall + 74.0) // +37.5bp <= +38.0bp
         .expect("must trigger ARM5_TRAIL_STOP");
     assert_eq!(dec_trail.action, "CLOSE");
     assert!(dec_trail.reason.starts_with("ARM5_TRAIL_STOP"));
+
+    // 4b. 1800s Max Hold Horizon still triggers ARM5_MAX_HOLD_1800S cleanly without EXTEND
+    let mut strat_max_hold = MesoMicroV2Strategy::new(
+        "BTC-USDT",
+        bundle.clone(),
+        meso_store.clone(),
+        GroupAConcurrencyCoordinator::default(),
+        65,
+    )
+    .unwrap();
+    assert!(strat_max_hold
+        .on_tick(&mk_tick("LONG", "RUNNING", 11.5, 3595.0, None), 100.0, now_wall)
+        .is_none());
+    let dec_max = strat_max_hold
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", 11.5, 1795.0, None),
+            1905.0,
+            now_wall + 1805.0,
+        )
+        .expect("must trigger ARM5_MAX_HOLD_1800S at >=1800s");
+    assert_eq!(dec_max.action, "CLOSE");
+    assert!(dec_max.reason.starts_with("ARM5_MAX_HOLD_1800S"));
 
     // 5. Hard Fast Stop-Loss (-22bp) -> arms same-direction loss cooldown (>= 30s AND next 1m candle)
     let mut strat_sl = MesoMicroV2Strategy::new(
@@ -1310,8 +1332,8 @@ fn arm2_rwa_2c_liquidity_filter_min_hold_30s_2atr_sl_and_takeover() {
         bars: &liquid_bars,
     };
 
-    // At hold = 5s (< 30s min-hold), Q-Socket MUST NOT evaluate or close
-    let d_early = strat.on_tick(&mk_rwa_tick(-5.0, 55.0, None), 50.0, now_wall);
+    // At hold = 5s (< 30s min-hold), Q-Socket MUST NOT evaluate or close, and even low remaining must not emit EXTEND
+    let d_early = strat.on_tick(&mk_rwa_tick(-5.0, 3595.0, None), 50.0, now_wall);
     assert!(d_early.is_none());
     assert!(
         strat
@@ -1323,9 +1345,13 @@ fn arm2_rwa_2c_liquidity_filter_min_hold_30s_2atr_sl_and_takeover() {
         "Q-Socket must not fire before 30s min-hold"
     );
 
+    // At hold = 25s with remaining = 8.0s, Arm 2 must NOT emit EXTEND (60s renewal removed)
+    let d_no_ext = strat.on_tick(&mk_rwa_tick(2.0, 8.0, None), 70.0, now_wall + 20.0);
+    assert!(d_no_ext.is_none());
+
     // Physical 2*ATR15 (-30.0%) DOES fire immediately even before 30s!
     let d_2atr = strat
-        .on_tick(&mk_rwa_tick(-31.0, 50.0, None), 55.0, now_wall + 5.0)
+        .on_tick(&mk_rwa_tick(-31.0, 3570.0, None), 75.0, now_wall + 25.0)
         .expect("2*ATR15 hard stop must protect from t=0s");
     assert_eq!(d_2atr.action, "CLOSE");
     assert!(d_2atr.reason.starts_with("ARM2_PHYS_2ATR_SL"));
