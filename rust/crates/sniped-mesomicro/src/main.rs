@@ -52,7 +52,7 @@ impl Default for CliArgs {
             models_npz: PathBuf::from("shadow_v2_models_frozen.npz"),
             manifest_json: PathBuf::from("shadow_v2_bundle_manifest.json"),
             universe_json: None,
-            seed_1m_npz: PathBuf::from("meso_1m_seed_omd72_500.npz"),
+            seed_1m_npz: PathBuf::from("meso_1m_seed_omd72_10800.npz"),
             tail_dir: PathBuf::from("meso_1m_tail_omd72"),
             db_path: PathBuf::from("live_trades.sqlite"),
             heartbeat_path: PathBuf::from("heartbeat.json"),

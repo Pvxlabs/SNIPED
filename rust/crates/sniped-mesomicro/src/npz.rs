@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::read::DeflateDecoder;
@@ -677,4 +677,206 @@ pub fn encode_compressed_npz_1d(items: &[(&str, NpyWriteSlice<'_>)]) -> Result<V
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Low-Memory On-Demand Streaming `.npz` Reader (reads 1 array at a time from File)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct ZipEntryMeta {
+    method: u16,
+    expected_crc: u32,
+    comp_size: usize,
+    uncomp_size: usize,
+    local_off: u64,
+}
+
+/// Streaming `.npz` reader that parses only the compact ZIP central directory into memory
+/// (~45 KB for 648 entries) and inflates individual `.npy` arrays on demand from disk,
+/// avoiding a multi-tens-of-MB heap spike when warming up 72 symbols × 10,800 bars.
+pub struct NpzStreamReader {
+    file: File,
+    file_len: u64,
+    entries: HashMap<String, ZipEntryMeta>,
+}
+
+impl NpzStreamReader {
+    pub fn open(path: &Path) -> Result<Self, NpzError> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 22 {
+            return Err(NpzError::Zip("archive shorter than EOCD".to_string()));
+        }
+        let tail_len = file_len.min(22 + 65_535) as usize;
+        let tail_start = file_len - (tail_len as u64);
+        file.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact(&mut tail)?;
+
+        let mut eocd_rel = None;
+        for pos in (0..=tail_len - 22).rev() {
+            if &tail[pos..pos + 4] == b"PK\x05\x06" {
+                let comment_len = read_u16_le(&tail, pos + 20)? as usize;
+                if pos + 22 + comment_len == tail_len {
+                    eocd_rel = Some(pos);
+                    break;
+                }
+            }
+        }
+        let eocd = eocd_rel.ok_or_else(|| NpzError::Zip("EOCD signature not found".to_string()))?;
+        let total_entries = read_u16_le(&tail, eocd + 10)? as usize;
+        let cd_size = read_u32_le(&tail, eocd + 12)? as usize;
+        let cd_offset = u64::from(read_u32_le(&tail, eocd + 16)?);
+        if cd_offset.saturating_add(cd_size as u64) > file_len {
+            return Err(NpzError::Zip("central directory out of bounds".to_string()));
+        }
+        drop(tail);
+
+        file.seek(SeekFrom::Start(cd_offset))?;
+        let mut cd = vec![0u8; cd_size];
+        file.read_exact(&mut cd)?;
+
+        let mut entries = HashMap::with_capacity(total_entries);
+        let mut cursor = 0usize;
+        for _ in 0..total_entries {
+            if cursor + 46 > cd.len() || &cd[cursor..cursor + 4] != b"PK\x01\x02" {
+                return Err(NpzError::Zip(
+                    "invalid central directory header signature".to_string(),
+                ));
+            }
+            let method = read_u16_le(&cd, cursor + 10)?;
+            let expected_crc = read_u32_le(&cd, cursor + 16)?;
+            let comp_size = read_u32_le(&cd, cursor + 20)? as usize;
+            let uncomp_size = read_u32_le(&cd, cursor + 24)? as usize;
+            let name_len = read_u16_le(&cd, cursor + 28)? as usize;
+            let extra_len = read_u16_le(&cd, cursor + 30)? as usize;
+            let comment_len = read_u16_le(&cd, cursor + 32)? as usize;
+            let local_off = u64::from(read_u32_le(&cd, cursor + 42)?);
+
+            let name_bytes = cd
+                .get(cursor + 46..cursor + 46 + name_len)
+                .ok_or_else(|| NpzError::Zip("truncated entry name".to_string()))?;
+            let raw_name = String::from_utf8_lossy(name_bytes);
+            let key = raw_name
+                .strip_suffix(".npy")
+                .unwrap_or(raw_name.as_ref())
+                .to_string();
+            cursor += 46 + name_len + extra_len + comment_len;
+
+            entries.insert(
+                key,
+                ZipEntryMeta {
+                    method,
+                    expected_crc,
+                    comp_size,
+                    uncomp_size,
+                    local_off,
+                },
+            );
+        }
+
+        Ok(Self {
+            file,
+            file_len,
+            entries,
+        })
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn read_array(&mut self, key: &str) -> Result<NpyArray, NpzError> {
+        let meta = *self
+            .entries
+            .get(key)
+            .ok_or_else(|| NpzError::MissingArray(key.to_string()))?;
+        if meta.local_off + 30 > self.file_len {
+            return Err(NpzError::Zip(format!(
+                "local header out of bounds for '{key}'"
+            )));
+        }
+        self.file.seek(SeekFrom::Start(meta.local_off))?;
+        let mut lfh = [0u8; 30];
+        self.file.read_exact(&mut lfh)?;
+        if &lfh[0..4] != b"PK\x03\x04" {
+            return Err(NpzError::Zip(format!(
+                "invalid local file header for '{key}'"
+            )));
+        }
+        let lf_name_len = read_u16_le(&lfh, 26)? as u64;
+        let lf_extra_len = read_u16_le(&lfh, 28)? as u64;
+        let data_start = meta.local_off + 30 + lf_name_len + lf_extra_len;
+        if data_start.saturating_add(meta.comp_size as u64) > self.file_len {
+            return Err(NpzError::Zip(format!(
+                "truncated compressed payload for '{key}'"
+            )));
+        }
+        self.file.seek(SeekFrom::Start(data_start))?;
+        let mut comp = vec![0u8; meta.comp_size];
+        self.file.read_exact(&mut comp)?;
+
+        let raw = match meta.method {
+            0 => comp,
+            8 => {
+                let mut decoder = DeflateDecoder::new(comp.as_slice());
+                let mut decompressed = Vec::with_capacity(meta.uncomp_size);
+                decoder.read_to_end(&mut decompressed)?;
+                decompressed
+            }
+            other => {
+                return Err(NpzError::Zip(format!(
+                    "unsupported compression method {other} for '{key}'"
+                )));
+            }
+        };
+        if raw.len() != meta.uncomp_size {
+            return Err(NpzError::Zip(format!(
+                "uncompressed size mismatch for '{key}': {} != {}",
+                raw.len(),
+                meta.uncomp_size
+            )));
+        }
+        let crc = crc32fast::hash(&raw);
+        if crc != meta.expected_crc {
+            return Err(NpzError::Zip(format!(
+                "CRC32 mismatch for '{key}': {crc:#010x} != {:#010x}",
+                meta.expected_crc
+            )));
+        }
+        parse_npy(key, &raw)
+    }
+
+    pub fn read_f64_vec(&mut self, key: &str) -> Result<Vec<f64>, NpzError> {
+        match self.read_array(key)?.data {
+            NpyData::F64(v) => Ok(v),
+            other => Err(NpzError::TypeMismatch {
+                name: key.to_string(),
+                expected: "float64",
+                actual: match other {
+                    NpyData::F32(_) => "float32",
+                    NpyData::F64(_) => "float64",
+                    NpyData::I64(_) => "int64",
+                    NpyData::Str(_) => "unicode_str",
+                },
+            }),
+        }
+    }
+
+    pub fn read_i64_vec(&mut self, key: &str) -> Result<Vec<i64>, NpzError> {
+        match self.read_array(key)?.data {
+            NpyData::I64(v) => Ok(v),
+            other => Err(NpzError::TypeMismatch {
+                name: key.to_string(),
+                expected: "int64",
+                actual: match other {
+                    NpyData::F32(_) => "float32",
+                    NpyData::F64(_) => "float64",
+                    NpyData::I64(_) => "int64",
+                    NpyData::Str(_) => "unicode_str",
+                },
+            }),
+        }
+    }
 }

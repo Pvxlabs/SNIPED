@@ -1410,6 +1410,8 @@ async fn sqlite_wal_preserves_policy_v3_and_offline_72_symbol_meso_micro_benchma
         exit_features_json: "{}".to_string(),
         events_json: "{}".to_string(),
         created_at: "2026-12-23T04:28:15Z".to_string(),
+        exec_entry_price: Some(96_000.5),
+        exec_exit_price: Some(96_367.5),
     };
     db.insert_trade(&legacy_row).unwrap();
     assert_eq!(db.count_trades(), 1);

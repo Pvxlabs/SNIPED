@@ -28,6 +28,7 @@ use crate::models::ShadowBundle;
 use crate::strategy::{
     compute_meso_z_edge_scalar, DualTrackPositionState, GroupAConcurrencyCoordinator, LiveBar1s,
     MesoMicroV2Strategy, MesoStateStore, TickInput, BAR_BUFFER_CAP, MAX_MESO_STALENESS_MS,
+    MESO_HISTORY_BARS,
 };
 use crate::universe::{
     normalize_sniped_pair, partition_symbol_shards, ACTOR_PREFIX, CLIENT_POLICY_VERSION,
@@ -1086,6 +1087,9 @@ impl MesoMicroV2PlayerRuntime {
 
         let (_, cycles_completed, last_cycle_utc, last_cycle_ms, last_compute_only_ms) =
             self.meso_store.telemetry(now_ms);
+        let (meso_full_10800_n, meso_min_bars, meso_max_bars, meso_comp_bytes) =
+            self.meso_updater.loaded_bars_summary(&self.target_base_syms);
+        let meso_cache_mb = ((meso_comp_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
         let avg_infer_us = if infer_us_cnt > 0 {
             ((infer_us_sum / (infer_us_cnt as f64)) * 100.0).round() / 100.0
         } else {
@@ -1095,7 +1099,9 @@ impl MesoMicroV2PlayerRuntime {
         json!({
             "player": ACTOR_PREFIX,
             "policy_version": CLIENT_POLICY_VERSION,
+            "runtime_version": "4.1.0",
             "runtime_engine": RUNTIME_ENGINE_NAME,
+            "meso_history_bars": MESO_HISTORY_BARS,
             "torch_loaded": false,
             "pid": std::process::id(),
             "started_at_utc": self.started_utc,
@@ -1105,6 +1111,11 @@ impl MesoMicroV2PlayerRuntime {
             "health": {
                 "rss_mb": rss_mb,
                 "peak_rss_mb": peak_rss_mb,
+                "meso_cache_mb": meso_cache_mb,
+                "meso_history_bars": MESO_HISTORY_BARS,
+                "meso_loaded_10800_symbols": meso_full_10800_n,
+                "meso_min_loaded_bars": meso_min_bars,
+                "meso_max_loaded_bars": meso_max_bars,
                 "ws_connected": connected_n,
                 "ws_total": self.sessions.len(),
                 "bbo_live": bbo_live_n,
@@ -1225,7 +1236,7 @@ impl MesoMicroV2PlayerRuntime {
             if let Ok(snap) = self.write_heartbeat_atomic_async().await {
                 let h = &snap["health"];
                 tracing::info!(
-                    "[MESOMICRO-V2 HB] up={}s rss={}MB (peak={}MB) ws={}/{} bbo={}/{} meso={}/{} meso_compute={}ms micro72_sum={}us grpA={}/{} trades={}",
+                    "[MESOMICRO-V2 HB] up={}s rss={}MB (peak={}MB) ws={}/{} bbo={}/{} meso={}/{} bars10800={}/{} meso_compute={}ms micro72_sum={}us grpA={}/{} trades={}",
                     snap["uptime_sec"],
                     h["rss_mb"],
                     h["peak_rss_mb"],
@@ -1234,6 +1245,8 @@ impl MesoMicroV2PlayerRuntime {
                     h["bbo_live"],
                     h["ws_total"],
                     h["fresh_meso"],
+                    h["ws_total"],
+                    h["meso_loaded_10800_symbols"],
                     h["ws_total"],
                     h["meso_last_compute_only_ms"],
                     h["micro_72_sum_infer_us"],
@@ -1282,9 +1295,14 @@ impl MesoMicroV2PlayerRuntime {
             utc_now_iso(),
         );
         let (rss_mb, _) = read_proc_rss_mb_async().await;
+        let (full_10800_n, min_bars, max_bars, comp_bytes) =
+            self.meso_updater.loaded_bars_summary(&self.target_base_syms);
         tracing::info!(
-            "[MESOMICRO-V2 MESO] Initial warmup ready: {pkts_n}/{} symbols in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, latest={latest_bar}, RSS={rss_mb:.1}MB)",
-            self.target_base_syms.len()
+            "[MESOMICRO-V2 MESO] Initial warmup ready: {pkts_n}/{} symbols, 1m_history={full_10800_n}/{} @ {} bars (min={min_bars}, max={max_bars}, cache={:.2}MB) in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, latest={latest_bar}, RSS={rss_mb:.1}MB)",
+            self.target_base_syms.len(),
+            self.target_base_syms.len(),
+            MESO_HISTORY_BARS,
+            (comp_bytes as f64) / (1024.0 * 1024.0),
         );
         let _ = self.write_heartbeat_atomic_async().await;
 

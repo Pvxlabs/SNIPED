@@ -1,7 +1,9 @@
 //! WAL SQLite Live Trade Persistence (`live_trades.sqlite`) & Round Settlement Recorder.
 //!
-//! 100% schema-compatible with existing `policy_version=2/3` records while tagging new
-//! pure-Rust native settlements with `policy_version=4`.
+//! 100% backward-compatible with existing `policy_version=2/3/4` records via non-destructive
+//! `ALTER TABLE` column migration, while eliminating intra-round `LOCK` PnL/fee double-counting
+//! and persisting full-precision Real-BBO execution prices (`entry_bid`, `entry_ask`,
+//! `exit_bid`, `exit_ask`, `exec_entry_price`, `exec_exit_price`).
 
 use std::collections::HashSet;
 use std::fs;
@@ -75,12 +77,47 @@ CREATE TABLE IF NOT EXISTS trades (
     logits_json TEXT,
     exit_features_json TEXT,
     events_json TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    exec_entry_price REAL,
+    exec_exit_price REAL
 );
 CREATE INDEX IF NOT EXISTS idx_v2_trades_symbol_entry_ts ON trades(symbol, entry_ts);
 CREATE INDEX IF NOT EXISTS idx_v2_trades_track_entry_ts ON trades(track, entry_ts);
 CREATE INDEX IF NOT EXISTS idx_v2_trades_entry_ts ON trades(entry_ts);
 ";
+
+const BBO_MIGRATION_COLUMNS: [(&str, &str); 6] = [
+    ("entry_bid", "REAL"),
+    ("entry_ask", "REAL"),
+    ("exit_bid", "REAL"),
+    ("exit_ask", "REAL"),
+    ("exec_entry_price", "REAL"),
+    ("exec_exit_price", "REAL"),
+];
+
+fn migrate_trades_schema(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(trades)")
+        .map_err(|e| format!("PRAGMA table_info(trades) error: {e}"))?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("table_info query error: {e}"))?
+        .flatten()
+        .collect();
+    drop(stmt);
+
+    let mut added = Vec::new();
+    for (col, ty) in BBO_MIGRATION_COLUMNS {
+        if !existing.contains(col) {
+            let ddl = format!("ALTER TABLE trades ADD COLUMN {col} {ty};");
+            conn.execute_batch(&ddl)
+                .map_err(|e| format!("SQLite ALTER TABLE add {col} error: {e}"))?;
+            tracing::info!("[MESOMICRO-V2 DB] Migrated trades schema: added column {col} {ty}");
+            added.push(col.to_string());
+        }
+    }
+    Ok(added)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackTradeSummary {
@@ -144,6 +181,8 @@ pub struct TradeRowInsert {
     pub exit_features_json: String,
     pub events_json: String,
     pub created_at: String,
+    pub exec_entry_price: Option<f64>,
+    pub exec_exit_price: Option<f64>,
 }
 
 enum TradeWriteCmd {
@@ -196,7 +235,8 @@ fn insert_trade_row(conn: &Connection, r: &TradeRowInsert) -> Result<i64, String
             taker_fee_rate, mae_roe_pct, peak_roe_pct,
             z_meso_blend, z_edge_60m, z_edge_180m, p_liq50_1h_dir, p_tox_dir,
             atr15_bps, ridge_v_usdt, policy_version,
-            features_json, logits_json, exit_features_json, events_json, created_at
+            features_json, logits_json, exit_features_json, events_json, created_at,
+            exec_entry_price, exec_exit_price
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12,
@@ -208,7 +248,8 @@ fn insert_trade_row(conn: &Connection, r: &TradeRowInsert) -> Result<i64, String
             ?36, ?37, ?38,
             ?39, ?40, ?41, ?42, ?43,
             ?44, ?45, ?46,
-            ?47, ?48, ?49, ?50, ?51
+            ?47, ?48, ?49, ?50, ?51,
+            ?52, ?53
         )",
         params![
             r.source,
@@ -262,6 +303,8 @@ fn insert_trade_row(conn: &Connection, r: &TradeRowInsert) -> Result<i64, String
             r.exit_features_json,
             r.events_json,
             r.created_at,
+            r.exec_entry_price,
+            r.exec_exit_price,
         ],
     )
     .map_err(|e| format!("SQLite insert error: {e}"))?;
@@ -278,7 +321,7 @@ fn trade_writer_loop(conn: Connection, rx: Receiver<TradeWriteCmd>) {
                 } else {
                     match res {
                         Ok(row_id) => tracing::info!(
-                            "[{} DB] SETTLED id={row_id} track={} side={} reason={} net={:+.4}U ({:+.2}%) fee={:.4}U hold={:.1}s stacks={}",
+                            "[{} DB] SETTLED id={row_id} track={} side={} reason={} net={:+.4}U ({:+.2}%) fee={:.4}U hold={:.1}s stacks={} exec={:.6}->{:.6}",
                             row.actor,
                             row.track,
                             row.side,
@@ -288,6 +331,8 @@ fn trade_writer_loop(conn: Connection, rx: Receiver<TradeWriteCmd>) {
                             row.fee_usdt,
                             row.hold_seconds,
                             row.max_stacks.max(1),
+                            row.exec_entry_price.unwrap_or(row.entry_price),
+                            row.exec_exit_price.unwrap_or(row.exit_price),
                         ),
                         Err(err) => tracing::error!(
                             "[{} DB] insert error: {err}",
@@ -319,6 +364,7 @@ impl LiveTradeDB {
         .map_err(|e| format!("SQLite PRAGMA error: {e}"))?;
         conn.execute_batch(LIVE_TRADES_SCHEMA)
             .map_err(|e| format!("SQLite schema error: {e}"))?;
+        migrate_trades_schema(&conn)?;
 
         // Dedicated writer connection/thread: frame callbacks only enqueue in memory;
         // SQLite disk IO never runs on the Tokio worker threads.
@@ -414,6 +460,45 @@ impl LiveTradeDB {
             .max(0) as u64
     }
 
+    /// Recover already-persisted intra-round booked `(net_pnl_usdt, fee_usdt)` for an active
+    /// unsettled round across process hot-restarts (e.g., an open round that executed an
+    /// intra-round `LOCK` prior to restart).
+    pub fn booked_totals_for_round(
+        &self,
+        symbol: &str,
+        round_id: &str,
+        round_number: Option<i64>,
+    ) -> Option<(f64, f64)> {
+        let _ = self.flush();
+        let guard = self.inner.conn.lock();
+        let sym_up = symbol.to_ascii_uppercase();
+        if !round_id.is_empty() {
+            if let Ok((cnt, pnl, fee)) = guard.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(net_pnl_usdt), 0.0), COALESCE(SUM(fee_usdt), 0.0)
+                 FROM trades WHERE UPPER(symbol) = ?1 AND round_id = ?2",
+                params![sym_up, round_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+            ) {
+                if cnt > 0 {
+                    return Some((pnl, fee));
+                }
+            }
+        }
+        if let Some(rn) = round_number {
+            if let Ok((cnt, pnl, fee)) = guard.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(net_pnl_usdt), 0.0), COALESCE(SUM(fee_usdt), 0.0)
+                 FROM trades WHERE UPPER(symbol) = ?1 AND round_number = ?2",
+                params![sym_up, rn],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+            ) {
+                if cnt > 0 {
+                    return Some((pnl, fee));
+                }
+            }
+        }
+        None
+    }
+
     pub fn summary_by_track(&self) -> serde_json::Map<String, Value> {
         let _ = self.flush();
         let guard = self.inner.conn.lock();
@@ -423,9 +508,9 @@ impl LiveTradeDB {
             let mut wins = 0u64;
             let mut net_sum = 0.0f64;
             let mut fee_sum = 0.0f64;
-            if let Ok(mut stmt) =
-                guard.prepare("SELECT net_pnl_usdt, COALESCE(fee_usdt, 0.0) FROM trades WHERE track = ?1")
-            {
+            if let Ok(mut stmt) = guard.prepare(
+                "SELECT net_pnl_usdt, COALESCE(fee_usdt, 0.0) FROM trades WHERE track = ?1",
+            ) {
                 if let Ok(rows) = stmt.query_map(params![trk], |r| {
                     Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
                 }) {
@@ -457,7 +542,111 @@ impl LiveTradeDB {
 }
 
 // ---------------------------------------------------------------------------
-// Event Text Parsers (mirroring `_event_price`, `_event_fee`, `_event_locked`, `_classify_close_event`)
+// Exact Real-BBO Fill Price & Zero-Truncation ROE Helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve exact Real-BBO taker entry fill price (`ask` for LONG, `bid` for SHORT).
+pub fn resolve_exact_entry_bbo_price(
+    side: &str,
+    entry_bid: Option<f64>,
+    entry_ask: Option<f64>,
+    fallback_price: Option<f64>,
+) -> Option<f64> {
+    let primary = if side.eq_ignore_ascii_case("LONG") {
+        entry_ask.filter(|&p| p > 0.0)
+    } else if side.eq_ignore_ascii_case("SHORT") {
+        entry_bid.filter(|&p| p > 0.0)
+    } else {
+        None
+    };
+    primary
+        .or(match (entry_bid, entry_ask) {
+            (Some(b), Some(a)) if b > 0.0 && a >= b => Some(0.5 * (b + a)),
+            _ => None,
+        })
+        .or_else(|| fallback_price.filter(|&p| p > 0.0))
+}
+
+/// Resolve exact Real-BBO taker exit fill price (`bid` for LONG, `ask` for SHORT).
+/// Never parses 2-decimal `@ $XX.XX` toast strings.
+pub fn resolve_exact_exit_bbo_price(
+    side: &str,
+    exit_bid: Option<f64>,
+    exit_ask: Option<f64>,
+    fallback_mark_price: Option<f64>,
+    fallback_entry_price: f64,
+) -> f64 {
+    let primary = if side.eq_ignore_ascii_case("LONG") {
+        exit_bid.filter(|&p| p > 0.0)
+    } else if side.eq_ignore_ascii_case("SHORT") {
+        exit_ask.filter(|&p| p > 0.0)
+    } else {
+        None
+    };
+    primary
+        .or(match (exit_bid, exit_ask) {
+            (Some(b), Some(a)) if b > 0.0 && a >= b => Some(0.5 * (b + a)),
+            _ => None,
+        })
+        .or_else(|| fallback_mark_price.filter(|&p| p > 0.0))
+        .unwrap_or(fallback_entry_price)
+}
+
+/// Compute exact Real-BBO fill PnL and ROE (`(gross_pnl, fee_usdt, net_pnl, gross_roe_pct, net_roe_pct)`),
+/// eliminating 2-decimal / 4-decimal rounding distortion on sub-$2 symbols (`XRP`, `DOGE`, `ONDO`, etc.).
+pub fn compute_exact_bbo_fill_metrics(
+    side: &str,
+    exec_entry_price: f64,
+    exec_exit_price: f64,
+    open_notional_usdt: f64,
+    initial_margin_usdt: f64,
+    taker_fee_rate: f64,
+) -> (f64, f64, f64, f64, f64) {
+    if exec_entry_price <= 0.0 || exec_exit_price <= 0.0 || open_notional_usdt <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let dir = if side.eq_ignore_ascii_case("LONG") {
+        1.0
+    } else {
+        -1.0
+    };
+    let fee_rate = taker_fee_rate.max(0.0);
+    let gross_pnl =
+        open_notional_usdt * dir * ((exec_exit_price - exec_entry_price) / exec_entry_price);
+    let open_fee = open_notional_usdt * fee_rate;
+    let exit_notional = open_notional_usdt * (exec_exit_price / exec_entry_price);
+    let close_fee = exit_notional * fee_rate;
+    let fee_usdt = open_fee + close_fee;
+    let net_pnl = gross_pnl - fee_usdt;
+    let gross_roe_pct = if initial_margin_usdt > 0.0 {
+        (gross_pnl / initial_margin_usdt) * 100.0
+    } else {
+        0.0
+    };
+    let net_roe_pct = if initial_margin_usdt > 0.0 {
+        (net_pnl / initial_margin_usdt) * 100.0
+    } else {
+        0.0
+    };
+    (gross_pnl, fee_usdt, net_pnl, gross_roe_pct, net_roe_pct)
+}
+
+fn same_round_key(
+    a_id: &str,
+    a_num: Option<i64>,
+    b_id: &str,
+    b_num: Option<i64>,
+) -> bool {
+    if !a_id.is_empty() && !b_id.is_empty() {
+        a_id == b_id && (a_num == b_num || a_num.is_none() || b_num.is_none())
+    } else {
+        a_num.is_some() && a_num == b_num
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event Text Parsers (`_event_fee`, `_event_locked`, `_classify_close_event`)
+// Note: `parse_event_price` is retired from trade execution price recording.
 // ---------------------------------------------------------------------------
 
 fn parse_money_token(s: &str) -> Option<f64> {
@@ -478,6 +667,7 @@ fn parse_money_token(s: &str) -> Option<f64> {
     }
 }
 
+#[deprecated(note = "2-decimal @ $XX.XX toast parsing distorts low-price assets; use exact BBO resolve_exact_exit_bbo_price instead")]
 pub fn parse_event_price(message: &str) -> Option<f64> {
     let idx = message.find('@')?;
     let after_at = message[idx + 1..].trim_start();
@@ -497,6 +687,8 @@ pub fn parse_event_locked(message: &str) -> Option<f64> {
     let after_locked = message[idx + 6..].trim_start();
     let (sign, rest) = if let Some(r) = after_locked.strip_prefix("+$") {
         (1.0, r)
+    } else if let Some(r) = after_locked.strip_prefix("$-") {
+        (-1.0, r)
     } else {
         let r = after_locked.strip_prefix("-$")?;
         (-1.0, r)
@@ -560,6 +752,7 @@ struct TrackedPosition {
     entry_ts: f64,
     entry_ts_iso: String,
     entry_price: f64,
+    exec_entry_price: f64,
     entry_bid: Option<f64>,
     entry_ask: Option<f64>,
     entry_spread_bps: Option<f64>,
@@ -571,6 +764,8 @@ struct TrackedPosition {
     stacks: i64,
     max_stacks: i64,
     fees_paid: f64,
+    booked_pnl_at_entry: f64,
+    booked_fees_at_entry: f64,
     trail_armed: i64,
     entry_diag: EntryGateDiag,
     entry_snapshot: Value,
@@ -586,7 +781,16 @@ pub struct LiveTradeRecorderV2 {
     symbol: String,
     db: LiveTradeDB,
     position: Option<TrackedPosition>,
+    /// Raw `stats.cumulative_pnl` last reported by Arena (only updates on round finalization).
+    server_cum_pnl: Option<f64>,
+    /// Effective cumulative PnL anchor (`server_cum_pnl + round_booked_pnl`), advancing immediately
+    /// on intra-round `LOCK` / `REVERSE` closures so subsequent fills in the same round are never double-counted.
     last_cum_pnl: Option<f64>,
+    active_round_id: String,
+    active_round_number: Option<i64>,
+    round_booked_pnl: f64,
+    round_booked_fees: f64,
+    round_initialized: bool,
 }
 
 impl LiveTradeRecorderV2 {
@@ -595,24 +799,38 @@ impl LiveTradeRecorderV2 {
             symbol: symbol.to_string(),
             db,
             position: None,
+            server_cum_pnl: None,
             last_cum_pnl: None,
+            active_round_id: String::new(),
+            active_round_number: None,
+            round_booked_pnl: 0.0,
+            round_booked_fees: 0.0,
+            round_initialized: false,
         }
     }
 
+    pub fn last_cum_pnl_anchor(&self) -> Option<f64> {
+        self.last_cum_pnl
+    }
+
+    pub fn round_booked_pnl(&self) -> f64 {
+        self.round_booked_pnl
+    }
+
     fn current_bbo(bars: &[LiveBar1s]) -> (Option<f64>, Option<f64>, Option<f64>) {
+        for bar in bars.iter().rev().take(5) {
+            if let (Some(b), Some(a)) = (bar.bid, bar.ask) {
+                if b > 0.0 && a >= b {
+                    let mid = 0.5 * (b + a);
+                    let spread = (mid > 0.0).then_some((a - b) / mid * 1e4);
+                    return (Some(b), Some(a), spread);
+                }
+            }
+        }
         let Some(last) = bars.last() else {
             return (None, None, None);
         };
-        let bid = last.bid;
-        let ask = last.ask;
-        let spread = match (bid, ask) {
-            (Some(b), Some(a)) if b > 0.0 && a >= b => {
-                let mid = 0.5 * (b + a);
-                (mid > 0.0).then_some((a - b) / mid * 1e4)
-            }
-            _ => None,
-        };
-        (bid, ask, spread)
+        (last.bid, last.ask, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,30 +878,58 @@ impl LiveTradeRecorderV2 {
             .get("position_stacks")
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let trade_count = rnd
+            .get("trade_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let events: &[Value] = rnd
             .get("events")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let cum_now = rnd.pointer("/stats/cumulative_pnl").and_then(Value::as_f64);
-        let mut cum_delta = None;
-        if let (Some(prev), Some(cur)) = (self.last_cum_pnl, cum_now) {
-            let diff = cur - prev;
-            if diff.abs() > 1e-9 {
-                cum_delta = Some(diff);
+
+        if !self.round_initialized {
+            self.round_initialized = true;
+            self.active_round_id = round_id.clone();
+            self.active_round_number = round_number;
+            if status == "RUNNING" && trade_count > 0 {
+                if let Some((db_pnl, db_fees)) =
+                    self.db.booked_totals_for_round(&symbol, &round_id, round_number)
+                {
+                    self.round_booked_pnl = db_pnl;
+                    self.round_booked_fees = db_fees;
+                } else if side == "FLAT" {
+                    self.round_booked_pnl =
+                        rnd.get("net_pnl").and_then(Value::as_f64).unwrap_or(0.0);
+                    self.round_booked_fees =
+                        rnd.get("fees_paid").and_then(Value::as_f64).unwrap_or(0.0);
+                }
             }
-        } else if self.last_cum_pnl.is_none() {
-            self.last_cum_pnl = cum_now;
+            self.server_cum_pnl = cum_now;
+            self.last_cum_pnl = cum_now.map(|c| c + self.round_booked_pnl);
+        } else if self.server_cum_pnl.is_none() && cum_now.is_some() {
+            self.server_cum_pnl = cum_now;
+            self.last_cum_pnl = cum_now.map(|c| c + self.round_booked_pnl);
         }
 
+        let prev_server_cum = self.server_cum_pnl;
+        let prev_anchor_cum = self.last_cum_pnl;
+
         if let Some(pos) = self.position.take() {
-            let same_open_round = round_id == pos.round_id
-                && round_number == pos.round_number
-                && side == pos.side
-                && status == "RUNNING";
+            let is_same_round =
+                same_round_key(&round_id, round_number, &pos.round_id, pos.round_number);
+            let same_open_round = is_same_round && side == pos.side && status == "RUNNING";
             if same_open_round {
+                // Position remains open in this round; absorb any cross-symbol cumulative_pnl updates
+                // while preserving our intra-round `round_booked_pnl` offset.
+                if let Some(cur) = cum_now {
+                    self.server_cum_pnl = Some(cur);
+                    self.last_cum_pnl = Some(cur + self.round_booked_pnl);
+                }
                 self.position = Some(pos);
             } else {
+                let is_intra_round_close = is_same_round && status == "RUNNING";
                 let close_events: Vec<Value> = events
                     .iter()
                     .filter(|ev| {
@@ -695,52 +941,100 @@ impl LiveTradeRecorderV2 {
                 self.finalize_position(
                     pos,
                     rnd,
+                    &round_id,
+                    round_number,
+                    &side,
+                    &status,
+                    is_intra_round_close,
                     events,
                     &close_events,
-                    cum_delta,
+                    cum_now,
+                    prev_server_cum,
+                    prev_anchor_cum,
                     now_wall,
                     now_mono,
                     bars,
                     strategy,
                 );
             }
+        } else {
+            let is_same_active = same_round_key(
+                &round_id,
+                round_number,
+                &self.active_round_id,
+                self.active_round_number,
+            );
+            if !is_same_active || status != "RUNNING" {
+                self.round_booked_pnl = 0.0;
+                self.round_booked_fees = 0.0;
+                self.active_round_id = round_id.clone();
+                self.active_round_number = round_number;
+            }
+            if let Some(cur) = cum_now {
+                self.server_cum_pnl = Some(cur);
+                self.last_cum_pnl = Some(cur + self.round_booked_pnl);
+            }
         }
 
         if self.position.is_none() && status == "RUNNING" && (side == "LONG" || side == "SHORT") {
+            if !same_round_key(
+                &round_id,
+                round_number,
+                &self.active_round_id,
+                self.active_round_number,
+            ) {
+                self.round_booked_pnl = 0.0;
+                self.round_booked_fees = 0.0;
+                self.active_round_id = round_id.clone();
+                self.active_round_number = round_number;
+                if let Some(cur) = cum_now {
+                    self.server_cum_pnl = Some(cur);
+                    self.last_cum_pnl = Some(cur);
+                }
+            }
+
             let (bid, ask, spread) = Self::current_bbo(bars);
             let seen_event_ids: HashSet<String> = events
                 .iter()
                 .filter_map(|ev| ev.get("id").and_then(Value::as_str).map(ToString::to_string))
                 .collect();
             let entry_ts = extract_entry_event_epoch(events).unwrap_or(now_wall);
-            let entry_price = rnd
+            let wire_entry_fallback = rnd
                 .get("entry_price")
                 .and_then(Value::as_f64)
-                .or_else(|| rnd.get("mark_price").and_then(Value::as_f64))
-                .unwrap_or(0.0);
+                .filter(|&p| p > 0.0)
+                .or_else(|| bars.last().map(|b| b.close).filter(|&p| p > 0.0))
+                .or_else(|| rnd.get("mark_price").and_then(Value::as_f64).filter(|&p| p > 0.0));
+            let exec_entry_price =
+                resolve_exact_entry_bbo_price(&side, bid, ask, wire_entry_fallback).unwrap_or(0.0);
             let (default_grp, default_bp) = resolve_fee_group_and_bp(&symbol);
             let taker_fee_rate = rnd
                 .get("taker_fee_rate")
                 .and_then(Value::as_f64)
                 .unwrap_or(default_bp * 1e-4);
             let st_pos = strategy.position_state.as_ref();
-            let entry_diag = st_pos
-                .map(|s| s.entry_diag.clone())
-                .unwrap_or_default();
+            let entry_diag = st_pos.map(|s| s.entry_diag.clone()).unwrap_or_default();
             let trail_armed = i64::from(st_pos.is_some_and(|s| s.trail_armed));
             let pv = i64::from(
                 CLIENT_POLICY_VERSION
                     .max(strategy.policy_version)
                     .max(policy_version_wire),
             );
+            let fees_paid_init = rnd
+                .get("fees_paid")
+                .and_then(Value::as_f64)
+                .unwrap_or(self.round_booked_fees)
+                .max(self.round_booked_fees);
 
             tracing::info!(
-                "[{} DB] OPEN round={} #{:?} track={} side={} entry={entry_price:.6}",
+                "[{} DB] OPEN round={} #{:?} track={} side={} exec_entry={exec_entry_price:.6} (bid={:?} ask={:?})",
                 strategy.actor_name,
                 &round_id[..round_id.len().min(8)],
                 round_number,
                 strategy.track.as_str(),
-                side
+                side,
+                bid,
+                ask,
             );
 
             self.position = Some(TrackedPosition {
@@ -750,7 +1044,8 @@ impl LiveTradeRecorderV2 {
                 side,
                 entry_ts,
                 entry_ts_iso: epoch_to_iso(entry_ts),
-                entry_price,
+                entry_price: exec_entry_price,
+                exec_entry_price,
                 entry_bid: bid,
                 entry_ask: ask,
                 entry_spread_bps: spread,
@@ -775,7 +1070,9 @@ impl LiveTradeRecorderV2 {
                 taker_fee_rate,
                 stacks: stacks.max(1),
                 max_stacks: stacks.max(1),
-                fees_paid: rnd.get("fees_paid").and_then(Value::as_f64).unwrap_or(0.0),
+                fees_paid: fees_paid_init,
+                booked_pnl_at_entry: self.round_booked_pnl,
+                booked_fees_at_entry: self.round_booked_fees,
                 trail_armed,
                 entry_diag,
                 entry_snapshot: strategy.feature_snapshot_json(),
@@ -813,8 +1110,31 @@ impl LiveTradeRecorderV2 {
                     pos.seen_event_ids.insert(id.to_string());
                 }
             }
-            if let Some(ep) = rnd.get("entry_price").and_then(Value::as_f64) {
-                pos.entry_price = ep;
+            // Only update exact BBO VWAP entry price when an actual stack/combo add occurred;
+            // never clobber unrounded BBO `exec_entry_price` with 4-decimal `rnd.entry_price`.
+            if stacks > pos.stacks {
+                let (cur_bid, cur_ask, _) = Self::current_bbo(bars);
+                let add_fill = resolve_exact_entry_bbo_price(
+                    &pos.side,
+                    cur_bid,
+                    cur_ask,
+                    rnd.get("entry_price").and_then(Value::as_f64),
+                );
+                if let Some(fill) = add_fill.filter(|&p| p > 0.0) {
+                    if pos.exec_entry_price > 0.0 {
+                        let old_w = pos.stacks.max(1) as f64;
+                        let add_w = (stacks - pos.stacks.max(1)).max(1) as f64;
+                        let total_qty = (old_w / pos.exec_entry_price) + (add_w / fill);
+                        if total_qty > 0.0 {
+                            let new_vwap = (old_w + add_w) / total_qty;
+                            pos.exec_entry_price = new_vwap;
+                            pos.entry_price = new_vwap;
+                        }
+                    } else {
+                        pos.exec_entry_price = fill;
+                        pos.entry_price = fill;
+                    }
+                }
             }
             if let Some(im) = rnd.get("initial_margin").and_then(Value::as_f64) {
                 pos.initial_margin = im;
@@ -825,10 +1145,6 @@ impl LiveTradeRecorderV2 {
             pos.stacks = pos.stacks.max(stacks);
             pos.max_stacks = pos.max_stacks.max(stacks);
         }
-
-        if let Some(cur) = cum_now {
-            self.last_cum_pnl = Some(cur);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -836,19 +1152,21 @@ impl LiveTradeRecorderV2 {
         &mut self,
         pos: TrackedPosition,
         rnd: &Value,
+        cur_round_id: &str,
+        cur_round_number: Option<i64>,
+        cur_side: &str,
+        status: &str,
+        is_intra_round_close: bool,
         all_events: &[Value],
         close_events: &[Value],
-        cum_delta: Option<f64>,
+        cum_now: Option<f64>,
+        prev_server_cum: Option<f64>,
+        prev_anchor_cum: Option<f64>,
         now_wall: f64,
         now_mono: f64,
         bars: &[LiveBar1s],
         strategy: &mut MesoMicroV2Strategy,
     ) {
-        let status = rnd
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("RUNNING")
-            .to_ascii_uppercase();
         let initial_margin = if pos.initial_margin > 0.0 {
             pos.initial_margin
         } else {
@@ -856,11 +1174,25 @@ impl LiveTradeRecorderV2 {
                 .and_then(Value::as_f64)
                 .unwrap_or(10.0)
         };
-        let entry_price = pos.entry_price;
-        let entry_fee_total = pos.fees_paid;
+
+        let (exit_bid, exit_ask, exit_spread) = Self::current_bbo(bars);
+        let fallback_mark = bars
+            .last()
+            .map(|b| b.close)
+            .filter(|&p| p > 0.0)
+            .or_else(|| rnd.get("mark_price").and_then(Value::as_f64).filter(|&p| p > 0.0));
+        let exec_entry_price = pos.exec_entry_price;
+        let exec_exit_price = resolve_exact_exit_bbo_price(
+            &pos.side,
+            exit_bid,
+            exit_ask,
+            fallback_mark,
+            exec_entry_price,
+        );
+        let entry_price = exec_entry_price;
+        let exit_price = exec_exit_price;
 
         let mut close_reason: Option<String> = None;
-        let mut exit_price: Option<f64> = None;
         let mut close_fee = 0.0f64;
         let mut locked_net: Option<f64> = None;
 
@@ -868,7 +1200,6 @@ impl LiveTradeRecorderV2 {
             let msg_txt = ev.get("message").and_then(Value::as_str).unwrap_or("");
             if let Some(reason) = classify_close_event(msg_txt) {
                 close_reason = Some(reason.to_string());
-                exit_price = parse_event_price(msg_txt).or(exit_price);
                 if let Some(cf) = parse_event_fee(msg_txt) {
                     close_fee = cf;
                 }
@@ -884,7 +1215,7 @@ impl LiveTradeRecorderV2 {
                 .to_ascii_uppercase();
             if status == "WIN" || status == "LOSS" {
                 if end_reason.is_empty() {
-                    status.clone()
+                    status.to_string()
                 } else {
                     end_reason
                 }
@@ -893,27 +1224,138 @@ impl LiveTradeRecorderV2 {
             }
         });
 
-        let exit_price = exit_price
-            .filter(|&p| p > 0.0)
-            .or_else(|| rnd.get("mark_price").and_then(Value::as_f64))
-            .unwrap_or(entry_price);
+        let trade_margin_basis = (initial_margin + pos.booked_pnl_at_entry).max(0.01);
+        let open_notional = trade_margin_basis * (pos.base_leverage.max(1) as f64);
+        let (_bbo_gross_pnl, bbo_fee_usdt, bbo_net_pnl, _bbo_gross_roe, _bbo_net_roe) =
+            compute_exact_bbo_fill_metrics(
+                &pos.side,
+                exec_entry_price,
+                exec_exit_price,
+                open_notional,
+                initial_margin,
+                pos.taker_fee_rate,
+            );
+        let has_exact_bbo = (pos.entry_bid.is_some() || pos.entry_ask.is_some())
+            && (exit_bid.is_some() || exit_ask.is_some())
+            && exec_entry_price > 0.0
+            && exec_exit_price > 0.0;
 
-        let mut net_pnl = cum_delta.filter(|d| d.abs() > 1e-9);
-        if net_pnl.is_none() && (status == "WIN" || status == "LOSS") {
-            net_pnl = rnd.get("net_pnl").and_then(Value::as_f64);
-        }
-        if net_pnl.is_none() {
-            if let Some(locked) = locked_net {
-                net_pnl = Some(locked - entry_fee_total);
-            }
-        }
-        let net_pnl = net_pnl.unwrap_or(0.0);
-
-        let fees_paid_snapshot = rnd.get("fees_paid").and_then(Value::as_f64).unwrap_or(0.0);
-        let fee_usdt = if (status == "WIN" || status == "LOSS") && fees_paid_snapshot > 0.0 {
-            fees_paid_snapshot
+        let entry_open_fee = (pos.fees_paid - pos.booked_fees_at_entry).max(0.0);
+        let eff_entry_open_fee = if entry_open_fee > 1e-9 {
+            entry_open_fee
         } else {
-            entry_fee_total + close_fee
+            open_notional * pos.taker_fee_rate.max(0.0)
+        };
+        let fees_paid_snapshot = rnd.get("fees_paid").and_then(Value::as_f64).unwrap_or(0.0);
+
+        let (net_pnl, fee_usdt) = if is_intra_round_close {
+            // Round is still RUNNING after an intra-round close (`LOCK` -> FLAT, or `FLIP`/`REVERSE`).
+            // `stats.cumulative_pnl` has NOT booked this round yet (any change in `cum_now` is from other symbols).
+            if let Some(cur_cum) = cum_now {
+                self.server_cum_pnl = Some(cur_cum);
+            }
+            if cur_side == "FLAT" && rnd.get("net_pnl").and_then(Value::as_f64).is_some() {
+                let resolved_net =
+                    rnd.get("net_pnl").and_then(Value::as_f64).unwrap() - pos.booked_pnl_at_entry;
+                let resolved_fee = if fees_paid_snapshot > pos.booked_fees_at_entry + 1e-9 {
+                    fees_paid_snapshot - pos.booked_fees_at_entry
+                } else if close_fee > 1e-9 {
+                    eff_entry_open_fee + close_fee
+                } else {
+                    bbo_fee_usdt
+                };
+                self.active_round_id = pos.round_id.clone();
+                self.active_round_number = pos.round_number;
+                self.round_booked_pnl = pos.booked_pnl_at_entry + resolved_net;
+                self.round_booked_fees = pos.booked_fees_at_entry + resolved_fee;
+                self.last_cum_pnl = self.server_cum_pnl.map(|c| c + self.round_booked_pnl);
+                (resolved_net, resolved_fee)
+            } else if let Some(locked) = locked_net {
+                let resolved_net = locked - eff_entry_open_fee;
+                let resolved_fee = if close_fee > 1e-9 {
+                    eff_entry_open_fee + close_fee
+                } else {
+                    bbo_fee_usdt
+                };
+                self.active_round_id = pos.round_id.clone();
+                self.active_round_number = pos.round_number;
+                self.round_booked_pnl = pos.booked_pnl_at_entry + resolved_net;
+                self.round_booked_fees = pos.booked_fees_at_entry + resolved_fee;
+                self.last_cum_pnl = self.server_cum_pnl.map(|c| c + self.round_booked_pnl);
+                (resolved_net, resolved_fee)
+            } else {
+                let resolved_net = bbo_net_pnl;
+                let resolved_fee = bbo_fee_usdt;
+                self.active_round_id = pos.round_id.clone();
+                self.active_round_number = pos.round_number;
+                self.round_booked_pnl = pos.booked_pnl_at_entry + resolved_net;
+                self.round_booked_fees = pos.booked_fees_at_entry + resolved_fee;
+                self.last_cum_pnl = self.server_cum_pnl.map(|c| c + self.round_booked_pnl);
+                (resolved_net, resolved_fee)
+            }
+        } else {
+            // Round SETTLED (either `status == WIN|LOSS` on same round, or `CLOSE` immediately bumped `round_number + 1`).
+            let same_settled_round = same_round_key(
+                cur_round_id,
+                cur_round_number,
+                &pos.round_id,
+                pos.round_number,
+            ) && (status == "WIN" || status == "LOSS");
+
+            let (resolved_net, resolved_fee) = if same_settled_round
+                && rnd.get("net_pnl").and_then(Value::as_f64).is_some()
+            {
+                let rn =
+                    rnd.get("net_pnl").and_then(Value::as_f64).unwrap() - pos.booked_pnl_at_entry;
+                let rf = if fees_paid_snapshot > pos.booked_fees_at_entry + 1e-9 {
+                    fees_paid_snapshot - pos.booked_fees_at_entry
+                } else if close_fee > 1e-9 {
+                    eff_entry_open_fee + close_fee
+                } else {
+                    bbo_fee_usdt
+                };
+                (rn, rf)
+            } else if let (Some(prev_anchor), Some(cur_cum)) = (prev_anchor_cum, cum_now) {
+                let server_moved =
+                    prev_server_cum.is_some_and(|ps| (cur_cum - ps).abs() > 1e-9);
+                if server_moved
+                    || pos.booked_pnl_at_entry.abs() > 1e-9
+                    || !has_exact_bbo
+                    || bbo_net_pnl.abs() <= 0.02
+                {
+                    let rf = if entry_open_fee + close_fee > 1e-9 {
+                        eff_entry_open_fee + close_fee
+                    } else {
+                        bbo_fee_usdt
+                    };
+                    (cur_cum - prev_anchor, rf)
+                } else {
+                    (bbo_net_pnl, bbo_fee_usdt)
+                }
+            } else if has_exact_bbo {
+                (bbo_net_pnl, bbo_fee_usdt)
+            } else if let Some(locked) = locked_net {
+                let rf = if close_fee > 1e-9 {
+                    eff_entry_open_fee + close_fee
+                } else {
+                    bbo_fee_usdt
+                };
+                (locked - eff_entry_open_fee, rf)
+            } else {
+                (0.0, 0.0)
+            };
+
+            // Round is finalized: clear intra-round booked accumulators and sync `last_cum_pnl` to `cum_now`.
+            self.round_booked_pnl = 0.0;
+            self.round_booked_fees = 0.0;
+            self.active_round_id = cur_round_id.to_string();
+            self.active_round_number = cur_round_number;
+            if let Some(cur_cum) = cum_now {
+                self.server_cum_pnl = Some(cur_cum);
+                self.last_cum_pnl = Some(cur_cum);
+            }
+
+            (resolved_net, resolved_fee)
         };
 
         let gross_pnl = net_pnl + fee_usdt;
@@ -927,7 +1369,7 @@ impl LiveTradeRecorderV2 {
         } else {
             0.0
         };
-        let notional = (initial_margin * (pos.base_leverage.max(1) as f64)).max(1e-9);
+        let notional = open_notional.max(1e-9);
         let fee_bps = fee_usdt / notional * 1e4;
         let hold_seconds = (now_wall - pos.entry_ts).max(0.0);
 
@@ -936,7 +1378,6 @@ impl LiveTradeRecorderV2 {
         let exit_reason = strategy_tag
             .clone()
             .unwrap_or_else(|| close_reason.clone());
-        let (exit_bid, exit_ask, exit_spread) = Self::current_bbo(bars);
 
         let close_ev_slice: Vec<&Value> = close_events.iter().take(8).collect();
         let round_ev_slice: Vec<Value> = all_events
@@ -1017,6 +1458,8 @@ impl LiveTradeRecorderV2 {
                 .unwrap_or_else(|_| "{}".to_string()),
             events_json,
             created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
+            exec_entry_price: (exec_entry_price > 0.0).then_some(exec_entry_price),
+            exec_exit_price: (exec_exit_price > 0.0).then_some(exec_exit_price),
         };
 
         if let Err(err) = self.db.enqueue_trade(&row) {
@@ -1031,6 +1474,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn sample_row(prefix: &str, i: usize) -> TradeRowInsert {
+        let ep = 140.0 + i as f64 * 0.01;
+        let xp = 140.5 + i as f64 * 0.01;
         TradeRowInsert {
             source: "sniped_arena_mesomicro_v2".to_string(),
             actor: format!("MESOMICRO-V2-{prefix}"),
@@ -1044,8 +1489,8 @@ mod tests {
             entry_ts_iso: "2026-12-30T05:00:00Z".to_string(),
             exit_ts: 1_898_571_660.0 + i as f64,
             exit_ts_iso: "2026-12-30T05:01:00Z".to_string(),
-            entry_price: 140.0 + i as f64 * 0.01,
-            exit_price: 140.5 + i as f64 * 0.01,
+            entry_price: ep,
+            exit_price: xp,
             entry_bid: Some(139.99),
             entry_ask: Some(140.01),
             exit_bid: Some(140.49),
@@ -1083,12 +1528,15 @@ mod tests {
             exit_features_json: "{}".to_string(),
             events_json: "{}".to_string(),
             created_at: "2026-12-30T05:01:00Z".to_string(),
+            exec_entry_price: Some(ep),
+            exec_exit_price: Some(xp),
         }
     }
 
     #[test]
     fn enqueue_is_nonblocking_and_flushes_in_order() {
-        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("live_trades.sqlite");
         let db = LiveTradeDB::open(&path).expect("open db");
 
@@ -1116,7 +1564,8 @@ mod tests {
 
     #[test]
     fn concurrent_writers_are_serialized_through_writer_thread() {
-        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("live_trades.sqlite");
         let db = Arc::new(LiveTradeDB::open(&path).expect("open db"));
 
@@ -1138,7 +1587,7 @@ mod tests {
         assert!(sync_id > 0);
         assert_eq!(db.count_trades(), 101);
 
-        // Schema column count/names must remain identical to the v2/v3/v4 contract.
+        // Schema preserves legacy 52 columns in identical positions + 2 BBO execution columns.
         {
             let conn = db.inner.conn.lock();
             let mut stmt = conn.prepare("PRAGMA table_info(trades)").unwrap();
@@ -1147,10 +1596,131 @@ mod tests {
                 .unwrap()
                 .flatten()
                 .collect();
-            assert_eq!(cols.len(), 52);
+            assert_eq!(cols.len(), 54);
             assert_eq!(cols[0], "id");
             assert_eq!(cols[1], "source");
             assert_eq!(cols[51], "created_at");
+            assert_eq!(cols[52], "exec_entry_price");
+            assert_eq!(cols[53], "exec_exit_price");
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backward_compatible_alter_table_preserves_legacy_52_col_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("sniped-ledger-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live_trades.sqlite");
+        {
+            // Simulate pre-migration 52-column database from Tokyo sniped-prod
+            let raw_conn = Connection::open(&path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE trades (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL DEFAULT 'sniped_arena_mesomicro_v2',
+                        actor TEXT NOT NULL,
+                        track TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        round_id TEXT,
+                        round_number INTEGER,
+                        fee_group TEXT,
+                        side TEXT NOT NULL,
+                        entry_ts REAL NOT NULL,
+                        entry_ts_iso TEXT NOT NULL,
+                        exit_ts REAL NOT NULL,
+                        exit_ts_iso TEXT NOT NULL,
+                        entry_price REAL NOT NULL,
+                        exit_price REAL NOT NULL,
+                        entry_bid REAL,
+                        entry_ask REAL,
+                        exit_bid REAL,
+                        exit_ask REAL,
+                        bbo_spread_bps REAL,
+                        exit_spread_bps REAL,
+                        fee_bps REAL,
+                        fee_usdt REAL,
+                        gross_pnl_usdt REAL,
+                        gross_roe_pct REAL,
+                        net_pnl_usdt REAL NOT NULL,
+                        net_roe_pct REAL NOT NULL,
+                        hold_seconds REAL,
+                        close_reason TEXT,
+                        exit_reason TEXT,
+                        trail_armed INTEGER DEFAULT 0,
+                        stacks INTEGER DEFAULT 1,
+                        max_stacks INTEGER DEFAULT 1,
+                        initial_margin REAL,
+                        base_leverage INTEGER,
+                        effective_leverage INTEGER,
+                        taker_fee_rate REAL,
+                        mae_roe_pct REAL,
+                        peak_roe_pct REAL,
+                        z_meso_blend REAL,
+                        z_edge_60m REAL,
+                        z_edge_180m REAL,
+                        p_liq50_1h_dir REAL,
+                        p_tox_dir REAL,
+                        atr15_bps REAL,
+                        ridge_v_usdt REAL,
+                        policy_version INTEGER,
+                        features_json TEXT,
+                        logits_json TEXT,
+                        exit_features_json TEXT,
+                        events_json TEXT,
+                        created_at TEXT NOT NULL
+                     );",
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO trades (
+                        actor, track, symbol, round_id, round_number, side,
+                        entry_ts, entry_ts_iso, exit_ts, exit_ts_iso,
+                        entry_price, exit_price, net_pnl_usdt, net_roe_pct, created_at
+                    ) VALUES (
+                        'MESOMICRO-V2-DOGE', 'arm5_high_rr_trailing', 'DOGE-USDT', 'legacy-r22', 22, 'SHORT',
+                        1798600000.0, '2026-12-30T14:00:00Z', 1798600120.0, '2026-12-30T14:02:00Z',
+                        0.0472, 0.05, 4.79, 47.9, '2026-12-30T14:02:00Z'
+                    )",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db = LiveTradeDB::open(&path).expect("open & auto-migrate legacy 52-col DB");
+        assert_eq!(db.count_trades(), 1);
+        db.insert_trade(&sample_row("XRP", 1))
+            .expect("insert post-migration row with exec_entry_price & exec_exit_price");
+        assert_eq!(db.count_trades(), 2);
+
+        {
+            let conn = db.inner.conn.lock();
+            let (legacy_sym, legacy_net, legacy_exec_ep): (String, f64, Option<f64>) = conn
+                .query_row(
+                    "SELECT symbol, net_pnl_usdt, exec_entry_price FROM trades WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(legacy_sym, "DOGE-USDT");
+            assert!((legacy_net - 4.79).abs() < 1e-9);
+            assert!(legacy_exec_ep.is_none());
+
+            let (new_sym, new_exec_ep, new_exec_xp): (String, Option<f64>, Option<f64>) = conn
+                .query_row(
+                    "SELECT symbol, exec_entry_price, exec_exit_price FROM trades WHERE id = 2",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(new_sym, "XRP-USDT");
+            assert!(new_exec_ep.unwrap() > 0.0);
+            assert!(new_exec_xp.unwrap() > 0.0);
         }
 
         drop(db);
@@ -1159,7 +1729,8 @@ mod tests {
 
     #[test]
     fn drop_flushes_pending_queue_durably() {
-        let dir = std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("sniped-ledger-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("live_trades.sqlite");
         {
             let db = LiveTradeDB::open(&path).expect("open db");
