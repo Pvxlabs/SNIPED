@@ -71,10 +71,10 @@ function makeScoreboard(
   overrides: Partial<ArenaScoreboardResponse> = {},
 ): ArenaScoreboardResponse {
   return {
-    starting_bankroll_usdt: 1000.0,
-    account_equity_usdt: 1085.7,
+    starting_bankroll_usdt: 100.0,
+    account_equity_usdt: 185.7,
     cumulative_pnl_usdt: 85.7,
-    roi_pct: 8.57,
+    roi_pct: 85.7,
     rounds_played: 243,
     wins: 150,
     losses: 93,
@@ -234,8 +234,8 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     const snap = makeRound();
     const updatedScoreboard = makeScoreboard({
       cumulative_pnl_usdt: 95.7,
-      account_equity_usdt: 1095.7,
-      roi_pct: 9.57,
+      account_equity_usdt: 195.7,
+      roi_pct: 95.7,
       rounds_played: 244,
     });
 
@@ -281,12 +281,12 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     expect(within(view).queryByText(/MICROFM SHADOW FLEET/i)).toBeNull();
     expect(within(view).queryByText(/SHADOW PNL/i)).toBeNull();
 
-    // 1. Account Overview KPIs ($1,000.00 + $85.70 = $1,085.70; equals sum of per-arena Net PnL: +$91.20 - $5.50 = +$85.70)
+    // 1. Account Overview KPIs ($100.00 + $85.70 = $185.70; equals sum of per-arena Net PnL: +$91.20 - $5.50 = +$85.70)
     const kpi = within(view).getByTestId('scoreboard-kpi-strip');
-    expect(kpi.textContent).toContain('$1,000.00');
-    expect(kpi.textContent).toContain('$1,085.70');
+    expect(kpi.textContent).toContain('$100.00');
+    expect(kpi.textContent).toContain('$185.70');
     expect(kpi.textContent).toContain('+$85.70');
-    expect(kpi.textContent).toContain('+8.57%');
+    expect(kpi.textContent).toContain('+85.70%');
 
     // 2. Unified 10-symbol PER-ARENA BREAKDOWN with 4-gate admission columns
     const arenasTable = within(view).getByTestId('scoreboard-arenas-table');
@@ -360,7 +360,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       await Promise.resolve();
     });
     expect(getScoreboard).toHaveBeenCalledTimes(2);
-    expect(kpi.textContent).toContain('$1,095.70');
+    expect(kpi.textContent).toContain('$195.70');
     expect(kpi.textContent).toContain('+$95.70');
 
     // Return to Arena -> unmounts ScoreboardView and clears the 10s interval
@@ -388,10 +388,10 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           username: 'tinzleung',
           display_name: 'tinzleung',
           is_self: false,
-          initial_capital: 1000,
-          current_equity: 1085.7,
+          initial_capital: 100,
+          current_equity: 185.7,
           cumulative_net_pnl: 85.7,
-          roi_pct: 8.57,
+          roi_pct: 85.7,
           total_rounds: 243,
           wins: 150,
           losses: 93,
@@ -410,10 +410,10 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           username: 'alpha_pilot',
           display_name: 'Alpha Pilot',
           is_self: true,
-          initial_capital: 1000,
-          current_equity: 992.5,
+          initial_capital: 100,
+          current_equity: 92.5,
           cumulative_net_pnl: -7.5,
-          roi_pct: -0.75,
+          roi_pct: -7.5,
           total_rounds: 10,
           wins: 4,
           losses: 6,
@@ -432,8 +432,8 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           username: 'mesomicro_v2',
           display_name: 'MESOMICRO-V2',
           is_self: false,
-          initial_capital: 1000,
-          current_equity: 1000.0,
+          initial_capital: 100,
+          current_equity: 100.0,
           cumulative_net_pnl: 0.0,
           roi_pct: 0.0,
           total_rounds: 0,
@@ -456,9 +456,9 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       entries: [
         {
           ...initialLeaderboard.entries[0]!,
-          current_equity: 1098.4,
+          current_equity: 198.4,
           cumulative_net_pnl: 98.4,
-          roi_pct: 9.84,
+          roi_pct: 98.4,
           total_rounds: 244,
         },
         initialLeaderboard.entries[1]!,
@@ -483,8 +483,8 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     };
 
     const mesomicroDrill: ArenaPlayerScoreboardResponse = {
-      starting_bankroll_usdt: 1000,
-      account_equity_usdt: 1000,
+      starting_bankroll_usdt: 100,
+      account_equity_usdt: 100,
       cumulative_pnl_usdt: 0,
       roi_pct: 0,
       rounds_played: 0,
@@ -571,7 +571,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     expect(rowV4r2.textContent).toContain('#01');
     expect(rowV4r2.textContent).toContain('tinzleung');
     expect(rowV4r2.textContent).toContain('MICROFM-V4R2');
-    expect(rowV4r2.textContent).toContain('$1,085.70');
+    expect(rowV4r2.textContent).toContain('$185.70');
     expect(rowV4r2.textContent).toContain('1.42x');
     expect(rowV4r2.textContent).toContain('2.29');
     expect(rowV4r2.textContent).toContain('-4.20%');
@@ -585,12 +585,12 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     expect(rowMeso.textContent).toContain('MESOMICRO-V2');
     expect(rowMeso.textContent).toContain('@mesomicro_v2');
     expect(rowMeso.textContent).toContain('72/72 ARENAS');
-    expect(rowMeso.textContent).toContain('$1,000.00');
+    expect(rowMeso.textContent).toContain('$100.00');
     expect(rowMeso.textContent).toContain('LIVE · 0 SETTLED');
     const mesoAiBadge = within(rowMeso).getByTestId('leaderboard-ai-mesomicro_v2');
     expect(mesoAiBadge.getAttribute('data-ai-tag')).toBe('MESOMICRO-V2');
 
-    // Column sorting: sort by EQUITY desc puts $1,085.70 -> $1,000.00 -> $992.50
+    // Column sorting: sort by EQUITY desc puts $185.70 -> $100.00 -> $92.50
     fireEvent.click(within(lbTable).getByTestId('leaderboard-sort-equity'));
     const bodyRowsAfterEquitySort = within(lbTable).getAllByRole('row').slice(1);
     expect(bodyRowsAfterEquitySort[0]!.textContent).toContain('tinzleung');
@@ -604,7 +604,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     });
     expect(getLeaderboard).toHaveBeenCalledTimes(2);
     expect(within(lbTable).getByTestId('leaderboard-row-tinzleung').textContent).toContain(
-      '$1,098.40',
+      '$198.40',
     );
 
     // Click tinzleung row -> enters read-only 10-arena + trade history drill-down view
@@ -653,7 +653,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       await Promise.resolve();
     });
     expect(getScoreboard).toHaveBeenCalledWith('tok-alpha', 500);
-    expect(within(view).getByTestId('scoreboard-kpi-strip').textContent).toContain('$1,085.70');
+    expect(within(view).getByTestId('scoreboard-kpi-strip').textContent).toContain('$185.70');
   });
 
   it('ArenaApiClient calls leaderboard and player drill-down endpoints with optional auth', async () => {
@@ -695,10 +695,10 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
           username: 'alpha_pilot',
           display_name: 'Alpha Pilot',
           is_self: true,
-          initial_capital: 1000,
+          initial_capital: 100,
           current_equity: equity,
-          cumulative_net_pnl: equity - 1000,
-          roi_pct: ((equity - 1000) / 1000) * 100,
+          cumulative_net_pnl: equity - 100,
+          roi_pct: ((equity - 100) / 100) * 100,
           total_rounds: 1,
           wins: 1,
           losses: 0,
@@ -717,7 +717,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     let resolveManualLb!: (value: ArenaLeaderboardResponse) => void;
     const getLeaderboard = vi
       .fn()
-      .mockResolvedValueOnce(makeLeaderboard(1000))
+      .mockResolvedValueOnce(makeLeaderboard(100))
       .mockImplementationOnce(
         () =>
           new Promise<ArenaLeaderboardResponse>((resolve) => {
@@ -767,7 +767,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
         'leaderboard-row-alpha_pilot',
       ).textContent,
-    ).toContain('$1,000.00');
+    ).toContain('$100.00');
 
     // LEADERBOARD: hidden pauses the 10s interval completely.
     await act(async () => {
@@ -791,7 +791,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
     fireEvent.click(within(view).getByTestId('scoreboard-refresh-btn'));
     expect(getLeaderboard).toHaveBeenCalledTimes(3);
     await act(async () => {
-      resolveManualLb(makeLeaderboard(1100));
+      resolveManualLb(makeLeaderboard(110));
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -799,9 +799,9 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
         'leaderboard-row-alpha_pilot',
       ).textContent,
-    ).toContain('$1,100.00');
+    ).toContain('$110.00');
     await act(async () => {
-      resolveVisibleLb(makeLeaderboard(900));
+      resolveVisibleLb(makeLeaderboard(90));
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -809,7 +809,7 @@ describe('Unified Single-Ledger ScoreboardView & ACCOUNT NET PnL Panel', () => {
       within(within(view).getByTestId('scoreboard-leaderboard-table')).getByTestId(
         'leaderboard-row-alpha_pilot',
       ).textContent,
-    ).toContain('$1,100.00');
+    ).toContain('$110.00');
 
     // Drill-down view: hidden pauses and visible refreshes immediately.
     fireEvent.click(

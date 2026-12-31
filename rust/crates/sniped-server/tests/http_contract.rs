@@ -1260,7 +1260,7 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
 
     let (_user_id, token) = register_and_login(&app1).await;
 
-    // 1. Scoreboard requires auth and starts at $1,000.00 equity with all 72 unified arenas and NO shadow_fleet
+    // 1. Scoreboard requires auth and starts at $100.00 equity with all 72 unified arenas and NO shadow_fleet
     let (status, _, _) =
         request_full(&app1, Method::GET, "/api/v1/arena/scoreboard", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1274,8 +1274,8 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(initial_sb["starting_bankroll_usdt"], 1000.0);
-    assert_eq!(initial_sb["account_equity_usdt"], 1000.0);
+    assert_eq!(initial_sb["starting_bankroll_usdt"], 100.0);
+    assert_eq!(initial_sb["account_equity_usdt"], 100.0);
     assert_eq!(initial_sb["cumulative_pnl_usdt"], 0.0);
     assert_eq!(initial_sb["rounds_played"], 0);
     assert!(initial_sb.get("shadow_fleet").is_none());
@@ -1482,12 +1482,12 @@ async fn unified_single_ledger_scoreboard_multi_symbol_routing_and_persistence_s
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(restored_sb["starting_bankroll_usdt"], 1000.0);
+    assert_eq!(restored_sb["starting_bankroll_usdt"], 100.0);
     assert_eq!(restored_sb["rounds_played"], 2);
     assert!(restored_sb.get("shadow_fleet").is_none());
     let cum_pnl = restored_sb["cumulative_pnl_usdt"].as_f64().unwrap();
     let eq = restored_sb["account_equity_usdt"].as_f64().unwrap();
-    assert!((eq - (1000.0 + cum_pnl)).abs() < 0.01);
+    assert!((eq - (100.0 + cum_pnl)).abs() < 0.01);
 
     let arenas = restored_sb["arenas"].as_array().unwrap();
     assert_eq!(arenas.len(), 72);
@@ -1696,7 +1696,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     )
     .await;
 
-    // alpha_sniper trade 1: LOSS (equity < $1,000, must still rank above 0-round mesomicro_v2)
+    // alpha_sniper trade 1: LOSS (equity < $100, must still rank above 0-round mesomicro_v2)
     clock.set_ms(1_798_900_020_000);
     ingest_eth(&market1, 1_798_900_020_000, "2000.0");
     let (_, _, hr) = request_full(
@@ -1782,7 +1782,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_eq!(entries[0]["total_rounds"], 2);
     assert_eq!(entries[0]["wins"], 1);
     assert_eq!(entries[0]["losses"], 1);
-    assert!(entries[0]["current_equity"].as_f64().unwrap() > 1000.0);
+    assert!(entries[0]["current_equity"].as_f64().unwrap() > 100.0);
     assert!(entries[0]["payoff_ratio"].as_f64().unwrap() > 1.0);
     assert!(entries[0]["profit_factor"].as_f64().unwrap() > 1.0);
     assert!(entries[0]["max_dd_pct"].as_f64().unwrap() > 0.0);
@@ -1794,7 +1794,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_eq!(entries[1]["rank"], 2);
     assert_eq!(entries[1]["user_id"], human_uid);
     assert_eq!(entries[1]["total_rounds"], 1);
-    assert!(entries[1]["current_equity"].as_f64().unwrap() < 1000.0);
+    assert!(entries[1]["current_equity"].as_f64().unwrap() < 100.0);
 
     assert_eq!(entries[2]["rank"], 3);
     assert_eq!(entries[2]["user_id"], meso_uid);
@@ -1802,7 +1802,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_eq!(entries[2]["display_name"], "MESOMICRO-V2");
     assert_eq!(entries[2]["is_self"], true);
     assert_eq!(entries[2]["total_rounds"], 0);
-    assert_eq!(entries[2]["current_equity"], 1000.0);
+    assert_eq!(entries[2]["current_equity"], 100.0);
     assert!(entries[2]["payoff_ratio"].is_null());
     assert!(entries[2]["profit_factor"].is_null());
     assert!(entries[2]["actor_tags"]
@@ -1851,7 +1851,7 @@ async fn leaderboard_and_player_drilldown_expose_all_players_survive_restart_and
     assert_zero_sensitive_leaks(&meso_drill, &v4r2_agent_key);
     assert_eq!(meso_drill["user_id"], meso_uid);
     assert_eq!(meso_drill["display_name"], "MESOMICRO-V2");
-    assert_eq!(meso_drill["account_equity_usdt"], 1000.0);
+    assert_eq!(meso_drill["account_equity_usdt"], 100.0);
     assert_eq!(meso_drill["rounds_played"], 0);
     assert_eq!(meso_drill["arenas"].as_array().unwrap().len(), 72);
     assert_eq!(meso_drill["trade_history"].as_array().unwrap().len(), 0);

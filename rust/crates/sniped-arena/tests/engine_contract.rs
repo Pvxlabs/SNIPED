@@ -1050,8 +1050,8 @@ fn atomic_json_persistence_retains_500_attributions_per_symbol_stats_and_exact_t
     assert_eq!(restored_triggers.long_when.as_deref(), Some("flow > 0.15"));
 
     let sb = restarted.get_scoreboard(user_id, 500);
-    assert_eq!(sb.starting_bankroll_usdt, 1000.0);
-    assert!((sb.account_equity_usdt - (1000.0 + sb.cumulative_pnl_usdt)).abs() < 0.01);
+    assert_eq!(sb.starting_bankroll_usdt, 100.0);
+    assert!((sb.account_equity_usdt - (100.0 + sb.cumulative_pnl_usdt)).abs() < 0.01);
     assert_eq!(sb.rounds_played, 505);
     assert_eq!(sb.trade_history.len(), 500);
     // All 10 canonical SNIPED arenas are always returned in unified single-ledger breakdown
@@ -1241,7 +1241,7 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
 
     // 1. Simulate legacy persisted user (pre-leaderboard schema: gross_profit/gross_loss/account_dd = 0,
     //    only attributions + cumulative_pnl present) to verify startup backfill accuracy.
-    //    Chronological settlements: +$12.00 (eq 1012), -$6.00 (eq 1006 -> dd = 6/1012 = 0.59%), +$18.00 (eq 1024).
+    //    Chronological settlements: +$12.00 (eq 112), -$6.00 (eq 106 -> dd = 6/112 = 5.36%), +$18.00 (eq 124).
     //    Gross profit = $30.00 (2 wins -> AvgWin = $15.00), Gross loss = $6.00 (1 loss -> AvgLoss = $6.00).
     //    Payoff ratio = 15.0 / 6.0 = 2.50; Profit factor = 30.0 / 6.0 = 5.00; Cumulative Net PnL = +$24.00.
     let legacy_state = PersistedUserArenaState {
@@ -1318,8 +1318,8 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
     };
     engine.hydrate_persisted_states(vec![legacy_state]);
 
-    // 2. Second player settles 1 live losing round -> equity drops below $1,000.00,
-    //    yet must STILL outrank 0-round newcomers sitting at untouched $1,000.00!
+    // 2. Second player settles 1 live losing round -> equity drops below $100.00,
+    //    yet must STILL outrank 0-round newcomers sitting at untouched $100.00!
     market.set_price(100.0);
     let lose_round = engine.start_round(losing_trader_id, "ETH-USDT", 10.0, 100, None);
     engine
@@ -1383,17 +1383,17 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
     assert_eq!(r1.rank, 1);
     assert_eq!(r1.user_id, v4r2_id);
     assert!(!r1.is_self);
-    assert_eq!(r1.initial_capital, 1000.0);
-    assert_eq!(r1.current_equity, 1024.0);
+    assert_eq!(r1.initial_capital, 100.0);
+    assert_eq!(r1.current_equity, 124.0);
     assert_eq!(r1.cumulative_net_pnl, 24.0);
-    assert_eq!(r1.roi_pct, 2.4);
+    assert_eq!(r1.roi_pct, 24.0);
     assert_eq!(r1.total_rounds, 3);
     assert_eq!(r1.wins, 2);
     assert_eq!(r1.losses, 1);
     assert_eq!(r1.win_rate_pct, 66.7);
     assert_eq!(r1.payoff_ratio, Some(2.5));
     assert_eq!(r1.profit_factor, Some(5.0));
-    assert_eq!(r1.max_dd_pct, 0.59);
+    assert_eq!(r1.max_dd_pct, 5.36);
     assert_eq!(r1.net_ev_usd, 8.0);
     assert_eq!(r1.active_arenas, 3);
     assert_eq!(r1.actor_tags, vec!["MICROFM-V4R2".to_string()]);
@@ -1402,12 +1402,12 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
         Some("2026-12-29T10:15:00+00:00")
     );
 
-    // Rank 2: human_pilot (settled rounds > 0 outranks 0-round accounts even with < $1,000 equity)
+    // Rank 2: human_pilot (settled rounds > 0 outranks 0-round accounts even with < $100 equity)
     let r2 = &lb.entries[1];
     assert_eq!(r2.rank, 2);
     assert_eq!(r2.user_id, losing_trader_id);
     assert_eq!(r2.total_rounds, 1);
-    assert!(r2.current_equity < 1000.0);
+    assert!(r2.current_equity < 100.0);
     assert_eq!(r2.payoff_ratio, None);
     assert_eq!(r2.profit_factor, Some(0.0));
     assert!(r2.max_dd_pct > 0.0);
@@ -1418,7 +1418,7 @@ fn leaderboard_ranks_settled_players_before_zero_round_newcomers_computes_payoff
     assert_eq!(r3.user_id, mesomicro_id);
     assert!(r3.is_self);
     assert_eq!(r3.display_name, "MESOMICRO-V2");
-    assert_eq!(r3.current_equity, 1000.0);
+    assert_eq!(r3.current_equity, 100.0);
     assert_eq!(r3.cumulative_net_pnl, 0.0);
     assert_eq!(r3.total_rounds, 0);
     assert_eq!(r3.payoff_ratio, None);

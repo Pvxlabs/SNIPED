@@ -747,7 +747,7 @@ export function ScoreboardView({
   const useSelfFallback = isMyLedger && myData === null;
 
   const startingBankroll =
-    activeLedgerData?.starting_bankroll_usdt ?? drillTarget?.summary?.initial_capital ?? 1000;
+    activeLedgerData?.starting_bankroll_usdt ?? drillTarget?.summary?.initial_capital ?? 100;
   const cumulativePnl =
     activeLedgerData?.cumulative_pnl_usdt ??
     (isDrilldown
@@ -896,7 +896,7 @@ export function ScoreboardView({
   };
 
   const subtitleText = isLeaderboardList
-    ? 'GLOBAL MULTI-PLAYER STANDINGS · UNIFIED $1,000 BASELINE · LIVE EXECUTION TELEMETRY'
+    ? 'GLOBAL MULTI-PLAYER STANDINGS · UNIFIED $100 BASELINE · LIVE EXECUTION TELEMETRY'
     : isDrilldown
       ? `PLAYER LEDGER INSPECTOR · ${drillDisplayName.toUpperCase()} · READ-ONLY 72-ARENA ATTRIBUTION`
       : 'UNIFIED ACCOUNT LEDGER · 72-ARENA LIVE ADMISSION · TRADE ATTRIBUTION';
@@ -1009,7 +1009,7 @@ export function ScoreboardView({
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">LEADING EQUITY</span>
                 <strong className="sb-kpi-value">
-                  {lbSummary.leader ? fmtUsd(lbSummary.leader.current_equity) : '$1,000.00'}
+                  {lbSummary.leader ? fmtUsd(lbSummary.leader.current_equity) : '$100.00'}
                 </strong>
                 <small className="sb-kpi-sub">
                   {lbSummary.leader
@@ -1026,7 +1026,9 @@ export function ScoreboardView({
               </div>
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">BASELINE CAPITAL</span>
-                <strong className="sb-kpi-value">$1,000.00</strong>
+                <strong className="sb-kpi-value">
+                  {fmtUsd(lbSummary.leader?.initial_capital ?? 100)}
+                </strong>
                 <small className="sb-kpi-sub">UNIFIED 72-SYMBOL LEDGER</small>
               </div>
             </section>
@@ -1284,7 +1286,7 @@ export function ScoreboardView({
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">CURRENT EQUITY</span>
                 <strong className="sb-kpi-value">{fmtUsd(accountEquity)}</strong>
-                <small className="sb-kpi-sub">$1,000.00 + NET PnL</small>
+                <small className="sb-kpi-sub">{fmtUsd(startingBankroll)} + NET PnL</small>
               </div>
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">CUMULATIVE NET PnL</span>
@@ -1298,7 +1300,9 @@ export function ScoreboardView({
                 <strong className={`sb-kpi-value ${pnlTone(roiPct)}`}>
                   {fmtSignedPct(roiPct, 2)}
                 </strong>
-                <small className="sb-kpi-sub">RETURN ON $1,000</small>
+                <small className="sb-kpi-sub">
+                  RETURN ON ${startingBankroll.toLocaleString('en-US')}
+                </small>
               </div>
               <div className="sb-kpi-cell">
                 <span className="sb-kpi-label">WIN RATE</span>
