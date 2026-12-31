@@ -1131,6 +1131,7 @@ fn arm5_crypto_exits_no_extend_and_post_loss_cooldown_contract() {
         is_compression_override: Some(false),
         seconds_since_last_close: 999.0,
         entry_event_epoch: entry_ep,
+        entry_price: None,
         bars: &bars,
     };
 
@@ -1329,6 +1330,7 @@ fn arm2_rwa_2c_liquidity_filter_min_hold_30s_2atr_sl_and_takeover() {
         is_compression_override: Some(false),
         seconds_since_last_close: 999.0,
         entry_event_epoch: entry_ep,
+        entry_price: None,
         bars: &liquid_bars,
     };
 

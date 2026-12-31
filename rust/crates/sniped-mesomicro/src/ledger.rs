@@ -22,6 +22,7 @@ use crate::meso_updater::assert_safe_player_path;
 use crate::strategy::{parse_iso_to_epoch, EntryGateDiag, LiveBar1s, MesoMicroV2Strategy};
 use crate::universe::{
     resolve_fee_group_and_bp, CLIENT_POLICY_VERSION, TRACK_ARM2_HARD_MODE2, TRACK_ARM5_HIGH_RR,
+    TRACK_ARM_S3_EXIT_V25,
 };
 
 pub const LIVE_TRADES_SCHEMA: &str = "
@@ -503,7 +504,11 @@ impl LiveTradeDB {
         let _ = self.flush();
         let guard = self.inner.conn.lock();
         let mut out = serde_json::Map::new();
-        for trk in [TRACK_ARM5_HIGH_RR, TRACK_ARM2_HARD_MODE2] {
+        for trk in [
+            TRACK_ARM5_HIGH_RR,
+            TRACK_ARM2_HARD_MODE2,
+            TRACK_ARM_S3_EXIT_V25,
+        ] {
             let mut n = 0u64;
             let mut wins = 0u64;
             let mut net_sum = 0.0f64;

@@ -18,7 +18,14 @@ use crate::models::{
 use crate::universe::{
     base_sym_from_pair, is_group_a, is_group_c, normalize_sniped_pair, resolve_fee_group_and_bp,
     resolve_symbol_track, StrategyTrack, ACTOR_PREFIX, CLIENT_POLICY_VERSION,
-    GROUP_A_MAX_CONCURRENT, RUNTIME_ENGINE_NAME,
+    CLIENT_POLICY_VERSION_V5, GROUP_A_MAX_CONCURRENT, RUNTIME_ENGINE_NAME,
+};
+use crate::v25::stepper::{
+    check_s3_exit_entry_permitted, is_valid_meso_v25_step_packet, MesoV25Packet,
+    UnifiedV25PositionStepper,
+};
+use crate::v25::{
+    Side, V25Bundle, V25Error, MAX_MESO_PACKET_AGE_SEC, MAX_QUOTE_GAP_SEC, P_WHIPSAW_ENTRY_MAX,
 };
 
 pub const T_MAX_V2_SEC: f64 = 180.0;
@@ -224,9 +231,19 @@ impl MesoLivePacket {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MesoV25BarrierSnapshot {
+    pub t_barrier_ms: i64,
+    pub computed_at_ms: i64,
+    pub active_symbols: usize,
+    pub inactive_symbols: usize,
+    pub packets: HashMap<String, Arc<MesoV25Packet>>,
+}
+
 #[derive(Debug, Default)]
 struct MesoStoreInner {
     packets: HashMap<String, Arc<MesoLivePacket>>,
+    v25_snapshot: Option<Arc<MesoV25BarrierSnapshot>>,
     cycles_completed: u64,
     last_cycle_utc: Option<String>,
     last_cycle_ms: f64,
@@ -252,6 +269,60 @@ impl MesoStateStore {
             .lock()
             .packets
             .insert(base_sym.to_string(), Arc::new(pkt));
+    }
+
+    pub fn get_v25(&self, base_sym: &str) -> Option<Arc<MesoV25Packet>> {
+        let guard = self.inner.lock();
+        guard
+            .v25_snapshot
+            .as_ref()
+            .and_then(|snap| snap.packets.get(base_sym).cloned())
+    }
+
+    pub fn v25_snapshot(&self) -> Option<Arc<MesoV25BarrierSnapshot>> {
+        self.inner.lock().v25_snapshot.clone()
+    }
+
+    /// Test/single-symbol helper that inserts or updates one `MesoV25Packet` inside the current snapshot.
+    pub fn set_v25_packet(&self, base_sym: &str, pkt: MesoV25Packet) {
+        let mut guard = self.inner.lock();
+        let mut packets = guard
+            .v25_snapshot
+            .as_ref()
+            .map(|s| s.packets.clone())
+            .unwrap_or_default();
+        let t_barrier_ms = pkt.bar_close_ts_ms;
+        packets.insert(base_sym.to_string(), Arc::new(pkt));
+        let active = packets.len();
+        guard.v25_snapshot = Some(Arc::new(MesoV25BarrierSnapshot {
+            t_barrier_ms,
+            computed_at_ms: t_barrier_ms,
+            active_symbols: active,
+            inactive_symbols: 0,
+            packets,
+        }));
+    }
+
+    /// Atomically replace the entire 72-symbol `MesoFM v2.5` barrier snapshot (plus companion
+    /// `MesoFM v2` base packets) in a single lock acquisition so no reader ever observes a
+    /// half-updated cross-sectional barrier.
+    pub fn swap_v25_barrier_snapshot(
+        &self,
+        v2_pkts: HashMap<String, MesoLivePacket>,
+        v25_snap: MesoV25BarrierSnapshot,
+        cycle_ms: f64,
+        compute_only_ms: f64,
+        now_utc: String,
+    ) {
+        let mut guard = self.inner.lock();
+        for (k, v) in v2_pkts {
+            guard.packets.insert(k, Arc::new(v));
+        }
+        guard.v25_snapshot = Some(Arc::new(v25_snap));
+        guard.cycles_completed += 1;
+        guard.last_cycle_utc = Some(now_utc);
+        guard.last_cycle_ms = cycle_ms;
+        guard.last_compute_only_ms = compute_only_ms;
     }
 
     pub fn update_many(
@@ -284,6 +355,26 @@ impl MesoStateStore {
             guard.last_cycle_utc.clone(),
             guard.last_cycle_ms,
             guard.last_compute_only_ms,
+        )
+    }
+
+    /// Returns `(fresh_v25_count, active_in_snapshot, inactive_in_snapshot, t_barrier_ms)`.
+    pub fn v25_telemetry(&self, now_ms: i64) -> (usize, usize, usize, Option<i64>) {
+        let guard = self.inner.lock();
+        let Some(snap) = &guard.v25_snapshot else {
+            return (0, 0, 0, None);
+        };
+        let now_sec = (now_ms as f64) / 1000.0;
+        let fresh = snap
+            .packets
+            .values()
+            .filter(|p| is_valid_meso_v25_step_packet(Some(p.as_ref()), now_sec, MAX_MESO_PACKET_AGE_SEC))
+            .count();
+        (
+            fresh,
+            snap.active_symbols,
+            snap.inactive_symbols,
+            Some(snap.t_barrier_ms),
         )
     }
 }
@@ -882,6 +973,10 @@ pub struct EntryGateDiag {
     pub p_tox_dir: Option<f64>,
     pub atr15_bps: Option<f64>,
     pub ridge_v_usdt: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_whipsaw: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mae_q80_15m_bps: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -999,7 +1094,7 @@ pub fn evaluate_dual_track_entry_gate(
                 diag,
             )
         }
-        StrategyTrack::Arm2HardMode2 => {
+        StrategyTrack::Arm2HardMode2 | StrategyTrack::ArmS3ExitV25 => {
             let g2 = &bundle.arm2_gate_cfg;
             if p_liq_dir > g2.tau_liq {
                 return (
@@ -1091,6 +1186,7 @@ pub struct TickInput<'a> {
     pub is_compression_override: Option<bool>,
     pub seconds_since_last_close: f64,
     pub entry_event_epoch: Option<f64>,
+    pub entry_price: Option<f64>,
     pub bars: &'a [LiveBar1s],
 }
 
@@ -1148,6 +1244,7 @@ pub struct MesoMicroV2Strategy {
     pub rt_fee_bp: f64,
 
     pub bundle: Arc<ShadowBundle>,
+    pub v5_bundle: Option<Arc<V25Bundle>>,
     pub meso_store: MesoStateStore,
     pub group_a_coord: GroupAConcurrencyCoordinator,
     pub min_warmup_bars: usize,
@@ -1158,6 +1255,7 @@ pub struct MesoMicroV2Strategy {
     pub max_vol_bps: f64,
     pub auto_next_round: bool,
     pub policy_version: u32,
+    min_policy_version: u32,
 
     pub subsec_extremes: HashMap<String, (f64, f64)>,
     cached_eval_key: Option<(usize, String)>,
@@ -1172,6 +1270,9 @@ pub struct MesoMicroV2Strategy {
     pub last_spread_bps: f64,
     pub last_z_meso: Option<f64>,
     pub last_ridge_v: Option<f64>,
+    pub last_p_whipsaw: Option<f64>,
+    pub last_v5_safe_mode: bool,
+    pub last_v5_arena_rem_sec: Option<f64>,
     pub last_meso_fresh: bool,
     pub last_meso_age_sec: Option<f64>,
     pub last_infer_ms: f64,
@@ -1180,6 +1281,7 @@ pub struct MesoMicroV2Strategy {
     pub last_liquidity_reason: String,
 
     pub position_state: Option<DualTrackPositionState>,
+    v5_stepper: Option<UnifiedV25PositionStepper>,
     pub cooldown_until_wall: f64,
     pub same_dir_cooldown_until_wall: HashMap<String, f64>,
     pending_open_side: Option<String>,
@@ -1219,6 +1321,7 @@ impl MesoMicroV2Strategy {
             fee_bp,
             rt_fee_bp: 2.0 * fee_bp,
             bundle,
+            v5_bundle: None,
             meso_store,
             group_a_coord,
             min_warmup_bars: min_warmup_bars.max(65),
@@ -1228,6 +1331,7 @@ impl MesoMicroV2Strategy {
             max_vol_bps: MAX_VOL_15S_BPS,
             auto_next_round: true,
             policy_version: CLIENT_POLICY_VERSION,
+            min_policy_version: CLIENT_POLICY_VERSION,
             subsec_extremes: HashMap::new(),
             cached_eval_key: None,
             cached_micro_ev: None,
@@ -1240,6 +1344,9 @@ impl MesoMicroV2Strategy {
             last_spread_bps: 0.0,
             last_z_meso: None,
             last_ridge_v: None,
+            last_p_whipsaw: None,
+            last_v5_safe_mode: false,
+            last_v5_arena_rem_sec: None,
             last_meso_fresh: false,
             last_meso_age_sec: None,
             last_infer_ms: 0.0,
@@ -1247,6 +1354,7 @@ impl MesoMicroV2Strategy {
             last_gate_reason: "INIT".to_string(),
             last_liquidity_reason: "INIT".to_string(),
             position_state: None,
+            v5_stepper: None,
             cooldown_until_wall: 0.0,
             same_dir_cooldown_until_wall: cd_map,
             pending_open_side: None,
@@ -1259,8 +1367,31 @@ impl MesoMicroV2Strategy {
         })
     }
 
+    /// Construct a `policy_version = 5` (`MesoFM v2.5` + `Arm_S3_Exit`) strategy instance.
+    /// Uses the frozen `V25Bundle` (`MesoV25LifecycleQSocket` + `p_whipsaw_entry_max = 0.124354`)
+    /// with local virtual 60s shot-clock & proactive `max_hold_sec = 1800` enforcement.
+    pub fn new_v5(
+        symbol: &str,
+        bundle: Arc<ShadowBundle>,
+        v5_bundle: Arc<V25Bundle>,
+        meso_store: MesoStateStore,
+        group_a_coord: GroupAConcurrencyCoordinator,
+        min_warmup_bars: usize,
+    ) -> Result<Self, String> {
+        let mut strat = Self::new(symbol, bundle, meso_store, group_a_coord, min_warmup_bars)?;
+        strat.track = StrategyTrack::ArmS3ExitV25;
+        strat.policy_version = CLIENT_POLICY_VERSION_V5;
+        strat.min_policy_version = CLIENT_POLICY_VERSION_V5;
+        strat.v5_bundle = Some(v5_bundle);
+        Ok(strat)
+    }
+
+    pub fn is_v5(&self) -> bool {
+        self.v5_bundle.is_some()
+    }
+
     pub fn on_policy(&mut self, policy_version: u32, directional_bias: &str, auto_next_round: bool) {
-        self.policy_version = CLIENT_POLICY_VERSION.max(policy_version);
+        self.policy_version = self.min_policy_version.max(policy_version);
         self.directional_bias = directional_bias.trim().to_ascii_uppercase();
         self.auto_next_round = auto_next_round;
     }
@@ -1271,6 +1402,9 @@ impl MesoMicroV2Strategy {
             if (act == "LONG" || act == "SHORT") && self.pending_open_side.is_some() {
                 self.pending_open_side = None;
                 self.position_state = None;
+                self.v5_stepper = None;
+                self.last_v5_safe_mode = false;
+                self.last_v5_arena_rem_sec = None;
                 self.group_a_coord.rollback_rejected_open(&self.base_sym);
             }
             return;
@@ -1300,7 +1434,26 @@ impl MesoMicroV2Strategy {
     ) -> Option<Micro1HzEval> {
         let now_ms = (now_wall * 1000.0) as i64;
         let mpkt = self.meso_store.get(&self.base_sym);
-        if let Some(p) = &mpkt {
+        if self.v5_bundle.is_some() {
+            let mp25 = self.meso_store.get_v25(&self.base_sym);
+            if let Some(p25) = &mp25 {
+                let age_ms = now_ms - p25.bar_close_ts_ms;
+                self.last_meso_age_sec = Some(((age_ms as f64) / 10.0).round() / 100.0);
+                self.last_meso_fresh = is_valid_meso_v25_step_packet(
+                    Some(p25.as_ref()),
+                    now_wall,
+                    MAX_MESO_PACKET_AGE_SEC,
+                );
+                self.last_p_whipsaw = Some(f64::from(p25.p_whipsaw));
+            } else {
+                self.last_meso_age_sec = None;
+                self.last_meso_fresh = false;
+                self.last_p_whipsaw = None;
+            }
+            self.last_z_meso = mpkt
+                .as_ref()
+                .map(|p| compute_meso_z_edge_scalar(&p.z_edge_h, "60m_180m_blend"));
+        } else if let Some(p) = &mpkt {
             let age_ms = p.age_ms(now_ms);
             self.last_meso_age_sec = Some(((age_ms as f64) / 10.0).round() / 100.0);
             self.last_meso_fresh = p.is_fresh(now_ms, MAX_MESO_STALENESS_MS);
@@ -1492,8 +1645,14 @@ impl MesoMicroV2Strategy {
                 self.arm_same_dir_loss_cooldown(&side_copy, eff_wall);
             }
         }
-        if self.position_state.is_some() || self.pending_open_side.is_some() {
+        if self.position_state.is_some()
+            || self.v5_stepper.is_some()
+            || self.pending_open_side.is_some()
+        {
             self.position_state = None;
+            self.v5_stepper = None;
+            self.last_v5_safe_mode = false;
+            self.last_v5_arena_rem_sec = None;
             self.pending_open_side = None;
             self.cooldown_until_wall = eff_wall + COOLDOWN_AFTER_EXIT_SEC;
             self.group_a_coord
@@ -1626,6 +1785,9 @@ impl MesoMicroV2Strategy {
         if is_open {
             self.pending_open_side = None;
             self.group_a_coord.clear_candidate_intent(&self.base_sym);
+            if self.v5_bundle.is_some() {
+                return self.manage_open_position_v5(ctx, ev.as_ref(), now_mono, now_wall, now_sec);
+            }
             return self.manage_open_position(
                 ctx,
                 ev.as_ref(),
@@ -1728,6 +1890,149 @@ impl MesoMicroV2Strategy {
             );
             self.group_a_coord.clear_candidate_intent(&self.base_sym);
             return None;
+        }
+
+        // Branch: `policy_version = 5` (`Arm_S3_Exit` = Base v2 + Ridge + p_whipsaw <= 0.124354)
+        if let Some(v5_bundle) = self.v5_bundle.clone() {
+            let entry_side = match Side::try_from_i32(side0) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.last_gate_reason = "BLOCK:INVALID_SIDE".to_string();
+                    self.group_a_coord.clear_candidate_intent(&self.base_sym);
+                    return None;
+                }
+            };
+            if !(bid_t.is_finite()
+                && ask_t.is_finite()
+                && sp_t.is_finite()
+                && ev.probs.iter().all(|v| v.is_finite())
+                && ev.h2_penult.iter().all(|v| v.is_finite()))
+            {
+                self.last_gate_reason = "BLOCK:NON_FINITE_ENTRY_INPUT".to_string();
+                self.group_a_coord.clear_candidate_intent(&self.base_sym);
+                return None;
+            }
+            let mp25 = self.meso_store.get_v25(&self.base_sym);
+            let (permitted, aligned_z, s3_diag) = check_s3_exit_entry_permitted(
+                &self.bundle.ridge_scorer,
+                self.bundle.arm2_gate_cfg.tau_liq,
+                self.bundle.arm2_gate_cfg.tau_tox,
+                &ev.h2_penult,
+                &ev.probs,
+                entry_side,
+                self.fee_bp,
+                sp_t,
+                mpkt.as_deref(),
+                mp25.as_deref(),
+                &v5_bundle.policy_cfg,
+                Some(now_wall),
+            );
+            let gate_reason = s3_diag.base.reason.clone();
+            self.last_gate_reason = gate_reason.clone();
+            let (Some(mp25_ok), Some(mp2_ok)) = (mp25.filter(|_| permitted), mpkt) else {
+                self.group_a_coord.clear_candidate_intent(&self.base_sym);
+                return None;
+            };
+            let micro_edge = entry_side.sign_f64() * (p_l - p_s);
+            if is_group_a(&self.base_sym) {
+                self.group_a_coord.register_candidate_intent(
+                    &self.base_sym,
+                    now_sec,
+                    aligned_z,
+                    micro_edge,
+                );
+                let (got_slot, slot_reason) = self.group_a_coord.try_acquire(
+                    &self.base_sym,
+                    now_sec,
+                    aligned_z,
+                    micro_edge,
+                    now_mono,
+                );
+                if !got_slot {
+                    self.last_gate_reason = format!("{slot_reason}({gate_reason})");
+                    return None;
+                }
+            }
+            let atr0 = s3_diag.atr15_bps_0.unwrap_or(mp25_ok.atr15_bps);
+            let mae0 = s3_diag.mae_q80_15m_0.unwrap_or_else(|| {
+                f64::from(if entry_side.is_long() {
+                    mp25_ok.dn_q80[1]
+                } else {
+                    mp25_ok.up_q80[1]
+                })
+            });
+            let entry_bar_sec = ctx.bars.last().map(|b| b.epoch_sec).unwrap_or(now_sec);
+            let stepper = match UnifiedV25PositionStepper::new(
+                v5_bundle.lifecycle_q_socket.clone(),
+                v5_bundle.policy_cfg.clone(),
+                entry_side,
+                entry_bar_sec,
+                bid_t,
+                ask_t,
+                sp_t,
+                self.fee_bp,
+                atr0,
+                mae0,
+                MAX_QUOTE_GAP_SEC,
+                Some(mp25_ok.as_ref()),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_gate_reason = format!("BLOCK:V25_STEPPER_INIT({err})");
+                    self.group_a_coord.rollback_rejected_open(&self.base_sym);
+                    return None;
+                }
+            };
+            let diag = EntryGateDiag {
+                meso_age_sec: Some(((now_ms - mp25_ok.bar_close_ts_ms) as f64) / 1000.0),
+                z_edge_60m: Some(f64::from(mp2_ok.z_edge_h[2])),
+                z_edge_180m: Some(f64::from(mp2_ok.z_edge_h[3])),
+                z_edge_blend: Some(compute_meso_z_edge_scalar(
+                    &mp2_ok.z_edge_h,
+                    "60m_180m_blend",
+                )),
+                sigma_60m_bps: Some(f64::from(mp2_ok.sigma_h[2])),
+                sigma_180m_bps: Some(f64::from(mp2_ok.sigma_h[3])),
+                p_liq50_1h_dir: s3_diag.base.p_liq_dir,
+                p_tox_dir: s3_diag.base.p_tox_dir,
+                atr15_bps: Some(atr0),
+                ridge_v_usdt: s3_diag.base.v_ridge,
+                p_whipsaw: s3_diag.p_whipsaw,
+                mae_q80_15m_bps: Some(mae0),
+            };
+            let p_dir = if entry_side.is_long() { p_l } else { p_s };
+            let ridge_val = diag.ridge_v_usdt.unwrap_or(0.0);
+            let p_whip = s3_diag.p_whipsaw.unwrap_or(0.0);
+            self.pending_open_side = Some(cand_side.to_string());
+            self.begin_position_state(
+                ctx,
+                cand_side,
+                entry_side.sign_i32(),
+                sp_t,
+                atr0,
+                diag,
+                -self.rt_fee_bp,
+                now_mono,
+                entry_bar_sec,
+            );
+            if let Some(st) = self.position_state.as_mut() {
+                st.sl_bps = stepper.sl_cap_bps;
+                st.stop_floor_bp = stepper.lock_floor_bp;
+                st.max_hold_sec = v5_bundle.policy_cfg.max_hold_sec;
+            }
+            self.last_v5_safe_mode = false;
+            self.last_v5_arena_rem_sec = Some(stepper.arena_rem_sec as f64);
+            self.v5_stepper = Some(stepper);
+            let reason = format!(
+                "{} {cand_side} z={aligned_z:+.3} v={ridge_val:+.3} whip={p_whip:.4}<={P_WHIPSAW_ENTRY_MAX:.4} p={p_dir:.3}",
+                self.track.as_str()
+            );
+            tracing::info!("[{}] ENTRY {reason} ({gate_reason})", self.actor_name);
+            return Some(ActionDecision::new(
+                cand_side,
+                (p_dir * 2.5).clamp(0.55, 0.99),
+                reason,
+            ));
         }
 
         let (permitted, gate_reason, aligned_z, diag) = evaluate_dual_track_entry_gate(
@@ -1979,7 +2284,7 @@ impl MesoMicroV2Strategy {
                 }
                 None
             }
-            StrategyTrack::Arm2HardMode2 => {
+            StrategyTrack::Arm2HardMode2 | StrategyTrack::ArmS3ExitV25 => {
                 // 1. Physical 2*ATR15 Hard Stop from t = 0.0s
                 if let Some(cap) = st.hard_sl_roe_100x_pct {
                     if u_roe_100x_pct <= cap {
@@ -2146,6 +2451,264 @@ impl MesoMicroV2Strategy {
                         }
                     }
                 }
+                None
+            }
+        }
+    }
+
+    /// `policy_version = 5` (`Arm_S3_Exit`) open-position manager powered by
+    /// `UnifiedV25PositionStepper`:
+    ///   - Maintains local virtual 60s shot-clock (`arena_rem_sec`) and local lock floor;
+    ///     NEVER emits `EXTEND` or server `LOCK` actions on the wire.
+    ///   - Proactively closes at strategy `max_hold_sec = 1800` and on `SAFE` mode virtual
+    ///     `ARENA_EXPIRED` (`<= 60s`).
+    ///   - Seamlessly takes over in-flight positions across hot restarts, entering `SAFE` mode
+    ///     if `MesoV25Packet` is unavailable.
+    fn manage_open_position_v5(
+        &mut self,
+        ctx: &TickInput<'_>,
+        ev: Option<&Micro1HzEval>,
+        now_mono: f64,
+        now_wall: f64,
+        now_sec: i64,
+    ) -> Option<ActionDecision> {
+        let v5_bundle = self.v5_bundle.clone()?;
+        let side_str = ctx.side.to_ascii_uppercase();
+        let side = match side_str.as_str() {
+            "LONG" => Side::Long,
+            "SHORT" => Side::Short,
+            _ => return None,
+        };
+        let rid = ctx.round_id;
+        let last_bar = ctx.bars.last();
+        let bar_sec = last_bar.map(|b| b.epoch_sec).unwrap_or(now_sec);
+
+        let fallback_px = if ctx.mark_price.is_finite() && ctx.mark_price > 0.0 {
+            ctx.mark_price
+        } else {
+            last_bar
+                .map(|b| b.close)
+                .filter(|&p| p.is_finite() && p > 0.0)
+                .unwrap_or(0.0)
+        };
+        let raw_bid = last_bar
+            .and_then(|b| b.bid)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .or_else(|| ev.map(|e| e.telem.bid).filter(|&v| v.is_finite() && v > 0.0))
+            .unwrap_or(fallback_px);
+        let raw_ask = last_bar
+            .and_then(|b| b.ask)
+            .filter(|&v| v.is_finite() && v >= raw_bid && v > 0.0)
+            .or_else(|| {
+                ev.map(|e| e.telem.ask)
+                    .filter(|&v| v.is_finite() && v >= raw_bid && v > 0.0)
+            })
+            .unwrap_or(raw_bid);
+        let (min_bid_t, max_ask_t) = match last_bar
+            .and_then(|b| self.subsec_extremes.get(&b.timestamp))
+            .copied()
+        {
+            Some((eb, ea)) if eb.is_finite() && ea.is_finite() && eb > 0.0 && ea >= eb => {
+                (raw_bid.min(eb), raw_ask.max(ea))
+            }
+            _ => (raw_bid, raw_ask),
+        };
+        let mid_t = 0.5 * (raw_bid + raw_ask);
+        let spread_bp_t = if raw_bid > 0.0 && raw_ask >= raw_bid && mid_t > 0.0 {
+            (raw_ask - raw_bid) / mid_t * 1e4
+        } else {
+            self.last_spread_bps.max(0.0)
+        };
+
+        let mp25 = self.meso_store.get_v25(&self.base_sym);
+
+        // Hot-restart takeover or round/side transition
+        let needs_init = match (&self.v5_stepper, &self.position_state) {
+            (None, _) => true,
+            (Some(st_v5), Some(st_pos)) => {
+                st_v5.side != side
+                    || (!st_pos.round_id.is_empty() && !rid.is_empty() && st_pos.round_id != rid)
+            }
+            (Some(st_v5), None) => st_v5.side != side,
+        };
+        if needs_init {
+            let entry_px = ctx
+                .entry_price
+                .filter(|&p| p.is_finite() && p > 0.0)
+                .unwrap_or(if side.is_long() { raw_ask } else { raw_bid });
+            if !(entry_px.is_finite() && entry_px > 0.0) {
+                return None;
+            }
+            let entry_sec = ctx
+                .entry_event_epoch
+                .map(|ep| ep.floor() as i64)
+                .unwrap_or(bar_sec);
+            let prior_hold = ((bar_sec - entry_sec).max(0) as f64).min(3600.0);
+            let valid_mp25 = mp25.as_deref().filter(|p| {
+                is_valid_meso_v25_step_packet(Some(p), now_wall, MAX_MESO_PACKET_AGE_SEC)
+            });
+            let atr0 = valid_mp25
+                .map(|p| p.atr15_bps)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(25.0);
+            let mae0 = valid_mp25
+                .map(|p| {
+                    f64::from(if side.is_long() {
+                        p.dn_q80[1]
+                    } else {
+                        p.up_q80[1]
+                    })
+                })
+                .filter(|&v| v.is_finite() && v >= 0.0)
+                .unwrap_or(20.0);
+
+            let mut stepper = match UnifiedV25PositionStepper::new(
+                v5_bundle.lifecycle_q_socket.clone(),
+                v5_bundle.policy_cfg.clone(),
+                side,
+                entry_sec,
+                entry_px,
+                entry_px,
+                spread_bp_t.max(0.0),
+                self.fee_bp,
+                atr0,
+                mae0,
+                MAX_QUOTE_GAP_SEC,
+                valid_mp25,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!("[{}] v2.5 takeover init failed: {err}", self.actor_name);
+                    return None;
+                }
+            };
+            // On hot-restart takeover of an already-running trade, anchor `prev_sec` at `bar_sec - 1`
+            // so the first post-restart tick runs normally without triggering a spurious FEED_GAP_END,
+            // while `entry_sec` preserves exact `hold_sec` toward `max_hold_sec = 1800`.
+            if entry_sec < bar_sec {
+                stepper.prev_sec = bar_sec - 1;
+            }
+            let diag = EntryGateDiag {
+                atr15_bps: Some(atr0),
+                p_whipsaw: valid_mp25.map(|p| f64::from(p.p_whipsaw)),
+                mae_q80_15m_bps: Some(mae0),
+                ..EntryGateDiag::default()
+            };
+            self.begin_position_state(
+                ctx,
+                &side_str,
+                side.sign_i32(),
+                spread_bp_t,
+                atr0,
+                diag,
+                -self.rt_fee_bp,
+                now_mono - prior_hold,
+                entry_sec,
+            );
+            if let Some(st) = self.position_state.as_mut() {
+                st.sl_bps = stepper.sl_cap_bps;
+                st.stop_floor_bp = stepper.lock_floor_bp;
+                st.max_hold_sec = v5_bundle.policy_cfg.max_hold_sec;
+            }
+            self.v5_stepper = Some(stepper);
+        }
+
+        // Determine monotonic 1Hz evaluation timestamp (allow feed-gap watchdog if wall clock > 180s)
+        let eval_sec = {
+            let st_v5 = self.v5_stepper.as_ref()?;
+            if bar_sec > st_v5.prev_sec {
+                bar_sec
+            } else if now_sec - st_v5.prev_sec > st_v5.max_quote_gap_sec {
+                now_sec
+            } else {
+                // Same 1s bar still accumulating subsec_extremes; wait for next 1Hz step.
+                return None;
+            }
+        };
+
+        let (z_dir_raw_t, z_reg_t) = match ev {
+            Some(e) if e.h2_penult.iter().all(|v| v.is_finite()) => {
+                v5_bundle.lifecycle_q_socket.precompute_h2_one(&e.h2_penult)
+            }
+            _ => ([f32::NAN; 16], [f32::NAN; 16]),
+        };
+
+        let step_res = {
+            let st_v5 = self.v5_stepper.as_mut()?;
+            st_v5.step_1hz(
+                eval_sec,
+                raw_bid,
+                raw_ask,
+                min_bid_t,
+                max_ask_t,
+                spread_bp_t,
+                &z_dir_raw_t,
+                &z_reg_t,
+                mp25.as_deref(),
+            )
+        };
+
+        match step_res {
+            Ok(Some(rec)) => {
+                self.last_v5_safe_mode = rec.safe_mode_triggered;
+                self.last_v5_arena_rem_sec = Some(0.0);
+                if let Some(st) = self.position_state.as_mut() {
+                    st.hold_elapsed_sec = rec.hold_sec.max(0) as f64;
+                    st.last_pos_net_bp = rec.trade_ret_bp;
+                    st.hwm_pos_net_bp = rec.mfe_net_roe_pct;
+                    st.mae_pos_net_bp = rec.mae_roe_pct;
+                    st.trail_armed = rec.trail_armed;
+                }
+                let detail = format!(
+                    "net_bp={:+.2} hold={}s ext={} safe={} fb={}",
+                    rec.trade_ret_bp,
+                    rec.hold_sec,
+                    rec.extend_count,
+                    rec.safe_mode_triggered,
+                    rec.meso_fallback_count,
+                );
+                Some(self.emit_exit(
+                    &side_str,
+                    rid,
+                    "CLOSE",
+                    0.95,
+                    &rec.end_reason,
+                    &detail,
+                    rec.trade_ret_bp,
+                    now_mono,
+                    now_wall,
+                ))
+            }
+            Ok(None) => {
+                if let Some(st_v5) = &self.v5_stepper {
+                    self.last_v5_safe_mode = st_v5.safe_mode_active;
+                    self.last_v5_arena_rem_sec = Some(st_v5.arena_rem_sec as f64);
+                    if let Some(st) = self.position_state.as_mut() {
+                        st.hold_elapsed_sec = (eval_sec - st_v5.entry_sec).max(0) as f64;
+                        st.last_pos_net_bp = st_v5.last_net_bp;
+                        st.hwm_pos_net_bp = st_v5.hwm_net_bp;
+                        st.raw_peak_net_bp = st_v5.hwm_net_bp;
+                        st.mae_pos_net_bp = st_v5.mae_net_bp;
+                        st.trail_armed = st_v5.lock_armed;
+                        st.stop_floor_bp = st_v5.lock_floor_bp;
+                        st.last_q_eval_bar_ts = last_bar
+                            .map(|b| b.timestamp.clone())
+                            .unwrap_or_default();
+                        if let Some(qv) = st_v5.last_q_values {
+                            st.last_q_values = qv.to_vec();
+                        }
+                    }
+                }
+                // Virtual EXTEND and local LOCK are handled strictly inside `UnifiedV25PositionStepper`;
+                // never spam server with `EXTEND` or `LOCK`.
+                None
+            }
+            Err(V25Error::NonMonotonicTimestamp { .. }) => None,
+            Err(err) => {
+                tracing::warn!(
+                    "[{}] v2.5 step_1hz warning at t={eval_sec}: {err}",
+                    self.actor_name
+                );
                 None
             }
         }

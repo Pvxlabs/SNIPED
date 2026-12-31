@@ -37,6 +37,7 @@ pub enum NpyData {
     F32(Vec<f32>),
     F64(Vec<f64>),
     I64(Vec<i64>),
+    U8(Vec<u8>),
     Str(String),
 }
 
@@ -52,6 +53,7 @@ impl NpyArray {
             NpyData::F32(_) => "float32",
             NpyData::F64(_) => "float64",
             NpyData::I64(_) => "int64",
+            NpyData::U8(_) => "uint8",
             NpyData::Str(_) => "unicode_str",
         }
     }
@@ -208,6 +210,18 @@ impl NpzArchive {
             name: key.to_string(),
             reason: "empty int64 scalar".to_string(),
         })
+    }
+
+    pub fn get_u8(&self, key: &str) -> Result<(&[usize], &[u8]), NpzError> {
+        let arr = self.get(key)?;
+        match &arr.data {
+            NpyData::U8(v) => Ok((&arr.shape, v.as_slice())),
+            _ => Err(NpzError::TypeMismatch {
+                name: key.to_string(),
+                expected: "uint8",
+                actual: arr.kind(),
+            }),
+        }
     }
 
     pub fn get_str(&self, key: &str) -> Result<&str, NpzError> {
@@ -447,6 +461,26 @@ fn parse_npy(name: &str, bytes: &[u8]) -> Result<NpyArray, NpzError> {
             out.push(i64::from_le_bytes(chunk));
         }
         NpyData::I64(out)
+    } else if descr == "<i4" || descr == "=i4" {
+        if payload.len() != actual_count * 4 {
+            return Err(NpzError::Npy {
+                name: name.to_string(),
+                reason: format!("i32 byte length {} != {}", payload.len(), actual_count * 4),
+            });
+        }
+        let mut out = Vec::with_capacity(actual_count);
+        for &chunk in payload.as_chunks::<4>().0 {
+            out.push(i64::from(i32::from_le_bytes(chunk)));
+        }
+        NpyData::I64(out)
+    } else if descr == "|u1" || descr == "<u1" || descr == "=u1" || descr == "|b1" {
+        if payload.len() != actual_count {
+            return Err(NpzError::Npy {
+                name: name.to_string(),
+                reason: format!("u8/bool byte length {} != {}", payload.len(), actual_count),
+            });
+        }
+        NpyData::U8(payload.to_vec())
     } else if let Some(rest) = descr.strip_prefix("<U").or_else(|| descr.strip_prefix("=U")) {
         let char_len: usize = rest.parse().map_err(|_| NpzError::Npy {
             name: name.to_string(),
@@ -858,6 +892,7 @@ impl NpzStreamReader {
                     NpyData::F32(_) => "float32",
                     NpyData::F64(_) => "float64",
                     NpyData::I64(_) => "int64",
+                    NpyData::U8(_) => "uint8",
                     NpyData::Str(_) => "unicode_str",
                 },
             }),
@@ -874,6 +909,7 @@ impl NpzStreamReader {
                     NpyData::F32(_) => "float32",
                     NpyData::F64(_) => "float64",
                     NpyData::I64(_) => "int64",
+                    NpyData::U8(_) => "uint8",
                     NpyData::Str(_) => "unicode_str",
                 },
             }),

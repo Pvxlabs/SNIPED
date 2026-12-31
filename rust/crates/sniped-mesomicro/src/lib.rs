@@ -9,3 +9,4 @@ pub mod npz;
 pub mod runtime;
 pub mod strategy;
 pub mod universe;
+pub mod v25;

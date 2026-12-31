@@ -32,8 +32,9 @@ use crate::strategy::{
 };
 use crate::universe::{
     normalize_sniped_pair, partition_symbol_shards, ACTOR_PREFIX, CLIENT_POLICY_VERSION,
-    RUNTIME_ENGINE_NAME, SYMBOL_SESSION_SHARD_SIZE,
+    CLIENT_POLICY_VERSION_V5, RUNTIME_ENGINE_NAME, SYMBOL_SESSION_SHARD_SIZE,
 };
+use crate::v25::{V25Bundle, P_WHIPSAW_ENTRY_MAX};
 
 pub const DEFAULT_WS_URL: &str = "ws://127.0.0.1:8000/api/v1/arena/agent/stream";
 
@@ -158,6 +159,91 @@ pub fn resolve_player_credentials(
     Ok((api_key, ws_url))
 }
 
+/// Resolve active policy version (`4` = legacy v4 Dual-Track rollback, `5` = MesoFM v2.5 + Arm_S3_Exit).
+/// Precedence: CLI `--policy-version` > process env `SNIPED_POLICY_VERSION` > `.env` file > default `5`.
+pub fn resolve_policy_version(cli_override: Option<u32>, env_file: &Path) -> Result<u32, String> {
+    let resolved = if let Some(v) = cli_override {
+        v
+    } else if let Ok(raw) = std::env::var("SNIPED_POLICY_VERSION") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            CLIENT_POLICY_VERSION_V5
+        } else {
+            trimmed
+                .parse::<u32>()
+                .map_err(|e| format!("Invalid SNIPED_POLICY_VERSION='{trimmed}': {e}"))?
+        }
+    } else {
+        let file_vars = parse_dotenv_file(env_file);
+        match file_vars
+            .get("SNIPED_POLICY_VERSION")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|e| format!("Invalid SNIPED_POLICY_VERSION='{raw}' in {}: {e}", env_file.display()))?,
+            None => CLIENT_POLICY_VERSION_V5,
+        }
+    };
+    match resolved {
+        CLIENT_POLICY_VERSION | CLIENT_POLICY_VERSION_V5 => Ok(resolved),
+        other => Err(format!(
+            "Unsupported SNIPED_POLICY_VERSION={other}; expected 4 (v4 rollback) or 5 (MesoFM v2.5 Arm_S3_Exit)"
+        )),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct V25ArtifactPaths {
+    pub meso_v25_npz: PathBuf,
+    pub coupling_v25_npz: PathBuf,
+    pub coupling_v25_manifest: PathBuf,
+    pub whipsaw_calibration_json: PathBuf,
+}
+
+pub fn resolve_v25_artifact_paths(
+    env_file: &Path,
+    cli_meso: Option<&Path>,
+    cli_coupling: Option<&Path>,
+    cli_manifest: Option<&Path>,
+    cli_calib: Option<&Path>,
+) -> V25ArtifactPaths {
+    let file_vars = parse_dotenv_file(env_file);
+    let pick = |cli: Option<&Path>, env_key: &str, default_name: &str| -> PathBuf {
+        if let Some(p) = cli {
+            return p.to_path_buf();
+        }
+        if let Ok(v) = std::env::var(env_key) {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v.trim());
+            }
+        }
+        if let Some(v) = file_vars.get(env_key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return PathBuf::from(v);
+        }
+        PathBuf::from(default_name)
+    };
+    V25ArtifactPaths {
+        meso_v25_npz: pick(cli_meso, "SNIPED_MESO_V25_NPZ", "mesofm_v2_5_frozen.npz"),
+        coupling_v25_npz: pick(
+            cli_coupling,
+            "SNIPED_COUPLING_V25_NPZ",
+            "coupling_v2_5_frozen.npz",
+        ),
+        coupling_v25_manifest: pick(
+            cli_manifest,
+            "SNIPED_COUPLING_V25_MANIFEST",
+            "coupling_v2_5_manifest.json",
+        ),
+        whipsaw_calibration_json: pick(
+            cli_calib,
+            "SNIPED_WHIPSAW_CALIBRATION_JSON",
+            "sep2026_p_whipsaw_calibration.json",
+        ),
+    }
+}
+
 pub fn build_symbol_ws_url(base_ws_url: &str, symbol: &str, lite: bool) -> Result<String, String> {
     let mut parsed =
         Url::parse(base_ws_url).map_err(|e| format!("Invalid base WS URL '{base_ws_url}': {e}"))?;
@@ -208,6 +294,10 @@ pub struct SymbolSessionSnapshot {
     pub meso_fresh: bool,
     pub z_meso: Option<f64>,
     pub ridge_v: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_whipsaw: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v5_safe_mode: Option<bool>,
     pub p_long: f64,
     pub p_short: f64,
     pub infer_last_ms: f64,
@@ -365,6 +455,10 @@ impl SymbolArenaSession {
             ridge_v: st
                 .last_ridge_v
                 .map(|v| (v * 10_000.0).round() / 10_000.0),
+            p_whipsaw: st
+                .last_p_whipsaw
+                .map(|v| (v * 1_000_000.0).round() / 1_000_000.0),
+            v5_safe_mode: st.is_v5().then_some(st.last_v5_safe_mode),
             p_long: (st.last_p_long * 10_000.0).round() / 10_000.0,
             p_short: (st.last_p_short * 10_000.0).round() / 10_000.0,
             infer_last_ms: st.last_infer_ms,
@@ -795,6 +889,10 @@ impl SymbolArenaSession {
             .get("events")
             .and_then(Value::as_array)
             .and_then(|evs| extract_entry_event_epoch(evs));
+        let entry_price = rnd
+            .get("entry_price")
+            .and_then(Value::as_f64)
+            .filter(|&p| p.is_finite() && p > 0.0);
 
         let decision = {
             let SessionMutableState {
@@ -821,6 +919,7 @@ impl SymbolArenaSession {
                 is_compression_override,
                 seconds_since_last_close,
                 entry_event_epoch,
+                entry_price,
                 bars,
             };
             strategy.on_tick(&tick_in, now_mono, now_wall)
@@ -1003,6 +1102,8 @@ impl SymbolArenaSession {
 
 pub struct MesoMicroV2PlayerRuntime {
     pub bundle: Arc<ShadowBundle>,
+    pub policy_version: u32,
+    pub v25_bundle: Option<Arc<V25Bundle>>,
     pub meso_store: MesoStateStore,
     pub meso_updater: Arc<CausalMeso5mUpdater>,
     pub group_a_coord: GroupAConcurrencyCoordinator,
@@ -1036,6 +1137,8 @@ impl MesoMicroV2PlayerRuntime {
         let target_base_syms = sessions.iter().map(|s| s.base_sym.clone()).collect();
         Ok(Self {
             bundle,
+            policy_version: CLIENT_POLICY_VERSION,
+            v25_bundle: None,
             meso_store,
             meso_updater,
             group_a_coord,
@@ -1050,6 +1153,12 @@ impl MesoMicroV2PlayerRuntime {
             stop_flag: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub fn with_v25(mut self, policy_version: u32, v25_bundle: Arc<V25Bundle>) -> Self {
+        self.policy_version = policy_version;
+        self.v25_bundle = Some(v25_bundle);
+        self
     }
 
     pub fn build_heartbeat(&self) -> Value {
@@ -1087,6 +1196,8 @@ impl MesoMicroV2PlayerRuntime {
 
         let (_, cycles_completed, last_cycle_utc, last_cycle_ms, last_compute_only_ms) =
             self.meso_store.telemetry(now_ms);
+        let (v25_fresh_n, v25_active_n, v25_inactive_n, v25_barrier_ms) =
+            self.meso_store.v25_telemetry(now_ms);
         let (meso_full_10800_n, meso_min_bars, meso_max_bars, meso_comp_bytes) =
             self.meso_updater.loaded_bars_summary(&self.target_base_syms);
         let meso_cache_mb = ((meso_comp_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
@@ -1098,8 +1209,8 @@ impl MesoMicroV2PlayerRuntime {
 
         json!({
             "player": ACTOR_PREFIX,
-            "policy_version": CLIENT_POLICY_VERSION,
-            "runtime_version": "4.1.0",
+            "policy_version": self.policy_version,
+            "runtime_version": if self.policy_version >= CLIENT_POLICY_VERSION_V5 { "5.0.0" } else { "4.1.0" },
             "runtime_engine": RUNTIME_ENGINE_NAME,
             "meso_history_bars": MESO_HISTORY_BARS,
             "torch_loaded": false,
@@ -1108,6 +1219,9 @@ impl MesoMicroV2PlayerRuntime {
             "updated_at_utc": utc_now_iso(),
             "uptime_sec": (now_mono * 10.0).round() / 10.0,
             "bundle_sha256": self.bundle.models_npz_sha256,
+            "meso_v25_sha256": self.v25_bundle.as_ref().map(|b| b.meso_v25_npz_sha256.as_str()),
+            "coupling_v25_sha256": self.v25_bundle.as_ref().map(|b| b.coupling_v25_npz_sha256.as_str()),
+            "p_whipsaw_entry_max": self.v25_bundle.as_ref().map(|_| P_WHIPSAW_ENTRY_MAX),
             "health": {
                 "rss_mb": rss_mb,
                 "peak_rss_mb": peak_rss_mb,
@@ -1120,6 +1234,10 @@ impl MesoMicroV2PlayerRuntime {
                 "ws_total": self.sessions.len(),
                 "bbo_live": bbo_live_n,
                 "fresh_meso": meso_fresh_n,
+                "v25_barrier_fresh": v25_fresh_n,
+                "v25_barrier_active": v25_active_n,
+                "v25_barrier_inactive": v25_inactive_n,
+                "v25_barrier_ts_utc": v25_barrier_ms.and_then(ms_to_utc_iso),
                 "meso_cycles_completed": cycles_completed,
                 "meso_last_cycle_utc": last_cycle_utc,
                 "meso_last_cycle_ms": (last_cycle_ms * 100.0).round() / 100.0,
@@ -1194,6 +1312,48 @@ impl MesoMicroV2PlayerRuntime {
                 tokio::select! {
                     _ = self.stop_notify.notified() => break,
                     _ = tokio::time::sleep(Duration::from_secs_f64(sleep_s)) => {}
+                }
+                continue;
+            }
+
+            if self.meso_updater.has_v25() {
+                match self
+                    .meso_updater
+                    .refresh_5m_v25_barrier(&self.target_base_syms, Some(cur_5m_boundary))
+                    .await
+                {
+                    Ok((v2_pkts, v25_snap, total_ms, compute_ms)) => {
+                        let active_n = v25_snap.active_symbols;
+                        let inactive_n = v25_snap.inactive_symbols;
+                        let barrier_ts = v25_snap.t_barrier_ms;
+                        self.meso_store.swap_v25_barrier_snapshot(
+                            v2_pkts,
+                            v25_snap,
+                            total_ms,
+                            compute_ms,
+                            utc_now_iso(),
+                        );
+                        last_target_5m_ms = cur_5m_boundary;
+                        let (rss_mb, _) = read_proc_rss_mb_async().await;
+                        tracing::info!(
+                            "[MESOMICRO-V2.5 BARRIER] Atomic swap active={active_n}/{} inactive={inactive_n} @ {:?} in {total_ms:.1}ms (pure_rust_compute={compute_ms:.2}ms, RSS={rss_mb:.1}MB)",
+                            self.target_base_syms.len(),
+                            ms_to_utc_iso(barrier_ts),
+                        );
+                        if active_n < self.target_base_syms.len() {
+                            tokio::select! {
+                                _ = self.stop_notify.notified() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(12)) => {}
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!("[MESOMICRO-V2.5 BARRIER] refresh error: {err}");
+                        tokio::select! {
+                            _ = self.stop_notify.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                    }
                 }
                 continue;
             }
@@ -1278,32 +1438,60 @@ impl MesoMicroV2PlayerRuntime {
 
     pub async fn run(self: Arc<Self>) -> Result<(), String> {
         // Initial causal 5m MesoFM warmup BEFORE opening Arena WS trading sessions
-        let (pkts, warmup_total_ms, warmup_compute_ms) = self
-            .meso_updater
-            .warmup_all(&self.target_base_syms, None, true)
-            .await;
-        let latest_bar = pkts
-            .values()
-            .next()
-            .and_then(|p| ms_to_utc_iso(p.bar_close_ts_ms))
-            .unwrap_or_else(|| "none".to_string());
-        let pkts_n = pkts.len();
-        self.meso_store.update_many(
-            pkts,
-            warmup_total_ms,
-            warmup_compute_ms,
-            utc_now_iso(),
-        );
-        let (rss_mb, _) = read_proc_rss_mb_async().await;
-        let (full_10800_n, min_bars, max_bars, comp_bytes) =
-            self.meso_updater.loaded_bars_summary(&self.target_base_syms);
-        tracing::info!(
-            "[MESOMICRO-V2 MESO] Initial warmup ready: {pkts_n}/{} symbols, 1m_history={full_10800_n}/{} @ {} bars (min={min_bars}, max={max_bars}, cache={:.2}MB) in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, latest={latest_bar}, RSS={rss_mb:.1}MB)",
-            self.target_base_syms.len(),
-            self.target_base_syms.len(),
-            MESO_HISTORY_BARS,
-            (comp_bytes as f64) / (1024.0 * 1024.0),
-        );
+        if self.meso_updater.has_v25() {
+            let (v2_pkts, v25_snap, warmup_total_ms, warmup_compute_ms) = self
+                .meso_updater
+                .warmup_all_v25_barrier(&self.target_base_syms, None, true)
+                .await?;
+            let active_n = v25_snap.active_symbols;
+            let inactive_n = v25_snap.inactive_symbols;
+            let latest_bar = ms_to_utc_iso(v25_snap.t_barrier_ms)
+                .unwrap_or_else(|| "none".to_string());
+            self.meso_store.swap_v25_barrier_snapshot(
+                v2_pkts,
+                v25_snap,
+                warmup_total_ms,
+                warmup_compute_ms,
+                utc_now_iso(),
+            );
+            let (rss_mb, _) = read_proc_rss_mb_async().await;
+            let (full_10800_n, min_bars, max_bars, comp_bytes) =
+                self.meso_updater.loaded_bars_summary(&self.target_base_syms);
+            tracing::info!(
+                "[MESOMICRO-V2.5 BARRIER] Initial warmup ready: active={active_n}/{} inactive={inactive_n}, 1m_history={full_10800_n}/{} @ {} bars (min={min_bars}, max={max_bars}, cache={:.2}MB) in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, barrier={latest_bar}, RSS={rss_mb:.1}MB)",
+                self.target_base_syms.len(),
+                self.target_base_syms.len(),
+                MESO_HISTORY_BARS,
+                (comp_bytes as f64) / (1024.0 * 1024.0),
+            );
+        } else {
+            let (pkts, warmup_total_ms, warmup_compute_ms) = self
+                .meso_updater
+                .warmup_all(&self.target_base_syms, None, true)
+                .await;
+            let latest_bar = pkts
+                .values()
+                .next()
+                .and_then(|p| ms_to_utc_iso(p.bar_close_ts_ms))
+                .unwrap_or_else(|| "none".to_string());
+            let pkts_n = pkts.len();
+            self.meso_store.update_many(
+                pkts,
+                warmup_total_ms,
+                warmup_compute_ms,
+                utc_now_iso(),
+            );
+            let (rss_mb, _) = read_proc_rss_mb_async().await;
+            let (full_10800_n, min_bars, max_bars, comp_bytes) =
+                self.meso_updater.loaded_bars_summary(&self.target_base_syms);
+            tracing::info!(
+                "[MESOMICRO-V2 MESO] Initial warmup ready: {pkts_n}/{} symbols, 1m_history={full_10800_n}/{} @ {} bars (min={min_bars}, max={max_bars}, cache={:.2}MB) in {warmup_total_ms:.1}ms (pure_rust_compute={warmup_compute_ms:.2}ms, latest={latest_bar}, RSS={rss_mb:.1}MB)",
+                self.target_base_syms.len(),
+                self.target_base_syms.len(),
+                MESO_HISTORY_BARS,
+                (comp_bytes as f64) / (1024.0 * 1024.0),
+            );
+        }
         let _ = self.write_heartbeat_atomic_async().await;
 
         let rt_for_sig = self.clone();

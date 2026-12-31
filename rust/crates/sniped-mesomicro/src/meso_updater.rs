@@ -9,7 +9,7 @@
 //!   - Caps `tail_dir/<SYM>.npz` at `<= MESO_HISTORY_BARS` (`10,800`) bars via `trim_raw_1m_history`
 //!     before atomic persistence so disk and RAM remain bounded indefinitely.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,12 +20,26 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::kernels::regime::{Raw1mCandles, FIVE_MIN_MS, ONE_MIN_MS, TS_VAL_END_MS};
-use crate::models::{compute_symbol_5m_packets, ShadowBundle};
+use crate::kernels::regime::{
+    compute_clock_features, compute_regime_features_v2_step3, prepare_1m_arrays, resample_from_1m,
+    PreparedTfBars, Raw1mCandles, FIVE_MIN_MS, N_REGIME_FEAT_STEP3, ONE_MIN_MS, TS_VAL_END_MS,
+};
+use crate::kernels::smc::{compute_tf_features_v2_step2, N_TF_FEAT_STEP2};
+use crate::models::{compute_symbol_5m_packets, MesoFMV2Step4, ShadowBundle, N_CTX_FEAT_STEP2};
 use crate::npz::{write_compressed_npz_1d_atomic, NpyWriteSlice, NpzArchive, NpzStreamReader};
-use crate::strategy::{MesoLivePacket, MESO_HISTORY_BARS};
+use crate::strategy::{MesoLivePacket, MesoV25BarrierSnapshot, MESO_HISTORY_BARS};
+use crate::v25::features::{
+    compute_loo_cross_sectional_features_10, compute_rwa_session_gap_features_8,
+    compute_symbol_xsec_causal_inputs, SymXsecCausalSeries,
+};
+use crate::v25::models::MesoFMV25;
+use crate::v25::stepper::MesoV25Packet;
+use crate::v25::{V25Bundle, N_REGIME_FEAT_V25};
 
 pub const MIN_MESO_WARMUP_BARS: usize = 480;
+/// Opus 5.5 Red Line #3: strict 15-second barrier fetch timeout per symbol.
+/// Any symbol timing out (`>15s`) is marked `inactive` at `t_barrier_ms` (never substitutes stale bars).
+pub const BARRIER_FETCH_TIMEOUT_SEC: u64 = 15;
 const MAX_BACKFILL_PAGES: usize = 16;
 const PER_SYMBOL_BACKFILL_TIMEOUT_SEC: u64 = 45;
 const PUBLIC_BINANCE_KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
@@ -268,6 +282,384 @@ fn clamp_backfill_start_ms(raw_start_open_ms: i64, cutoff_1m_close_ms: i64) -> i
     raw_start_open_ms.max(window_floor).max(TS_VAL_END_MS)
 }
 
+/// Compact (~8.5 KB) per-symbol feature payload retained across the 72-symbol synchronized
+/// `t_barrier_ms` barrier while the `10,800`-bar `Raw1mCandles` buffer is dropped immediately.
+#[derive(Debug, Clone)]
+pub struct PreparedV25BarrierSymbol {
+    pub symbol: String,
+    pub t_dec_ms: i64,
+    pub atr15_bps: f32,
+    pub x1: Vec<f32>,
+    pub x3: Vec<f32>,
+    pub x5: Vec<f32>,
+    pub x15: Vec<f32>,
+    pub x_ctx: [f32; N_CTX_FEAT_STEP2],
+    pub x_regime_20: [f32; N_REGIME_FEAT_STEP3],
+    pub rwa_gap8: [f32; 8],
+}
+
+fn searchsorted_right_ms(sorted: &[i64], target: i64) -> isize {
+    let idx = sorted.partition_point(|&x| x <= target);
+    (idx as isize) - 1
+}
+
+/// Extract shared multi-TF SMC+ClearAir + `x_ctx(32)` + `x_regime(20)` + `rwa_gap8(8)` +
+/// single-epoch `SymXsecCausalSeries` for `symbol` strictly aligned to exact `t_barrier_ms`.
+///
+/// Returns `None` if `raw_1m` does not have a freshly closed aligned bar at exact `t_barrier_ms`
+/// (never substitutes an older `t_barrier_ms - 5m` bar).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_symbol_v25_barrier_features(
+    raw_1m: &Raw1mCandles,
+    symbol: &str,
+    fee_rt_bps: f64,
+    t_barrier_ms: i64,
+    seq_len_1m: usize,
+    seq_len_3m: usize,
+    seq_len_5m: usize,
+    seq_len_15m: usize,
+) -> Option<(PreparedV25BarrierSymbol, SymXsecCausalSeries)> {
+    let n_valid = raw_1m
+        .open_time_ms
+        .partition_point(|&ts| ts + ONE_MIN_MS <= t_barrier_ms);
+    if n_valid < MIN_MESO_WARMUP_BARS {
+        return None;
+    }
+
+    let owned_prefix;
+    let slice_ref: &Raw1mCandles = if n_valid == raw_1m.open_time_ms.len() {
+        raw_1m
+    } else {
+        owned_prefix = Raw1mCandles {
+            open_time_ms: raw_1m.open_time_ms[..n_valid].to_vec(),
+            open: raw_1m.open[..n_valid].to_vec(),
+            high: raw_1m.high[..n_valid].to_vec(),
+            low: raw_1m.low[..n_valid].to_vec(),
+            close: raw_1m.close[..n_valid].to_vec(),
+            volume: raw_1m.volume[..n_valid].to_vec(),
+            quote_volume: raw_1m.quote_volume.as_ref().map(|v| v[..n_valid].to_vec()),
+            taker_buy_base_vol: raw_1m
+                .taker_buy_base_vol
+                .as_ref()
+                .map(|v| v[..n_valid].to_vec()),
+            trade_count: raw_1m.trade_count.as_ref().map(|v| v[..n_valid].to_vec()),
+        };
+        &owned_prefix
+    };
+
+    let bars_1m = prepare_1m_arrays(slice_ref, 5);
+    let bars_3m = resample_from_1m(&bars_1m, 3);
+    let bars_5m = resample_from_1m(&bars_1m, 5);
+    let bars_15m = resample_from_1m(&bars_1m, 15);
+    let bars_60m = resample_from_1m(&bars_1m, 60);
+    if bars_5m.close_ts.is_empty() {
+        return None;
+    }
+
+    let run_smc = |b: &PreparedTfBars, tf_min: i32| -> (Vec<f32>, Vec<f32>) {
+        let n = b.ts.len();
+        let mut feat = vec![0.0f32; n * N_TF_FEAT_STEP2];
+        let mut atr = vec![0.0f32; n];
+        if n > 0 {
+            compute_tf_features_v2_step2(
+                &b.o,
+                &b.h,
+                &b.l,
+                &b.c,
+                &b.v,
+                &b.qv,
+                &b.tbv,
+                &b.tcnt,
+                b.has_tcnt,
+                tf_min,
+                &mut feat,
+                &mut atr,
+            );
+        }
+        (feat, atr)
+    };
+
+    let (feat1, atr1) = run_smc(&bars_1m, 1);
+    let (feat3, atr3) = run_smc(&bars_3m, 3);
+    let (feat5, atr5) = run_smc(&bars_5m, 5);
+    let (feat15, atr15) = run_smc(&bars_15m, 15);
+    let (feat60, atr60) = run_smc(&bars_60m, 60);
+
+    let l1 = seq_len_1m as isize;
+    let l3 = seq_len_3m as isize;
+    let l5 = seq_len_5m as isize;
+    let l15 = seq_len_15m as isize;
+
+    let mut t_dec_v = Vec::new();
+    let mut i1_v = Vec::new();
+    let mut i3_v = Vec::new();
+    let mut i5_v = Vec::new();
+    let mut i15_v = Vec::new();
+    let mut i60_v = Vec::new();
+
+    for &td in &bars_5m.close_ts {
+        if td > t_barrier_ms {
+            break;
+        }
+        let idx1 = searchsorted_right_ms(&bars_1m.close_ts, td);
+        let idx3 = searchsorted_right_ms(&bars_3m.close_ts, td);
+        let idx5 = searchsorted_right_ms(&bars_5m.close_ts, td);
+        let idx15 = searchsorted_right_ms(&bars_15m.close_ts, td);
+        let idx60 = searchsorted_right_ms(&bars_60m.close_ts, td);
+
+        if idx1 < l1 - 1 || idx3 < l3 - 1 || idx5 < l5 - 1 || idx15 < l15 - 1 || idx60 < 8 {
+            continue;
+        }
+        let u1 = idx1 as usize;
+        let u3 = idx3 as usize;
+        let u5 = idx5 as usize;
+        let u15 = idx15 as usize;
+        let u60 = idx60 as usize;
+
+        let fresh = bars_1m.close_ts[u1] == td
+            && (td - bars_3m.close_ts[u3]) < 3 * ONE_MIN_MS
+            && (td - bars_5m.close_ts[u5]) < 5 * ONE_MIN_MS
+            && (td - bars_15m.close_ts[u15]) < 15 * ONE_MIN_MS
+            && (td - bars_60m.close_ts[u60]) < 60 * ONE_MIN_MS;
+        if fresh {
+            t_dec_v.push(td);
+            i1_v.push(u1);
+            i3_v.push(u3);
+            i5_v.push(u5);
+            i15_v.push(u15);
+            i60_v.push(u60);
+        }
+    }
+
+    let m_all = t_dec_v.len();
+    if m_all == 0 {
+        return None;
+    }
+    let k_last = m_all - 1;
+    // Strict barrier alignment: never substitute an older bar when `t_barrier_ms` is missing!
+    if t_dec_v[k_last] != t_barrier_ms {
+        return None;
+    }
+
+    let a15_all: Vec<f32> = i15_v.iter().map(|&u| atr15[u]).collect();
+    let ofi15_bar: Vec<f32> = (0..bars_15m.c.len())
+        .map(|u| feat15[u * N_TF_FEAT_STEP2])
+        .collect();
+    let mut x_regime_all = vec![0.0f32; m_all * N_REGIME_FEAT_STEP3];
+    compute_regime_features_v2_step3(
+        &bars_1m.h,
+        &bars_1m.l,
+        &bars_1m.c,
+        &bars_1m.v,
+        &bars_1m.qv,
+        &bars_5m.o,
+        &bars_5m.h,
+        &bars_5m.l,
+        &bars_5m.c,
+        &bars_5m.qv,
+        &bars_15m.c,
+        &ofi15_bar,
+        &t_dec_v,
+        &i1_v,
+        &i5_v,
+        &i15_v,
+        &a15_all,
+        fee_rt_bps,
+        &mut x_regime_all,
+    );
+
+    let u1 = i1_v[k_last];
+    let u3 = i3_v[k_last];
+    let u5 = i5_v[k_last];
+    let u15 = i15_v[k_last];
+    let u60 = i60_v[k_last];
+    let a15 = a15_all[k_last];
+
+    let rwa_gap8_vec =
+        compute_rwa_session_gap_features_8(&[t_barrier_ms], &[u1], &bars_1m).ok()?;
+    let xsec_series =
+        compute_symbol_xsec_causal_inputs(&[t_barrier_ms], &[u1], &[a15], &bars_1m).ok()?;
+
+    let clock_feats = compute_clock_features(&[t_barrier_ms], fee_rt_bps);
+    let f1 = &feat1[u1 * N_TF_FEAT_STEP2..(u1 + 1) * N_TF_FEAT_STEP2];
+    let f3 = &feat3[u3 * N_TF_FEAT_STEP2..(u3 + 1) * N_TF_FEAT_STEP2];
+    let f5 = &feat5[u5 * N_TF_FEAT_STEP2..(u5 + 1) * N_TF_FEAT_STEP2];
+    let f15 = &feat15[u15 * N_TF_FEAT_STEP2..(u15 + 1) * N_TF_FEAT_STEP2];
+    let f60 = &feat60[u60 * N_TF_FEAT_STEP2..(u60 + 1) * N_TF_FEAT_STEP2];
+
+    let a1 = atr1[u1];
+    let a3 = atr3[u3];
+    let a5 = atr5[u5];
+    let a60 = atr60[u60];
+    let denom15 = a15.max(0.5);
+    let denom60 = a60.max(0.5);
+    let sqrt15 = 15.0f64.sqrt() as f32;
+    let sqrt5 = 5.0f64.sqrt() as f32;
+    let sqrt3 = 3.0f64.sqrt() as f32;
+
+    let mut x_ctx = [0.0f32; N_CTX_FEAT_STEP2];
+    x_ctx[0] = f60[11];
+    x_ctx[1] = f60[12];
+    x_ctx[2] = f60[4];
+    x_ctx[3] = f60[5];
+    x_ctx[4] = f60[6];
+    x_ctx[5] = f60[0];
+    x_ctx[6] = f1[0] - f15[0];
+    x_ctx[7] = f3[0] - f15[0];
+    x_ctx[8] = f5[0] - f15[0];
+    x_ctx[9] = f5[1] - f15[1];
+    x_ctx[10] = f5[13] - f15[13];
+    x_ctx[11] = f5[4] - f15[4];
+    x_ctx[12] = ((a1 * sqrt15) / denom15 - 1.0).clamp(-0.9, 3.0);
+    x_ctx[13] = ((a3 * sqrt5) / denom15 - 1.0).clamp(-0.9, 3.0);
+    x_ctx[14] = ((a5 * sqrt3) / denom15 - 1.0).clamp(-0.9, 3.0);
+    x_ctx[15] = ((a15 * 2.0) / denom60 - 1.0).clamp(-0.9, 3.0);
+    x_ctx[16..24].copy_from_slice(&f60[26..34]);
+    x_ctx[24..32].copy_from_slice(&clock_feats[0]);
+
+    let mut x_regime_20 = [0.0f32; N_REGIME_FEAT_STEP3];
+    x_regime_20.copy_from_slice(
+        &x_regime_all[k_last * N_REGIME_FEAT_STEP3..(k_last + 1) * N_REGIME_FEAT_STEP3],
+    );
+
+    let x1 = feat1[(u1 + 1 - seq_len_1m) * N_TF_FEAT_STEP2..(u1 + 1) * N_TF_FEAT_STEP2].to_vec();
+    let x3 = feat3[(u3 + 1 - seq_len_3m) * N_TF_FEAT_STEP2..(u3 + 1) * N_TF_FEAT_STEP2].to_vec();
+    let x5 = feat5[(u5 + 1 - seq_len_5m) * N_TF_FEAT_STEP2..(u5 + 1) * N_TF_FEAT_STEP2].to_vec();
+    let x15 =
+        feat15[(u15 + 1 - seq_len_15m) * N_TF_FEAT_STEP2..(u15 + 1) * N_TF_FEAT_STEP2].to_vec();
+
+    Some((
+        PreparedV25BarrierSymbol {
+            symbol: symbol.to_string(),
+            t_dec_ms: t_barrier_ms,
+            atr15_bps: a15,
+            x1,
+            x3,
+            x5,
+            x15,
+            x_ctx,
+            x_regime_20,
+            rwa_gap8: rwa_gap8_vec[0],
+        },
+        xsec_series,
+    ))
+}
+
+/// Complete the synchronized `t_barrier_ms` cross-sectional pass across all symbols:
+/// computes LOO `xsec10` once over `xsec_by_sym` (with timed-out/missing symbols explicitly
+/// marked `inactive`), then runs both `MesoFMV25` and companion `MesoFMV2Step4` forward passes
+/// for all active symbols and packages an atomic `MesoV25BarrierSnapshot`.
+pub fn finalize_v25_barrier_snapshot(
+    v4_model: &MesoFMV2Step4,
+    v25_model: &MesoFMV25,
+    t_barrier_ms: i64,
+    target_base_syms: &[String],
+    prepared_active: &HashMap<String, PreparedV25BarrierSymbol>,
+    xsec_by_sym: &HashMap<String, SymXsecCausalSeries>,
+) -> Result<(HashMap<String, MesoLivePacket>, MesoV25BarrierSnapshot), String> {
+    let mut sym_inputs = Vec::with_capacity(target_base_syms.len());
+    for sym in target_base_syms {
+        if let Some(s) = xsec_by_sym.get(sym) {
+            sym_inputs.push(s.clone());
+        } else {
+            sym_inputs.push(SymXsecCausalSeries::inactive_at(t_barrier_ms));
+        }
+    }
+    let xsec10_by_idx = compute_loo_cross_sectional_features_10(&[t_barrier_ms], &sym_inputs);
+
+    let computed_at_ms = now_epoch_ms();
+    let mut v2_packets = HashMap::with_capacity(prepared_active.len());
+    let mut v25_packets = HashMap::with_capacity(prepared_active.len());
+
+    for (sym_idx, sym) in target_base_syms.iter().enumerate() {
+        let Some(prep) = prepared_active.get(sym) else {
+            continue;
+        };
+        let xsec_row = xsec10_by_idx
+            .get(sym_idx)
+            .and_then(|rows| rows.first())
+            .copied()
+            .unwrap_or([0.0f32; 10]);
+
+        let mut x_regime_28 = [0.0f32; N_REGIME_FEAT_V25];
+        x_regime_28[0..N_REGIME_FEAT_STEP3].copy_from_slice(&prep.x_regime_20);
+        x_regime_28[N_REGIME_FEAT_STEP3..N_REGIME_FEAT_V25].copy_from_slice(&prep.rwa_gap8);
+
+        let t0 = Instant::now();
+        let out_v25 = v25_model.forward_one(
+            &prep.x1,
+            &prep.x3,
+            &prep.x5,
+            &prep.x15,
+            &prep.x_ctx,
+            &x_regime_28,
+            &xsec_row,
+        );
+        let out_v4 = v4_model.forward_one(
+            &prep.x1,
+            &prep.x3,
+            &prep.x5,
+            &prep.x15,
+            &prep.x_ctx,
+            &prep.x_regime_20,
+        );
+        let infer_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let v25_pkt = MesoV25Packet {
+            symbol: sym.clone(),
+            bar_close_ts_ms: t_barrier_ms,
+            computed_at_ms,
+            infer_ms: (infer_ms * 1000.0).round() / 1000.0,
+            atr15_bps: f64::from(prep.atr15_bps),
+            z_meso: out_v25.z_meso,
+            z_regime: out_v25.z_regime,
+            mu_ret_bps: out_v25.mu_ret_bps,
+            sigma_ret_bps: out_v25.sigma_ret_bps,
+            z_edge_h: out_v25.z_edge_h,
+            up_q50: out_v25.up_q50_bps,
+            up_q80: out_v25.up_q80_bps,
+            dn_q50: out_v25.dn_q50_bps,
+            dn_q80: out_v25.dn_q80_bps,
+            p_liq50_1h: out_v25.p_liq50_1h,
+            p_tox: out_v25.p_tox,
+            p_whipsaw: out_v25.p_whipsaw,
+            xsec10: xsec_row,
+            rwa_gap8: prep.rwa_gap8,
+        };
+        v25_packets.insert(sym.clone(), Arc::new(v25_pkt));
+
+        v2_packets.insert(
+            sym.clone(),
+            MesoLivePacket {
+                symbol: sym.clone(),
+                bar_close_ts_ms: t_barrier_ms,
+                computed_at_ms,
+                infer_ms: (infer_ms * 1000.0).round() / 1000.0,
+                z_meso: out_v4.z_meso,
+                z_regime: out_v4.z_regime,
+                z_edge_h: out_v4.z_edge_h,
+                mu_h: out_v4.mu_ret_bps,
+                sigma_h: out_v4.sigma_ret_bps,
+                p_liq50_1h: out_v4.p_liq50_1h,
+                p_liq50_3h: out_v4.p_liq50_3h,
+                p_tox: out_v4.p_tox,
+                atr15_bps: f64::from(prep.atr15_bps),
+            },
+        );
+    }
+
+    let active_symbols = v25_packets.len();
+    let inactive_symbols = target_base_syms.len().saturating_sub(active_symbols);
+    let snap = MesoV25BarrierSnapshot {
+        t_barrier_ms,
+        computed_at_ms,
+        active_symbols,
+        inactive_symbols,
+        packets: v25_packets,
+    };
+    Ok((v2_packets, snap))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SymHistoryMeta {
     loaded_bars: usize,
@@ -277,6 +669,7 @@ struct SymHistoryMeta {
 
 pub struct CausalMeso5mUpdater {
     bundle: Arc<ShadowBundle>,
+    v25_bundle: Option<Arc<V25Bundle>>,
     seed_npz_path: PathBuf,
     tail_dir: PathBuf,
     http: Client,
@@ -291,22 +684,41 @@ impl CausalMeso5mUpdater {
         seed_npz_path: PathBuf,
         tail_dir: PathBuf,
     ) -> Result<Self, String> {
+        Self::new_internal(bundle, None, seed_npz_path, tail_dir)
+    }
+
+    pub fn new_with_v25(
+        bundle: Arc<ShadowBundle>,
+        v25_bundle: Arc<V25Bundle>,
+        seed_npz_path: PathBuf,
+        tail_dir: PathBuf,
+    ) -> Result<Self, String> {
+        Self::new_internal(bundle, Some(v25_bundle), seed_npz_path, tail_dir)
+    }
+
+    fn new_internal(
+        bundle: Arc<ShadowBundle>,
+        v25_bundle: Option<Arc<V25Bundle>>,
+        seed_npz_path: PathBuf,
+        tail_dir: PathBuf,
+    ) -> Result<Self, String> {
         assert_safe_player_path(&tail_dir)?;
         fs::create_dir_all(&tail_dir)
             .map_err(|e| format!("Failed to create tail dir {}: {e}", tail_dir.display()))?;
         let http = Client::builder()
-            .user_agent("orion-mesomicro-v2-rust-updater/1.1")
+            .user_agent("orion-mesomicro-v2-rust-updater/1.2")
             .timeout(Duration::from_secs(12))
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
         let http_direct = Client::builder()
-            .user_agent("orion-mesomicro-v2-rust-updater/1.1")
+            .user_agent("orion-mesomicro-v2-rust-updater/1.2")
             .no_proxy()
             .timeout(Duration::from_secs(12))
             .build()
             .map_err(|e| format!("Failed to initialize direct HTTP client: {e}"))?;
         Ok(Self {
             bundle,
+            v25_bundle,
             seed_npz_path,
             tail_dir,
             http,
@@ -314,6 +726,10 @@ impl CausalMeso5mUpdater {
             limiter: PublicRateLimiter::new(3.5),
             meta_by_sym: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn has_v25(&self) -> bool {
+        self.v25_bundle.is_some()
     }
 
     /// Returns `(symbols_at_full_cap, min_loaded_bars, max_loaded_bars, resident_meta_bytes)`.
@@ -1006,6 +1422,465 @@ impl CausalMeso5mUpdater {
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         (out, total_ms, compute_ms)
+    }
+
+    async fn fetch_delta_1m_barrier(
+        &self,
+        sym: &str,
+        start_open_ms: i64,
+        cutoff_1m_close_ms: i64,
+        timeout_sec: u64,
+    ) -> Result<Raw1mCandles, bool> {
+        let Some(meta) = self.bundle.universe_meta_72.get(sym) else {
+            return Ok(Raw1mCandles::default());
+        };
+        let clamped_start = clamp_backfill_start_ms(start_open_ms, cutoff_1m_close_ms);
+        if clamped_start > cutoff_1m_close_ms - ONE_MIN_MS {
+            return Ok(Raw1mCandles::default());
+        }
+        let fut = async {
+            match self
+                .fetch_binance_1m(&meta.binance_symbol, clamped_start, cutoff_1m_close_ms)
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::info!(
+                        "[MESOMICRO-V2.5 BARRIER][{sym}] Binance 1m warning ({err}); Bitget fallback"
+                    );
+                    match self
+                        .fetch_bitget_1m_fallback(
+                            &meta.bitget_symbol,
+                            clamped_start,
+                            cutoff_1m_close_ms,
+                        )
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(err2) => {
+                            tracing::warn!(
+                                "[MESOMICRO-V2.5 BARRIER][{sym}] Bitget 1m fallback warning: {err2}"
+                            );
+                            Raw1mCandles::default()
+                        }
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(timeout_sec), fut).await {
+            Ok(candles) => Ok(candles),
+            Err(_) => {
+                tracing::warn!(
+                    "[MESOMICRO-V2.5 BARRIER][{sym}] fetch timed out after {timeout_sec}s -> marking inactive at barrier"
+                );
+                Err(true)
+            }
+        }
+    }
+
+    fn discover_offline_barrier_ms(&self, target_base_syms: &[String], cutoff_5m_ms: i64) -> i64 {
+        let mut seed_stream = if self.seed_npz_path.is_file() {
+            NpzStreamReader::open(&self.seed_npz_path).ok()
+        } else {
+            None
+        };
+        let mut max_5m_ms: Option<i64> = None;
+        for sym in target_base_syms {
+            let tail_path = self.tail_dir.join(format!("{sym}.npz"));
+            let mut last_open: Option<i64> = None;
+            if tail_path.is_file() {
+                if let Ok(tz) = NpzArchive::load(&tail_path) {
+                    if let Ok((_, ts)) = tz.get_i64("open_time_ms") {
+                        last_open = ts
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&t| t + ONE_MIN_MS <= cutoff_5m_ms);
+                    }
+                }
+            }
+            if last_open.is_none() {
+                if let Some(zr) = seed_stream.as_mut() {
+                    if let Ok(ts) = zr.read_i64_vec(&format!("{sym}__open_time_ms")) {
+                        last_open = ts
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&t| t + ONE_MIN_MS <= cutoff_5m_ms);
+                    }
+                }
+            }
+            if let Some(lo) = last_open {
+                let b5 = ((lo + ONE_MIN_MS).min(cutoff_5m_ms)).div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+                max_5m_ms = Some(max_5m_ms.map_or(b5, |cur| cur.max(b5)));
+            }
+        }
+        max_5m_ms.unwrap_or(cutoff_5m_ms)
+    }
+
+    /// Synchronized 72-symbol `MesoFM v2.5` warmup at a single unified `t_barrier_ms`:
+    /// streams 1 symbol at a time (`~8.5 KB`/symbol retained across the barrier), computes LOO
+    /// `xsec10` once across all 72 symbols (marking timed-out/missing symbols `inactive`), runs
+    /// both `MesoFMV25` and companion `MesoFMV2Step4`, and returns an atomic snapshot.
+    pub async fn warmup_all_v25_barrier(
+        self: &Arc<Self>,
+        target_base_syms: &[String],
+        now_ms_override: Option<i64>,
+        fetch_network: bool,
+    ) -> Result<(HashMap<String, MesoLivePacket>, MesoV25BarrierSnapshot, f64, f64), String> {
+        let v25_bundle = self
+            .v25_bundle
+            .clone()
+            .ok_or_else(|| "CausalMeso5mUpdater initialized without V25Bundle".to_string())?;
+        let t_total = Instant::now();
+        let cur_ms = now_ms_override.unwrap_or_else(now_epoch_ms);
+        let default_barrier_ms = cur_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+
+        let t_barrier_ms = if !fetch_network && now_ms_override.is_none() {
+            let updater = self.clone();
+            let syms = target_base_syms.to_vec();
+            tokio::task::spawn_blocking(move || {
+                updater.discover_offline_barrier_ms(&syms, default_barrier_ms)
+            })
+            .await
+            .unwrap_or(default_barrier_ms)
+        } else {
+            default_barrier_ms
+        };
+        let cutoff_1m_close_ms = t_barrier_ms;
+
+        let mut deltas: HashMap<String, Raw1mCandles> = HashMap::new();
+        let mut timed_out: HashSet<String> = HashSet::new();
+
+        if fetch_network {
+            // Phase 1: discover per-symbol `last_open_ms` streamingly
+            let updater_scan = self.clone();
+            let syms_scan = target_base_syms.to_vec();
+            let scan_meta: Vec<(String, Option<i64>)> = tokio::task::spawn_blocking(move || {
+                let mut seed_stream = if updater_scan.seed_npz_path.is_file() {
+                    NpzStreamReader::open(&updater_scan.seed_npz_path).ok()
+                } else {
+                    None
+                };
+                let mut info = Vec::with_capacity(syms_scan.len());
+                for sym in &syms_scan {
+                    if !updater_scan.bundle.universe_meta_72.contains_key(sym) {
+                        continue;
+                    }
+                    let (cur, seed_max) = updater_scan.load_symbol_seed_and_tail(
+                        sym,
+                        &mut seed_stream,
+                        cutoff_1m_close_ms,
+                    );
+                    let last_open = cur.open_time_ms.last().copied();
+                    updater_scan.meta_by_sym.lock().insert(
+                        sym.clone(),
+                        SymHistoryMeta {
+                            loaded_bars: cur.len(),
+                            last_open_ms: last_open,
+                            seed_max_open_ms: seed_max,
+                        },
+                    );
+                    info.push((sym.clone(), last_open));
+                }
+                info
+            })
+            .await
+            .unwrap_or_default();
+
+            // Phase 2: concurrent backfill with per-symbol timeout (warmup uses PER_SYMBOL_BACKFILL_TIMEOUT_SEC)
+            let sem = Arc::new(Semaphore::new(6));
+            let mut handles = Vec::new();
+            for (sym, last_open) in &scan_meta {
+                let raw_start = last_open.map(|ts| ts + ONE_MIN_MS).unwrap_or(TS_VAL_END_MS);
+                let start_open = clamp_backfill_start_ms(raw_start, cutoff_1m_close_ms);
+                if start_open > cutoff_1m_close_ms - ONE_MIN_MS {
+                    continue;
+                }
+                let updater = self.clone();
+                let sem_cl = sem.clone();
+                let sym_cl = sym.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_cl.acquire_owned().await.ok();
+                    let res = updater
+                        .fetch_delta_1m_barrier(
+                            &sym_cl,
+                            start_open,
+                            cutoff_1m_close_ms,
+                            PER_SYMBOL_BACKFILL_TIMEOUT_SEC,
+                        )
+                        .await;
+                    (sym_cl, res)
+                }));
+            }
+            for h in handles {
+                if let Ok((sym, res)) = h.await {
+                    match res {
+                        Ok(delta) if !delta.is_empty() => {
+                            deltas.insert(sym, delta);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            timed_out.insert(sym);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: single-symbol streaming feature extraction + unified 72-symbol LOO xsec10 barrier
+        let updater_c = self.clone();
+        let syms_c = target_base_syms.to_vec();
+        let (v2_pkts, v25_snap, compute_ms) = tokio::task::spawn_blocking(move || {
+            let mut seed_stream = if updater_c.seed_npz_path.is_file() {
+                NpzStreamReader::open(&updater_c.seed_npz_path).ok()
+            } else {
+                None
+            };
+            let seq_l1 = v25_bundle.meso_v25_model.enc_1m.seq_len;
+            let seq_l3 = v25_bundle.meso_v25_model.enc_3m.seq_len;
+            let seq_l5 = v25_bundle.meso_v25_model.enc_5m.seq_len;
+            let seq_l15 = v25_bundle.meso_v25_model.enc_15m.seq_len;
+
+            let mut prepared_active: HashMap<String, PreparedV25BarrierSymbol> =
+                HashMap::with_capacity(syms_c.len());
+            let mut xsec_by_sym: HashMap<String, SymXsecCausalSeries> =
+                HashMap::with_capacity(syms_c.len());
+            let mut pure_compute_ms = 0.0f64;
+
+            for sym in &syms_c {
+                let Some(meta) = updater_c.bundle.universe_meta_72.get(sym) else {
+                    xsec_by_sym.insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    continue;
+                };
+                if timed_out.contains(sym) {
+                    xsec_by_sym.insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    continue;
+                }
+                let (mut cur, seed_max) = updater_c.load_symbol_seed_and_tail(
+                    sym,
+                    &mut seed_stream,
+                    cutoff_1m_close_ms,
+                );
+                if let Some(delta) = deltas.remove(sym).filter(|d| !d.is_empty()) {
+                    cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
+                    trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
+                }
+                if fetch_network {
+                    updater_c.save_tail_atomic(sym, &cur, seed_max);
+                }
+                updater_c.meta_by_sym.lock().insert(
+                    sym.clone(),
+                    SymHistoryMeta {
+                        loaded_bars: cur.len(),
+                        last_open_ms: cur.open_time_ms.last().copied(),
+                        seed_max_open_ms: seed_max,
+                    },
+                );
+
+                let t_c = Instant::now();
+                let extracted = extract_symbol_v25_barrier_features(
+                    &cur,
+                    sym,
+                    meta.bitget_taker_fee_bps_roundtrip,
+                    t_barrier_ms,
+                    seq_l1,
+                    seq_l3,
+                    seq_l5,
+                    seq_l15,
+                );
+                pure_compute_ms += t_c.elapsed().as_secs_f64() * 1000.0;
+                match extracted {
+                    Some((prep, xsec_s)) => {
+                        prepared_active.insert(sym.clone(), prep);
+                        xsec_by_sym.insert(sym.clone(), xsec_s);
+                    }
+                    None => {
+                        xsec_by_sym
+                            .insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    }
+                }
+            }
+
+            let t_fin = Instant::now();
+            let res = finalize_v25_barrier_snapshot(
+                &updater_c.bundle.meso_model,
+                &v25_bundle.meso_v25_model,
+                t_barrier_ms,
+                &syms_c,
+                &prepared_active,
+                &xsec_by_sym,
+            );
+            pure_compute_ms += t_fin.elapsed().as_secs_f64() * 1000.0;
+            res.map(|(v2, v25)| (v2, v25, pure_compute_ms))
+        })
+        .await
+        .map_err(|e| format!("v25 warmup barrier join error: {e}"))??;
+
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        Ok((v2_pkts, v25_snap, total_ms, compute_ms))
+    }
+
+    /// Synchronized 5-minute `MesoFM v2.5` barrier refresh (`t_barrier_ms`) with strict
+    /// `BARRIER_FETCH_TIMEOUT_SEC = 15s` per-symbol timeout: timed-out symbols are marked
+    /// `inactive` at `t_barrier_ms` (never substituting stale bars).
+    pub async fn refresh_5m_v25_barrier(
+        self: &Arc<Self>,
+        target_base_syms: &[String],
+        now_ms_override: Option<i64>,
+    ) -> Result<(HashMap<String, MesoLivePacket>, MesoV25BarrierSnapshot, f64, f64), String> {
+        let v25_bundle = self
+            .v25_bundle
+            .clone()
+            .ok_or_else(|| "CausalMeso5mUpdater initialized without V25Bundle".to_string())?;
+        let t_total = Instant::now();
+        let cur_ms = now_ms_override.unwrap_or_else(now_epoch_ms);
+        let t_barrier_ms = cur_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+        let cutoff_1m_close_ms = t_barrier_ms;
+
+        let last_opens: HashMap<String, i64> = {
+            let guard = self.meta_by_sym.lock();
+            target_base_syms
+                .iter()
+                .filter_map(|sym| guard.get(sym)?.last_open_ms.map(|lo| (sym.clone(), lo)))
+                .collect()
+        };
+
+        // Phase 1: Concurrent 72-symbol barrier fetch with strict 15s timeout (Opus 5.5 Red Line #3)
+        let sem = Arc::new(Semaphore::new(8));
+        let mut handles = Vec::with_capacity(target_base_syms.len());
+        for sym in target_base_syms {
+            if !self.bundle.universe_meta_72.contains_key(sym) {
+                continue;
+            }
+            let start_open = match last_opens.get(sym) {
+                Some(&lo) => clamp_backfill_start_ms(lo + ONE_MIN_MS, cutoff_1m_close_ms),
+                None => clamp_backfill_start_ms(TS_VAL_END_MS, cutoff_1m_close_ms),
+            };
+            if start_open > cutoff_1m_close_ms - ONE_MIN_MS {
+                continue;
+            }
+            let updater = self.clone();
+            let sem_cl = sem.clone();
+            let sym_cl = sym.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_cl.acquire_owned().await.ok();
+                let res = updater
+                    .fetch_delta_1m_barrier(
+                        &sym_cl,
+                        start_open,
+                        cutoff_1m_close_ms,
+                        BARRIER_FETCH_TIMEOUT_SEC,
+                    )
+                    .await;
+                (sym_cl, res)
+            }));
+        }
+
+        let mut deltas: HashMap<String, Raw1mCandles> = HashMap::with_capacity(target_base_syms.len());
+        let mut timed_out: HashSet<String> = HashSet::new();
+        for h in handles {
+            if let Ok((sym, res)) = h.await {
+                match res {
+                    Ok(delta) => {
+                        deltas.insert(sym, delta);
+                    }
+                    Err(_) => {
+                        timed_out.insert(sym);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Streaming 1-symbol-at-a-time extraction + unified LOO xsec10 + atomic snapshot
+        let updater_c = self.clone();
+        let syms_c = target_base_syms.to_vec();
+        let (v2_pkts, v25_snap, compute_ms) = tokio::task::spawn_blocking(move || {
+            let mut seed_stream = if updater_c.seed_npz_path.is_file() {
+                NpzStreamReader::open(&updater_c.seed_npz_path).ok()
+            } else {
+                None
+            };
+            let seq_l1 = v25_bundle.meso_v25_model.enc_1m.seq_len;
+            let seq_l3 = v25_bundle.meso_v25_model.enc_3m.seq_len;
+            let seq_l5 = v25_bundle.meso_v25_model.enc_5m.seq_len;
+            let seq_l15 = v25_bundle.meso_v25_model.enc_15m.seq_len;
+
+            let mut prepared_active: HashMap<String, PreparedV25BarrierSymbol> =
+                HashMap::with_capacity(syms_c.len());
+            let mut xsec_by_sym: HashMap<String, SymXsecCausalSeries> =
+                HashMap::with_capacity(syms_c.len());
+            let mut pure_compute_ms = 0.0f64;
+
+            for sym in &syms_c {
+                let Some(meta) = updater_c.bundle.universe_meta_72.get(sym) else {
+                    xsec_by_sym.insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    continue;
+                };
+                if timed_out.contains(sym) {
+                    xsec_by_sym.insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    continue;
+                }
+                let (mut cur, seed_max) = updater_c.load_symbol_seed_and_tail(
+                    sym,
+                    &mut seed_stream,
+                    cutoff_1m_close_ms,
+                );
+                if let Some(delta) = deltas.remove(sym).filter(|d| !d.is_empty()) {
+                    cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
+                    trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
+                }
+                updater_c.save_tail_atomic(sym, &cur, seed_max);
+                updater_c.meta_by_sym.lock().insert(
+                    sym.clone(),
+                    SymHistoryMeta {
+                        loaded_bars: cur.len(),
+                        last_open_ms: cur.open_time_ms.last().copied(),
+                        seed_max_open_ms: seed_max,
+                    },
+                );
+
+                let t_c = Instant::now();
+                let extracted = extract_symbol_v25_barrier_features(
+                    &cur,
+                    sym,
+                    meta.bitget_taker_fee_bps_roundtrip,
+                    t_barrier_ms,
+                    seq_l1,
+                    seq_l3,
+                    seq_l5,
+                    seq_l15,
+                );
+                pure_compute_ms += t_c.elapsed().as_secs_f64() * 1000.0;
+                match extracted {
+                    Some((prep, xsec_s)) => {
+                        prepared_active.insert(sym.clone(), prep);
+                        xsec_by_sym.insert(sym.clone(), xsec_s);
+                    }
+                    None => {
+                        xsec_by_sym
+                            .insert(sym.clone(), SymXsecCausalSeries::inactive_at(t_barrier_ms));
+                    }
+                }
+            }
+
+            let t_fin = Instant::now();
+            let res = finalize_v25_barrier_snapshot(
+                &updater_c.bundle.meso_model,
+                &v25_bundle.meso_v25_model,
+                t_barrier_ms,
+                &syms_c,
+                &prepared_active,
+                &xsec_by_sym,
+            );
+            pure_compute_ms += t_fin.elapsed().as_secs_f64() * 1000.0;
+            res.map(|(v2, v25)| (v2, v25, pure_compute_ms))
+        })
+        .await
+        .map_err(|e| format!("v25 refresh barrier join error: {e}"))??;
+
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        Ok((v2_pkts, v25_snap, total_ms, compute_ms))
     }
 }
 

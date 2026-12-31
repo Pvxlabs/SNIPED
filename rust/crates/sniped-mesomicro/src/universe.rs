@@ -4,12 +4,14 @@ use serde::{Deserialize, Serialize};
 
 pub const ACTOR_PREFIX: &str = "MESOMICRO-V2";
 pub const CLIENT_POLICY_VERSION: u32 = 4;
+pub const CLIENT_POLICY_VERSION_V5: u32 = 5;
 pub const RUNTIME_ENGINE_NAME: &str = "pure_rust_native";
 pub const GROUP_A_MAX_CONCURRENT: usize = 3;
 pub const SYMBOL_SESSION_SHARD_SIZE: usize = 12;
 
 pub const TRACK_ARM5_HIGH_RR: &str = "arm5_high_rr_trailing";
 pub const TRACK_ARM2_HARD_MODE2: &str = "arm2_hard_mode2_180s";
+pub const TRACK_ARM_S3_EXIT_V25: &str = "arm_s3_exit_v25";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StrategyTrack {
@@ -17,6 +19,8 @@ pub enum StrategyTrack {
     Arm5HighRr,
     #[serde(rename = "arm2_hard_mode2_180s")]
     Arm2HardMode2,
+    #[serde(rename = "arm_s3_exit_v25")]
+    ArmS3ExitV25,
 }
 
 impl StrategyTrack {
@@ -24,6 +28,7 @@ impl StrategyTrack {
         match self {
             Self::Arm5HighRr => TRACK_ARM5_HIGH_RR,
             Self::Arm2HardMode2 => TRACK_ARM2_HARD_MODE2,
+            Self::ArmS3ExitV25 => TRACK_ARM_S3_EXIT_V25,
         }
     }
 
@@ -31,6 +36,7 @@ impl StrategyTrack {
         match self {
             Self::Arm5HighRr => 5.0,
             Self::Arm2HardMode2 => 2.0,
+            Self::ArmS3ExitV25 => 25.0,
         }
     }
 }
