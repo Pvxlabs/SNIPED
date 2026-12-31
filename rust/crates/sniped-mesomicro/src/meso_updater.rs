@@ -1302,11 +1302,15 @@ impl CausalMeso5mUpdater {
                     &mut seed_stream,
                     cutoff_1m_close_ms,
                 );
+                let prev_last_open = cur.open_time_ms.last().copied();
+                let prev_len = cur.len();
                 if let Some(delta) = deltas.remove(&sym).filter(|d| !d.is_empty()) {
                     cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
                     trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
+                    if cur.open_time_ms.last().copied() != prev_last_open || cur.len() != prev_len {
+                        updater_for_compute.save_tail_atomic(&sym, &cur, seed_max);
+                    }
                 }
-                updater_for_compute.save_tail_atomic(&sym, &cur, seed_max);
                 let t_c = Instant::now();
                 let pkt_opt =
                     updater_for_compute.compute_latest_packet(&sym, &cur, cutoff_5m_close_ms);
@@ -1394,11 +1398,15 @@ impl CausalMeso5mUpdater {
                     &mut seed_stream,
                     cutoff_1m_close_ms,
                 );
+                let prev_last_open = cur.open_time_ms.last().copied();
+                let prev_len = cur.len();
                 if let Some(delta) = deltas.remove(&sym).filter(|d| !d.is_empty()) {
                     cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
                     trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
+                    if cur.open_time_ms.last().copied() != prev_last_open || cur.len() != prev_len {
+                        updater_for_compute.save_tail_atomic(&sym, &cur, seed_max);
+                    }
                 }
-                updater_for_compute.save_tail_atomic(&sym, &cur, seed_max);
                 let t_c = Instant::now();
                 let pkt_opt =
                     updater_for_compute.compute_latest_packet(&sym, &cur, cutoff_5m_close_ms);
@@ -1662,12 +1670,17 @@ impl CausalMeso5mUpdater {
                     &mut seed_stream,
                     cutoff_1m_close_ms,
                 );
+                let prev_last_open = cur.open_time_ms.last().copied();
+                let prev_len = cur.len();
                 if let Some(delta) = deltas.remove(sym).filter(|d| !d.is_empty()) {
                     cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
                     trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
-                }
-                if fetch_network {
-                    updater_c.save_tail_atomic(sym, &cur, seed_max);
+                    if fetch_network
+                        && (cur.open_time_ms.last().copied() != prev_last_open
+                            || cur.len() != prev_len)
+                    {
+                        updater_c.save_tail_atomic(sym, &cur, seed_max);
+                    }
                 }
                 updater_c.meta_by_sym.lock().insert(
                     sym.clone(),
@@ -1826,11 +1839,15 @@ impl CausalMeso5mUpdater {
                     &mut seed_stream,
                     cutoff_1m_close_ms,
                 );
+                let prev_last_open = cur.open_time_ms.last().copied();
+                let prev_len = cur.len();
                 if let Some(delta) = deltas.remove(sym).filter(|d| !d.is_empty()) {
                     cur = merge_clean_1m(&[&cur, &delta], cutoff_1m_close_ms);
                     trim_raw_1m_history(&mut cur, MESO_HISTORY_BARS);
+                    if cur.open_time_ms.last().copied() != prev_last_open || cur.len() != prev_len {
+                        updater_c.save_tail_atomic(sym, &cur, seed_max);
+                    }
                 }
-                updater_c.save_tail_atomic(sym, &cur, seed_max);
                 updater_c.meta_by_sym.lock().insert(
                     sym.clone(),
                     SymHistoryMeta {

@@ -35,6 +35,9 @@ pub const SL_HARD_CAP_MAX_BPS: f64 = 145.0;
 pub const MAX_MESO_STALENESS_MS: i64 = 10 * 60_000; // 600s causal freshness cap
 pub const COOLDOWN_AFTER_EXIT_SEC: f64 = 5.0;
 pub const LOSS_SAME_DIR_COOLDOWN_SEC: f64 = 30.0;
+pub const PENDING_OPEN_TIMEOUT_SEC: f64 = 5.0;
+pub const V5_CLOSE_RETRY_COOLDOWN_SEC: f64 = 1.0;
+pub const V5_CLOSE_FAIL_RETRY_MIN_SEC: f64 = 0.25;
 pub const MAX_SPREAD_BPS: f64 = 4.5;
 pub const MAX_VOL_15S_BPS: f64 = 60.0;
 pub const BAR_BUFFER_CAP: usize = 360;
@@ -1234,6 +1237,18 @@ pub struct DualTrackPositionState {
     pub last_q_values: Vec<f32>,
 }
 
+#[derive(Debug, Clone)]
+struct V5ClosePendingState {
+    side: String,
+    round_id: String,
+    end_reason: String,
+    detail: String,
+    trade_ret_bp: f64,
+    last_sent_mono: f64,
+    failed_ack: bool,
+    attempts: u32,
+}
+
 pub struct MesoMicroV2Strategy {
     pub symbol: String,
     pub base_sym: String,
@@ -1282,9 +1297,12 @@ pub struct MesoMicroV2Strategy {
 
     pub position_state: Option<DualTrackPositionState>,
     v5_stepper: Option<UnifiedV25PositionStepper>,
+    v5_entry_px_calibrated: bool,
+    v5_close_pending: Option<V5ClosePendingState>,
     pub cooldown_until_wall: f64,
     pub same_dir_cooldown_until_wall: HashMap<String, f64>,
     pending_open_side: Option<String>,
+    pending_open_since_mono: Option<f64>,
 
     last_exit_tag: Option<String>,
     last_exit_reason: String,
@@ -1355,9 +1373,12 @@ impl MesoMicroV2Strategy {
             last_liquidity_reason: "INIT".to_string(),
             position_state: None,
             v5_stepper: None,
+            v5_entry_px_calibrated: false,
+            v5_close_pending: None,
             cooldown_until_wall: 0.0,
             same_dir_cooldown_until_wall: cd_map,
             pending_open_side: None,
+            pending_open_since_mono: None,
             last_exit_tag: None,
             last_exit_reason: String::new(),
             last_exit_action: String::new(),
@@ -1390,6 +1411,34 @@ impl MesoMicroV2Strategy {
         self.v5_bundle.is_some()
     }
 
+    pub fn v5_entry_px(&self) -> Option<f64> {
+        self.v5_stepper.as_ref().map(|s| s.entry_px)
+    }
+
+    pub fn is_v5_entry_px_calibrated(&self) -> bool {
+        self.v5_entry_px_calibrated
+    }
+
+    pub fn has_v5_close_pending(&self) -> bool {
+        self.v5_close_pending.is_some()
+    }
+
+    pub fn pending_open_side(&self) -> Option<&str> {
+        self.pending_open_side.as_deref()
+    }
+
+    fn rollback_unconfirmed_open(&mut self) {
+        self.pending_open_side = None;
+        self.pending_open_since_mono = None;
+        self.position_state = None;
+        self.v5_stepper = None;
+        self.v5_entry_px_calibrated = false;
+        self.v5_close_pending = None;
+        self.last_v5_safe_mode = false;
+        self.last_v5_arena_rem_sec = None;
+        self.group_a_coord.rollback_rejected_open(&self.base_sym);
+    }
+
     pub fn on_policy(&mut self, policy_version: u32, directional_bias: &str, auto_next_round: bool) {
         self.policy_version = self.min_policy_version.max(policy_version);
         self.directional_bias = directional_bias.trim().to_ascii_uppercase();
@@ -1400,17 +1449,17 @@ impl MesoMicroV2Strategy {
         let act = action.trim().to_ascii_uppercase();
         if !ok {
             if (act == "LONG" || act == "SHORT") && self.pending_open_side.is_some() {
-                self.pending_open_side = None;
-                self.position_state = None;
-                self.v5_stepper = None;
-                self.last_v5_safe_mode = false;
-                self.last_v5_arena_rem_sec = None;
-                self.group_a_coord.rollback_rejected_open(&self.base_sym);
+                self.rollback_unconfirmed_open();
+            } else if act == "CLOSE" {
+                if let Some(cp) = self.v5_close_pending.as_mut() {
+                    cp.failed_ack = true;
+                }
             }
             return;
         }
         if self.pending_open_side.is_some() && (act == "LONG" || act == "SHORT") {
             self.pending_open_side = None;
+            self.pending_open_since_mono = None;
         }
     }
 
@@ -1648,12 +1697,16 @@ impl MesoMicroV2Strategy {
         if self.position_state.is_some()
             || self.v5_stepper.is_some()
             || self.pending_open_side.is_some()
+            || self.v5_close_pending.is_some()
         {
             self.position_state = None;
             self.v5_stepper = None;
+            self.v5_entry_px_calibrated = false;
+            self.v5_close_pending = None;
             self.last_v5_safe_mode = false;
             self.last_v5_arena_rem_sec = None;
             self.pending_open_side = None;
+            self.pending_open_since_mono = None;
             self.cooldown_until_wall = eff_wall + COOLDOWN_AFTER_EXIT_SEC;
             self.group_a_coord
                 .release_on_exit(&self.base_sym, eff_wall.floor() as i64);
@@ -1765,9 +1818,29 @@ impl MesoMicroV2Strategy {
         }
 
         let is_open = ctx.side == "LONG" || ctx.side == "SHORT";
-        self.group_a_coord
-            .sync_observation(&self.base_sym, is_open, now_sec, now_mono);
-        if !is_open && self.position_state.is_some() && self.pending_open_side.is_none() {
+        if !is_open {
+            if let Some(since_mono) = self.pending_open_since_mono {
+                if (now_mono - since_mono) >= PENDING_OPEN_TIMEOUT_SEC {
+                    tracing::warn!(
+                        "[{}] pending open ({:?}) timed out after {:.2}s while still FLAT; rolling back local anchor",
+                        self.actor_name,
+                        self.pending_open_side,
+                        now_mono - since_mono,
+                    );
+                    self.rollback_unconfirmed_open();
+                }
+            }
+        }
+        if is_open || self.pending_open_side.is_none() {
+            self.group_a_coord
+                .sync_observation(&self.base_sym, is_open, now_sec, now_mono);
+        }
+        if !is_open
+            && (self.position_state.is_some()
+                || self.v5_stepper.is_some()
+                || self.v5_close_pending.is_some())
+            && self.pending_open_side.is_none()
+        {
             self.close_and_cleanup_local_state(now_wall, Some(ctx));
         }
 
@@ -1784,6 +1857,7 @@ impl MesoMicroV2Strategy {
         // 2. Open Position Management
         if is_open {
             self.pending_open_side = None;
+            self.pending_open_since_mono = None;
             self.group_a_coord.clear_candidate_intent(&self.base_sym);
             if self.v5_bundle.is_some() {
                 return self.manage_open_position_v5(ctx, ev.as_ref(), now_mono, now_wall, now_sec);
@@ -1801,6 +1875,9 @@ impl MesoMicroV2Strategy {
         }
 
         // 3. Flat State Entry Pipeline
+        if self.pending_open_side.is_some() {
+            return None;
+        }
         if ctx.seconds_since_last_close < COOLDOWN_AFTER_EXIT_SEC
             || now_wall < self.cooldown_until_wall
         {
@@ -2004,6 +2081,9 @@ impl MesoMicroV2Strategy {
             let ridge_val = diag.ridge_v_usdt.unwrap_or(0.0);
             let p_whip = s3_diag.p_whipsaw.unwrap_or(0.0);
             self.pending_open_side = Some(cand_side.to_string());
+            self.pending_open_since_mono = Some(now_mono);
+            self.v5_entry_px_calibrated = false;
+            self.v5_close_pending = None;
             self.begin_position_state(
                 ctx,
                 cand_side,
@@ -2078,6 +2158,7 @@ impl MesoMicroV2Strategy {
         let p_dir = if side0 == 1 { p_l } else { p_s };
         let ridge_val = diag.ridge_v_usdt.unwrap_or(0.0);
         self.pending_open_side = Some(cand_side.to_string());
+        self.pending_open_since_mono = Some(now_mono);
         self.begin_position_state(
             ctx,
             cand_side,
@@ -2522,6 +2603,13 @@ impl MesoMicroV2Strategy {
 
         let mp25 = self.meso_store.get_v25(&self.base_sym);
 
+        if let Some(cp) = &self.v5_close_pending {
+            let same_round = cp.round_id.is_empty() || rid.is_empty() || cp.round_id == rid;
+            if cp.side != side_str || !same_round {
+                self.v5_close_pending = None;
+            }
+        }
+
         // Hot-restart takeover or round/side transition
         let needs_init = match (&self.v5_stepper, &self.position_state) {
             (None, _) => true,
@@ -2532,9 +2620,9 @@ impl MesoMicroV2Strategy {
             (Some(st_v5), None) => st_v5.side != side,
         };
         if needs_init {
-            let entry_px = ctx
-                .entry_price
-                .filter(|&p| p.is_finite() && p > 0.0)
+            self.v5_close_pending = None;
+            let server_entry_px = ctx.entry_price.filter(|&p| p.is_finite() && p > 0.0);
+            let entry_px = server_entry_px
                 .unwrap_or(if side.is_long() { raw_ask } else { raw_bid });
             if !(entry_px.is_finite() && entry_px > 0.0) {
                 return None;
@@ -2610,7 +2698,80 @@ impl MesoMicroV2Strategy {
                 st.stop_floor_bp = stepper.lock_floor_bp;
                 st.max_hold_sec = v5_bundle.policy_cfg.max_hold_sec;
             }
+            self.v5_entry_px_calibrated = server_entry_px.is_some();
             self.v5_stepper = Some(stepper);
+        } else if let Some(st_pos) = self.position_state.as_mut() {
+            if st_pos.round_id.is_empty() && !rid.is_empty() {
+                st_pos.round_id = rid.to_string();
+            }
+        }
+
+        // P2-1: One-shot calibration of `stepper.entry_px` on first finite positive `ctx.entry_price`
+        // confirmed by the server, aligning pre-fill client BBO anchor with exact server execution price
+        // (and matching hot-restart takeover baseline `(bid0, ask0) = (fill_px, fill_px)`).
+        if !self.v5_entry_px_calibrated {
+            if let Some(fill_px) = ctx.entry_price.filter(|&p| p.is_finite() && p > 0.0) {
+                if let Some(st_v5) = self.v5_stepper.as_mut() {
+                    let prev_px = st_v5.entry_px;
+                    st_v5.entry_px = fill_px;
+                    if st_v5.action_counts == Default::default() {
+                        st_v5.hwm_net_bp = 0.0;
+                        st_v5.hwm_gross_bp = 0.0;
+                        st_v5.mae_net_bp = -st_v5.rt_fee_bp;
+                        st_v5.last_net_bp = -st_v5.rt_fee_bp;
+                        st_v5.min_maint_headroom_usdt =
+                            (st_v5.rem_margin - st_v5.open_fee) - st_v5.mmr_usdt;
+                    }
+                    if (fill_px - prev_px).abs() > 1e-12 {
+                        tracing::debug!(
+                            "[{}] calibrated v5 entry_px {:.6} -> {:.6}",
+                            self.actor_name,
+                            prev_px,
+                            fill_px
+                        );
+                    }
+                }
+                self.v5_entry_px_calibrated = true;
+            }
+        }
+
+        // P2-2: Latched `close_pending` retry loop when a previously emitted `CLOSE` was rejected
+        // (`on_act_result(false, "CLOSE")`) or unacknowledged past `V5_CLOSE_RETRY_COOLDOWN_SEC`.
+        if let Some((reason_tag, detail_str, ret_bp, attempt_no)) =
+            self.v5_close_pending.as_mut().and_then(|cp| {
+                let elapsed_since_send = now_mono - cp.last_sent_mono;
+                let fail_ready = cp.failed_ack && elapsed_since_send >= V5_CLOSE_FAIL_RETRY_MIN_SEC;
+                let cooldown_ready = elapsed_since_send >= V5_CLOSE_RETRY_COOLDOWN_SEC;
+                if fail_ready || cooldown_ready {
+                    cp.failed_ack = false;
+                    cp.last_sent_mono = now_mono;
+                    cp.attempts = cp.attempts.saturating_add(1);
+                    Some((
+                        cp.end_reason.clone(),
+                        cp.detail.clone(),
+                        cp.trade_ret_bp,
+                        cp.attempts,
+                    ))
+                } else {
+                    None
+                }
+            })
+        {
+            let retry_detail = format!("{detail_str} retry={}", attempt_no.saturating_sub(1));
+            return Some(self.emit_exit(
+                &side_str,
+                rid,
+                "CLOSE",
+                0.95,
+                &reason_tag,
+                &retry_detail,
+                ret_bp,
+                now_mono,
+                now_wall,
+            ));
+        }
+        if self.v5_close_pending.is_some() {
+            return None;
         }
 
         // Determine monotonic 1Hz evaluation timestamp (allow feed-gap watchdog if wall clock > 180s)
@@ -2667,6 +2828,16 @@ impl MesoMicroV2Strategy {
                     rec.safe_mode_triggered,
                     rec.meso_fallback_count,
                 );
+                self.v5_close_pending = Some(V5ClosePendingState {
+                    side: side_str.clone(),
+                    round_id: rid.to_string(),
+                    end_reason: rec.end_reason.clone(),
+                    detail: detail.clone(),
+                    trade_ret_bp: rec.trade_ret_bp,
+                    last_sent_mono: now_mono,
+                    failed_ack: false,
+                    attempts: 1,
+                });
                 Some(self.emit_exit(
                     &side_str,
                     rid,

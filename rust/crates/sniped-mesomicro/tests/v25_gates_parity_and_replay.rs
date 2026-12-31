@@ -1842,3 +1842,496 @@ fn release_1hz_single_symbol_latency_benchmark() {
         "[BENCH 1Hz Full E2E (MicroFM+Q-Socket+Stepper, n={N_E2E})] mean={e2e_mean:.2}us p50={e2e_p50:.2}us p99={e2e_p99:.2}us max={e2e_max:.2}us rss={rss_mb:.2}MB hwm={hwm_mb:.2}MB"
     );
 }
+
+// ============================================================================
+// Stage A P2 Live Execution Resilience Suite (P2-1, P2-2, P2-4, P2-5)
+// ============================================================================
+
+fn make_entry_ready_1hz_bars(start_sec: i64, n: usize, base_px: f64, spread_bps: f64) -> Vec<LiveBar1s> {
+    let mut bars = Vec::with_capacity(n);
+    for i in 0..n {
+        let ep = start_sec + i as i64;
+        // Construct ~12bp 60s range with latest price positioned in lower half (`pos60_t < 0.65`)
+        // so flat entry filters (`r60_t >= min_span_bps`, `pos60_t < 0.65`, `v15_t <= max_vol_bps`) pass cleanly.
+        let wave = if i + 30 < n {
+            0.0006 * (((i as f64) * 0.21).sin())
+        } else {
+            // Smooth mild pullback into lower-mid range over final 30s (low 15s vol, pos60 ~ 0.30)
+            let k = (i + 30 - n) as f64;
+            0.0006 - (k / 30.0) * 0.0008
+        };
+        let px = base_px * (1.0 + wave);
+        let half = px * (spread_bps * 0.5 * 1e-4);
+        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(ep, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        bars.push(LiveBar1s {
+            open: px,
+            high: px + half * 1.2,
+            low: px - half * 1.2,
+            close: px,
+            volume: 30.0,
+            flow: 6.0,
+            timestamp: dt,
+            epoch_sec: ep,
+            bid: Some(px - half),
+            ask: Some(px + half),
+            bid_qty: Some(8.0),
+            ask_qty: Some(8.0),
+        });
+    }
+    bars
+}
+
+#[test]
+fn p2_1_2_4_v5_entry_reentry_guard_fill_calibration_and_close_pending_retry() {
+    use sniped_mesomicro::strategy::{
+        PENDING_OPEN_TIMEOUT_SEC, V5_CLOSE_FAIL_RETRY_MIN_SEC, V5_CLOSE_RETRY_COOLDOWN_SEC,
+    };
+
+    let mut v4_clone = (*load_real_v4_bundle()).clone();
+    // Relax Ridge threshold in isolated test clone so synthetic 1Hz bars deterministically fire entry
+    v4_clone.ridge_scorer.tau_v_usdt = -100.0;
+    let v4_bundle = Arc::new(v4_clone);
+    let v25_bundle = load_real_v25_bundle();
+
+    let t0_sec: i64 = 1_798_650_000;
+    let t0_ms = t0_sec * 1000;
+    let store = MesoStateStore::new();
+    store.set_packet("BTC", make_valid_v2_pkt("BTC", t0_ms));
+    store.set_v25_packet("BTC", make_valid_v25_pkt("BTC", t0_ms, 0.04));
+
+    let coord = GroupAConcurrencyCoordinator::default();
+    let mut strat = MesoMicroV2Strategy::new_v5(
+        "BTC-USDT",
+        v4_bundle.clone(),
+        v25_bundle.clone(),
+        store.clone(),
+        coord.clone(),
+        65,
+    )
+    .unwrap();
+    strat.p_th = 0.0;
+    strat.margin = -1.0;
+    strat.directional_bias = "LONG_ONLY".to_string();
+
+    let bars0 = make_entry_ready_1hz_bars(t0_sec - 119, 120, 100.0, 1.5);
+    let prefill_ask = bars0.last().unwrap().ask.unwrap();
+
+    fn mk_tick<'a>(
+        side: &'a str,
+        status: &'a str,
+        entry_px: Option<f64>,
+        entry_ep: Option<f64>,
+        bars: &'a [LiveBar1s],
+    ) -> TickInput<'a> {
+        TickInput {
+            round_id: "rnd-p2-resilience",
+            round_number: 1,
+            symbol: "BTC-USDT",
+            status,
+            side,
+            stacks: if side == "FLAT" { 0 } else { 1 },
+            mark_price: bars.last().map(|b| b.close).unwrap_or(100.0),
+            effective_leverage: 50,
+            taker_fee_rate: 0.00015,
+            remaining_seconds: 3590.0,
+            trailing_lock_armed: false,
+            lock_skill_ready: true,
+            net_pnl: None,
+            roe_pct: 0.0,
+            vol_15s_bps: 3.0,
+            is_compression_override: Some(false),
+            seconds_since_last_close: 999.0,
+            entry_event_epoch: entry_ep,
+            entry_price: entry_px,
+            bars,
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // P2-4: Anti-reentry guard + `on_act_result(false)` rollback + timeout anti-deadlock
+    // ------------------------------------------------------------------------
+    let dec_open = strat
+        .on_tick(&mk_tick("FLAT", "RUNNING", None, None, &bars0), 10.0, t0_sec as f64)
+        .expect("expected deterministic LONG entry");
+    assert_eq!(dec_open.action, "LONG");
+    assert_eq!(strat.pending_open_side(), Some("LONG"));
+    assert!(!strat.is_v5_entry_px_calibrated());
+    assert!((strat.v5_entry_px().unwrap() - prefill_ask).abs() < 1e-9);
+    assert_eq!(coord.current_open_count(Some(10.0)), 1);
+
+    // Server echo slower than 0.25s: another FLAT tick arrives at +0.35s with shifted ask price;
+    // must return None immediately and preserve original stepper anchor + Group A slot!
+    let mut bars_shifted = bars0.clone();
+    {
+        let last = bars_shifted.last_mut().unwrap();
+        last.bid = Some(prefill_ask + 0.20);
+        last.ask = Some(prefill_ask + 0.22);
+    }
+    assert!(
+        strat
+            .on_tick(
+                &mk_tick("FLAT", "RUNNING", None, None, &bars_shifted),
+                10.35,
+                t0_sec as f64 + 0.35
+            )
+            .is_none(),
+        "P2-4 must block duplicate open while pending_open_side is latched"
+    );
+    assert!((strat.v5_entry_px().unwrap() - prefill_ask).abs() < 1e-9);
+    assert_eq!(coord.current_open_count(Some(10.35)), 1);
+
+    // Server rejects open -> `on_act_result(false, "LONG")` immediately clears pending lock & Group A slot
+    strat.on_act_result(false, "LONG");
+    assert_eq!(strat.pending_open_side(), None);
+    assert_eq!(strat.v5_entry_px(), None);
+    assert_eq!(coord.current_open_count(Some(10.40)), 0);
+
+    // Re-enter at t_mono=12.0, then simulate lost WS frame (no act_result, stays FLAT > PENDING_OPEN_TIMEOUT_SEC):
+    // must roll back cleanly without deadlocking or arming false loss cooldown, and re-open!
+    let dec_reopen = strat
+        .on_tick(&mk_tick("FLAT", "RUNNING", None, None, &bars0), 12.0, t0_sec as f64 + 1.0)
+        .expect("must re-open after rejected open rollback");
+    assert_eq!(dec_reopen.action, "LONG");
+    assert_eq!(strat.pending_open_side(), Some("LONG"));
+
+    let timeout_mono = 12.0 + PENDING_OPEN_TIMEOUT_SEC + 0.05;
+    let dec_after_timeout = strat
+        .on_tick(
+            &mk_tick("FLAT", "RUNNING", None, None, &bars0),
+            timeout_mono,
+            t0_sec as f64 + 2.0,
+        )
+        .expect("timed-out unconfirmed open must roll back without false cooldown and allow fresh entry");
+    assert_eq!(dec_after_timeout.action, "LONG");
+    assert_eq!(strat.same_dir_cooldown_until_wall["LONG"], 0.0);
+
+    // ------------------------------------------------------------------------
+    // P2-1: One-shot `ctx.entry_price` fill calibration & hot-restart takeover consistency
+    // ------------------------------------------------------------------------
+    let actual_fill_px = prefill_ask + 0.15; // +15bp adverse fill slippage on server
+    strat.on_act_result(true, "LONG");
+    assert_eq!(strat.pending_open_side(), None);
+
+    // Sub-second open confirmation tick in same second `t0_sec` calibrates `entry_px` once immediately
+    assert!(strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars0),
+            timeout_mono + 0.10,
+            t0_sec as f64 + 2.1,
+        )
+        .is_none());
+    assert!(strat.is_v5_entry_px_calibrated());
+    assert!((strat.v5_entry_px().unwrap() - actual_fill_px).abs() < 1e-12);
+
+    // Subsequent tick at `t0_sec + 1` with mutated `entry_price` must NOT overwrite calibrated `entry_px`!
+    let mut bars1 = bars0.clone();
+    let ep1 = t0_sec + 1;
+    let dt1 = chrono::DateTime::<chrono::Utc>::from_timestamp(ep1, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    bars1.push(LiveBar1s {
+        open: actual_fill_px + 0.02,
+        high: actual_fill_px + 0.04,
+        low: actual_fill_px + 0.01,
+        close: actual_fill_px + 0.02,
+        volume: 20.0,
+        flow: 2.0,
+        timestamp: dt1,
+        epoch_sec: ep1,
+        bid: Some(actual_fill_px + 0.01),
+        ask: Some(actual_fill_px + 0.03),
+        bid_qty: Some(5.0),
+        ask_qty: Some(5.0),
+    });
+    assert!(strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px + 9.99), Some(t0_sec as f64), &bars1),
+            timeout_mono + 1.0,
+            ep1 as f64,
+        )
+        .is_none());
+    assert!(
+        (strat.v5_entry_px().unwrap() - actual_fill_px).abs() < 1e-12,
+        "P2-1 calibration must be strictly one-shot"
+    );
+
+    // Verify exact parity between live P2-1 calibrated path and hot-restart takeover path
+    let mut strat_takeover = MesoMicroV2Strategy::new_v5(
+        "BTC-USDT",
+        v4_bundle,
+        v25_bundle,
+        store.clone(),
+        GroupAConcurrencyCoordinator::default(),
+        65,
+    )
+    .unwrap();
+    assert!(strat_takeover
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars1),
+            timeout_mono + 1.0,
+            ep1 as f64,
+        )
+        .is_none());
+    assert!(strat_takeover.is_v5_entry_px_calibrated());
+    assert!((strat_takeover.v5_entry_px().unwrap() - strat.v5_entry_px().unwrap()).abs() < 1e-12);
+    let net_live = strat.position_state.as_ref().unwrap().last_pos_net_bp;
+    let net_takeover = strat_takeover.position_state.as_ref().unwrap().last_pos_net_bp;
+    assert!(
+        (net_live - net_takeover).abs() < 1e-12,
+        "live calibrated net_bp ({net_live}) must match takeover ({net_takeover})"
+    );
+
+    // ------------------------------------------------------------------------
+    // P2-2: `v5_close_pending` latch, `on_act_result(false, "CLOSE")` & cooldown retry, flat cleanup
+    // ------------------------------------------------------------------------
+    let mut bars2 = bars1.clone();
+    let ep2 = t0_sec + 2;
+    let dt2 = chrono::DateTime::<chrono::Utc>::from_timestamp(ep2, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    // Sharp drop (-90bp < -SL cap) triggers CLOSE and latches `v5_close_pending`
+    let crash_bid = actual_fill_px * (1.0 - 0.0090);
+    bars2.push(LiveBar1s {
+        open: crash_bid,
+        high: crash_bid + 0.02,
+        low: crash_bid,
+        close: crash_bid,
+        volume: 50.0,
+        flow: -20.0,
+        timestamp: dt2,
+        epoch_sec: ep2,
+        bid: Some(crash_bid),
+        ask: Some(crash_bid + 0.02),
+        bid_qty: Some(5.0),
+        ask_qty: Some(5.0),
+    });
+    let close_t0 = 100.0;
+    let dec_close1 = strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars2),
+            close_t0,
+            ep2 as f64,
+        )
+        .expect("SL breach must emit initial CLOSE");
+    assert_eq!(dec_close1.action, "CLOSE");
+    assert!(dec_close1.reason.starts_with("V25_SAFETY_SL"));
+    assert!(strat.has_v5_close_pending());
+
+    // Now price bounces all the way back to `actual_fill_px + 0.05` on `t0_sec + 3` while server
+    // STILL reports `side = "LONG"` (e.g. initial CLOSE was dropped/rejected):
+    let mut bars3 = bars2.clone();
+    let ep3 = t0_sec + 3;
+    let dt3 = chrono::DateTime::<chrono::Utc>::from_timestamp(ep3, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    bars3.push(LiveBar1s {
+        open: actual_fill_px + 0.05,
+        high: actual_fill_px + 0.07,
+        low: actual_fill_px + 0.04,
+        close: actual_fill_px + 0.05,
+        volume: 20.0,
+        flow: 5.0,
+        timestamp: dt3,
+        epoch_sec: ep3,
+        bid: Some(actual_fill_px + 0.05),
+        ask: Some(actual_fill_px + 0.07),
+        bid_qty: Some(5.0),
+        ask_qty: Some(5.0),
+    });
+
+    // Within cooldown (`+0.15s < 1.0s`, no failed ack): must NOT spam duplicate CLOSE
+    assert!(strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars3),
+            close_t0 + 0.15,
+            ep3 as f64,
+        )
+        .is_none());
+
+    // Explicit `on_act_result(false, "CLOSE")` arms fast retry once `V5_CLOSE_FAIL_RETRY_MIN_SEC` elapses
+    strat.on_act_result(false, "CLOSE");
+    let retry1_mono = close_t0 + V5_CLOSE_FAIL_RETRY_MIN_SEC + 0.05;
+    let dec_retry1 = strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars3),
+            retry1_mono,
+            ep3 as f64 + 0.3,
+        )
+        .expect("rejected CLOSE must retry even after price bounced");
+    assert_eq!(dec_retry1.action, "CLOSE");
+    assert!(dec_retry1.reason.starts_with("V25_SAFETY_SL"));
+    assert!(dec_retry1.reason.contains("retry=1"));
+
+    // Without further `on_act_result(false)`, stays quiet before `V5_CLOSE_RETRY_COOLDOWN_SEC`,
+    // then retries automatically once `V5_CLOSE_RETRY_COOLDOWN_SEC` elapses!
+    assert!(strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars3),
+            retry1_mono + 0.40,
+            ep3 as f64 + 0.7,
+        )
+        .is_none());
+    let retry2_mono = retry1_mono + V5_CLOSE_RETRY_COOLDOWN_SEC + 0.05;
+    let dec_retry2 = strat
+        .on_tick(
+            &mk_tick("LONG", "RUNNING", Some(actual_fill_px), Some(t0_sec as f64), &bars3),
+            retry2_mono,
+            ep3 as f64 + 1.4,
+        )
+        .expect("unacknowledged CLOSE past retry cooldown must re-emit CLOSE");
+    assert_eq!(dec_retry2.action, "CLOSE");
+    assert!(dec_retry2.reason.contains("retry=2"));
+
+    // Position finally closes on server (`FLAT` / `LOSS`) -> `v5_close_pending` and stepper reset cleanly
+    let dec_settled = strat
+        .on_tick(
+            &mk_tick("FLAT", "LOSS", None, None, &bars3),
+            retry2_mono + 0.2,
+            ep3 as f64 + 1.6,
+        )
+        .expect("settled round auto-advances NEXT_ROUND");
+    assert_eq!(dec_settled.action, "NEXT_ROUND");
+    assert!(!strat.has_v5_close_pending());
+    assert_eq!(strat.v5_entry_px(), None);
+    assert!(!strat.is_v5_entry_px_calibrated());
+}
+
+#[tokio::test]
+async fn p2_5_v25_barrier_ignores_inactive_stale_v2_and_saves_tail_only_on_new_delta() {
+    use sniped_mesomicro::kernels::regime::{FIVE_MIN_MS, ONE_MIN_MS};
+    use sniped_mesomicro::meso_updater::CausalMeso5mUpdater;
+    use sniped_mesomicro::npz::{write_compressed_npz_1d_atomic, NpyWriteSlice};
+    use sniped_mesomicro::runtime::should_refresh_v25_barrier;
+    use sniped_mesomicro::strategy::MesoV25BarrierSnapshot;
+    use std::os::unix::fs::MetadataExt;
+
+    // 1. Verify `should_refresh_v25_barrier` uses `v25_snapshot.t_barrier_ms` (and +2.5s grace),
+    //    never re-triggering every 12s when an inactive RWA symbol holds a stale legacy v2 packet.
+    let cur_5m: i64 = 1_798_650_000_000; // exact 5m boundary
+    let store = MesoStateStore::new();
+    // Insert a stale legacy v2 packet for an inactive RWA symbol ("NVDA") from 2 hours ago
+    store.set_packet("NVDA", make_valid_v2_pkt("NVDA", cur_5m - 7_200_000));
+    let mut v2_active = HashMap::new();
+    v2_active.insert("BTC".to_string(), make_valid_v2_pkt("BTC", cur_5m));
+    let mut v25_active = HashMap::new();
+    v25_active.insert(
+        "BTC".to_string(),
+        Arc::new(make_valid_v25_pkt("BTC", cur_5m, 0.05)),
+    );
+    store.swap_v25_barrier_snapshot(
+        v2_active,
+        MesoV25BarrierSnapshot {
+            t_barrier_ms: cur_5m,
+            computed_at_ms: cur_5m + 3_000,
+            active_symbols: 1,
+            inactive_symbols: 1,
+            packets: v25_active,
+        },
+        10.0,
+        5.0,
+        "2026-12-31T17:00:03Z".to_string(),
+    );
+    // Confirm NVDA still has stale v2 packet (< cur_5m), yet v25 barrier is already at `cur_5m`
+    assert!(store.get("NVDA").unwrap().bar_close_ts_ms < cur_5m);
+    let snap = store.v25_snapshot();
+    assert!(
+        !should_refresh_v25_barrier(cur_5m + 15_000, cur_5m, cur_5m, snap.as_deref()),
+        "P2-5 must NOT re-run 5m barrier when v25_snapshot.t_barrier_ms == cur_5m despite inactive symbols"
+    );
+
+    // Next 5m bucket: false before +2.5s grace, true at/after +2.5s grace
+    let next_5m = cur_5m + FIVE_MIN_MS;
+    assert!(!should_refresh_v25_barrier(
+        next_5m + 1_500,
+        next_5m,
+        cur_5m,
+        snap.as_deref()
+    ));
+    assert!(should_refresh_v25_barrier(
+        next_5m + 2_500,
+        next_5m,
+        cur_5m,
+        snap.as_deref()
+    ));
+
+    // 2. Verify `refresh_5m_v25_barrier` skips `save_tail_atomic` when no new delta arrived
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sniped_p2_5_tail_noop_{}",
+        std::process::id()
+    ));
+    let _guard = TempPathGuard(tmp_dir.clone());
+    let seed_path = tmp_dir.join("seed_empty.npz");
+    let tail_dir = tmp_dir.join("tail");
+    fs::create_dir_all(&tail_dir).unwrap();
+
+    // Build 600 synthetic 1m bars for BTC ending right at `cur_5m` so `start_open > cutoff - 1m` (0 delta)
+    let n_bars = 600usize;
+    let first_open = cur_5m - (n_bars as i64) * ONE_MIN_MS;
+    let mut open_ts = Vec::with_capacity(n_bars);
+    let mut o = Vec::with_capacity(n_bars);
+    let mut h = Vec::with_capacity(n_bars);
+    let mut l = Vec::with_capacity(n_bars);
+    let mut c = Vec::with_capacity(n_bars);
+    let mut v = Vec::with_capacity(n_bars);
+    let mut qv = Vec::with_capacity(n_bars);
+    let mut tbv = Vec::with_capacity(n_bars);
+    let mut tc = Vec::with_capacity(n_bars);
+    for i in 0..n_bars {
+        let px = 95_000.0 + (i as f64) * 1.5;
+        open_ts.push(first_open + (i as i64) * ONE_MIN_MS);
+        o.push(px);
+        h.push(px + 10.0);
+        l.push(px - 10.0);
+        c.push(px + 2.0);
+        v.push(12.0);
+        qv.push(12.0 * px);
+        tbv.push(6.5);
+        tc.push(150);
+    }
+    let btc_tail_path = tail_dir.join("BTC.npz");
+    write_compressed_npz_1d_atomic(
+        &btc_tail_path,
+        &[
+            ("open_time_ms", NpyWriteSlice::I64(&open_ts)),
+            ("open", NpyWriteSlice::F64(&o)),
+            ("high", NpyWriteSlice::F64(&h)),
+            ("low", NpyWriteSlice::F64(&l)),
+            ("close", NpyWriteSlice::F64(&c)),
+            ("volume", NpyWriteSlice::F64(&v)),
+            ("quote_volume", NpyWriteSlice::F64(&qv)),
+            ("taker_buy_base_vol", NpyWriteSlice::F64(&tbv)),
+            ("trade_count", NpyWriteSlice::I64(&tc)),
+        ],
+    )
+    .unwrap();
+
+    let v4_bundle = load_real_v4_bundle();
+    let v25_bundle = load_real_v25_bundle();
+    let updater = Arc::new(
+        CausalMeso5mUpdater::new_with_v25(v4_bundle, v25_bundle, seed_path, tail_dir).unwrap(),
+    );
+    let syms = vec!["BTC".to_string()];
+    let _ = updater
+        .warmup_all_v25_barrier(&syms, Some(cur_5m), false)
+        .await
+        .unwrap();
+
+    let ino_before = fs::metadata(&btc_tail_path).unwrap().ino();
+    let (_, snap_refreshed, _, _) = updater
+        .refresh_5m_v25_barrier(&syms, Some(cur_5m))
+        .await
+        .unwrap();
+    assert_eq!(snap_refreshed.t_barrier_ms, cur_5m);
+    assert_eq!(snap_refreshed.active_symbols, 1);
+    let ino_after = fs::metadata(&btc_tail_path).unwrap().ino();
+    assert_eq!(
+        ino_before, ino_after,
+        "P2-5 must NOT rewrite tail .npz via atomic rename when symbol received no new delta"
+    );
+}

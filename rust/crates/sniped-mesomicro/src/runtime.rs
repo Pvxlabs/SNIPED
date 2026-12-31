@@ -27,8 +27,8 @@ use crate::meso_updater::{assert_safe_player_path, now_epoch_ms, CausalMeso5mUpd
 use crate::models::ShadowBundle;
 use crate::strategy::{
     compute_meso_z_edge_scalar, DualTrackPositionState, GroupAConcurrencyCoordinator, LiveBar1s,
-    MesoMicroV2Strategy, MesoStateStore, TickInput, BAR_BUFFER_CAP, MAX_MESO_STALENESS_MS,
-    MESO_HISTORY_BARS,
+    MesoMicroV2Strategy, MesoStateStore, MesoV25BarrierSnapshot, TickInput, BAR_BUFFER_CAP,
+    MAX_MESO_STALENESS_MS, MESO_HISTORY_BARS,
 };
 use crate::universe::{
     normalize_sniped_pair, partition_symbol_shards, ACTOR_PREFIX, CLIENT_POLICY_VERSION,
@@ -242,6 +242,23 @@ pub fn resolve_v25_artifact_paths(
             "sep2026_p_whipsaw_calibration.json",
         ),
     }
+}
+
+/// Determine whether the synchronized 72-symbol `MesoFM v2.5` 5-minute barrier needs to run
+/// for `cur_5m_boundary`. Relies strictly on `v25_snapshot.t_barrier_ms` (and the `+2.5s`
+/// candle-finalization grace offset) rather than per-symbol legacy v2 packet timestamps so
+/// persistently `inactive` symbols (e.g. closed RWA markets) never trigger 12s re-run storms.
+pub fn should_refresh_v25_barrier(
+    now_ms: i64,
+    cur_5m_boundary: i64,
+    last_target_5m_ms: i64,
+    v25_snap: Option<&MesoV25BarrierSnapshot>,
+) -> bool {
+    if now_ms < cur_5m_boundary + 2_500 {
+        return false;
+    }
+    cur_5m_boundary > last_target_5m_ms
+        || v25_snap.is_none_or(|snap| snap.t_barrier_ms < cur_5m_boundary)
 }
 
 pub fn build_symbol_ws_url(base_ws_url: &str, symbol: &str, lite: bool) -> Result<String, String> {
@@ -973,10 +990,12 @@ impl SymbolArenaSession {
             && matches!(r_side.as_deref(), Some("LONG" | "SHORT"));
         state.round_status = r_stat;
         state.round_side = r_side;
-        state
-            .strategy
-            .group_a_coord
-            .sync_observation(&state.strategy.base_sym, is_open, now_sec, now_mono);
+        if is_open || state.strategy.pending_open_side().is_none() {
+            state
+                .strategy
+                .group_a_coord
+                .sync_observation(&state.strategy.base_sym, is_open, now_sec, now_mono);
+        }
     }
 
     pub async fn run_forever(self: Arc<Self>, stop_flag: Arc<AtomicBool>, stop_notify: Arc<Notify>) {
@@ -1293,19 +1312,35 @@ impl MesoMicroV2PlayerRuntime {
     }
 
     async fn meso_5m_loop(&self) {
-        let mut last_target_5m_ms = now_epoch_ms().div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+        let mut last_target_5m_ms = if self.meso_updater.has_v25() {
+            self.meso_store
+                .v25_snapshot()
+                .map_or(0, |snap| snap.t_barrier_ms)
+        } else {
+            now_epoch_ms().div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS
+        };
         while !self.stop_flag.load(Ordering::Relaxed) {
             let now_ms = now_epoch_ms();
             let cur_5m_boundary = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
             let next_wake_ms = cur_5m_boundary + FIVE_MIN_MS + 2_500;
 
-            let needs_refresh = (now_ms >= cur_5m_boundary + 2_500)
-                && (cur_5m_boundary > last_target_5m_ms
-                    || self.target_base_syms.iter().any(|s| {
-                        self.meso_store
-                            .get(s)
-                            .is_none_or(|p| p.bar_close_ts_ms < cur_5m_boundary)
-                    }));
+            let needs_refresh = if self.meso_updater.has_v25() {
+                let snap = self.meso_store.v25_snapshot();
+                should_refresh_v25_barrier(
+                    now_ms,
+                    cur_5m_boundary,
+                    last_target_5m_ms,
+                    snap.as_deref(),
+                )
+            } else {
+                (now_ms >= cur_5m_boundary + 2_500)
+                    && (cur_5m_boundary > last_target_5m_ms
+                        || self.target_base_syms.iter().any(|s| {
+                            self.meso_store
+                                .get(s)
+                                .is_none_or(|p| p.bar_close_ts_ms < cur_5m_boundary)
+                        }))
+            };
 
             if !needs_refresh {
                 let sleep_s = (((next_wake_ms - now_ms) as f64) / 1000.0).clamp(1.0, 15.0);
@@ -1333,19 +1368,13 @@ impl MesoMicroV2PlayerRuntime {
                             compute_ms,
                             utc_now_iso(),
                         );
-                        last_target_5m_ms = cur_5m_boundary;
+                        last_target_5m_ms = barrier_ts.max(cur_5m_boundary);
                         let (rss_mb, _) = read_proc_rss_mb_async().await;
                         tracing::info!(
                             "[MESOMICRO-V2.5 BARRIER] Atomic swap active={active_n}/{} inactive={inactive_n} @ {:?} in {total_ms:.1}ms (pure_rust_compute={compute_ms:.2}ms, RSS={rss_mb:.1}MB)",
                             self.target_base_syms.len(),
                             ms_to_utc_iso(barrier_ts),
                         );
-                        if active_n < self.target_base_syms.len() {
-                            tokio::select! {
-                                _ = self.stop_notify.notified() => break,
-                                _ = tokio::time::sleep(Duration::from_secs(12)) => {}
-                            }
-                        }
                     }
                     Err(err) => {
                         tracing::error!("[MESOMICRO-V2.5 BARRIER] refresh error: {err}");
