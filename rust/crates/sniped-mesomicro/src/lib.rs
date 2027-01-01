@@ -6,6 +6,7 @@ pub mod math;
 pub mod meso_updater;
 pub mod models;
 pub mod npz;
+pub mod plugin_abi;
 pub mod runtime;
 pub mod strategy;
 pub mod universe;

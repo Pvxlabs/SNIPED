@@ -1,0 +1,236 @@
+{
+  "version": "coupling_v2_5_manifest_v1",
+  "locked_before_blind_oos_utc": "2026-12-31T16:27:40Z",
+  "blind_oos_sealed_at_freeze_time": true,
+  "zero_static_symbol_id": true,
+  "zero_static_asset_group_id": true,
+  "zero_hardcoded_utc_hour_switch": true,
+  "frozen_artifacts": {
+    "coupling_v2_5_frozen.pt": {
+      "path": "/work/dev/orion-mesofm/coupling_v2_5/coupling_v2_5_frozen.pt",
+      "size_bytes": 85619,
+      "sha256": "12ff03bababc18b16d8a8edca8fd1b404048bac3ebfaf180d0f3992b80f953dc"
+    },
+    "coupling_v2_5_frozen.npz": {
+      "path": "/work/dev/orion-mesofm/coupling_v2_5/coupling_v2_5_frozen.npz",
+      "size_bytes": 77768,
+      "n_arrays": 49,
+      "sha256": "0738fb1b0b11ee8737191cd0a5e29139d96f11a97c197561b88fe031311f0c60"
+    }
+  },
+  "upstream_frozen_backbones": {
+    "mesofm_v2_5_frozen.pt": "7c5b388f9d29e83400ef6fa31c42c92caeb7e2ee2f371c2d2683d4dc308f1a80",
+    "mesofm_v2_5_frozen.npz": "e5e3622c10e78ef6403cd31d4d991b5f7418d0a3d08c3c1e5204f63a1cd21c79",
+    "train_12_14_21.pkl": "0f0703af664d3f465c5b5da5963926670ecf9462b1986e305e8d4ad422c593d8",
+    "val_12_23_24.pkl": "a0a68f90b485e313cf19976e59a018b0a3f926f6f053b79c94368b62c11f2349"
+  },
+  "socket_architectures": {
+    "MesoV25EntryFiLMSocket": {
+      "param_count": 7487,
+      "config": {
+        "h2_dim": 64,
+        "z_meso_dim": 64,
+        "z_regime_dim": 16,
+        "cond_scalar_dim": 24,
+        "micro_prob_dim": 3,
+        "n_h2_pc": 8,
+        "d_zm_dir": 12,
+        "d_zm_abs": 8,
+        "d_cond_hid": 28,
+        "d_micro_out": 8,
+        "dropout": 0.25
+      }
+    },
+    "MesoV25LifecycleQSocket": {
+      "param_count": 9230,
+      "config": {
+        "h2_dim": 64,
+        "lc_dim": 16,
+        "env_dim": 12,
+        "d_dir": 16,
+        "d_reg": 16,
+        "d_ctx": 24,
+        "d_hid1": 48,
+        "d_hid2": 24,
+        "dropout": 0.2,
+        "clip_margin": 10.0
+      },
+      "locked_action_prior": [
+        -0.01,
+        0.0,
+        -0.01,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "locked_policy_config": {
+    "tau_entry_usdt": -1.084158,
+    "tau_liq50_1h": 0.2,
+    "tau_tox": 0.3,
+    "tau_whipsaw": 0.12,
+    "min_aligned_z_v25": 0.015,
+    "max_isolated_chase_hazard": 0.7,
+    "min_hold_q_eval_sec": 5,
+    "stall_eval_sec": 120,
+    "max_hold_sec": 1800,
+    "k_mfe_q50_profit_gate": 0.9,
+    "k_mfe_q80_auto_lock": 0.8,
+    "k_mae_q80_5m_adverse_gate": 0.85,
+    "k_mae_q80_hard_sl": 1.1,
+    "min_sl_floor_bp": 16.0,
+    "lock_min_net_bp": 8.0,
+    "lock_retain_frac": 0.62,
+    "q_close_margin_usdt": 0.04,
+    "extend_window_sec": 10,
+    "p_whipsaw_entry_max": 0.124354
+  },
+  "train_provenance": {
+    "train_wall_sec": 88.25,
+    "q_socket_stage1": {
+      "n_train_states": 42315,
+      "selected_epochs_train_4fold_cv": 7,
+      "train_4fold_cv_min_loss": 1.42025,
+      "train_4fold_cv_hold_vs_close_auc": 0.5255,
+      "param_count": 9230
+    },
+    "q_socket_stage2": {
+      "n_train_states": 42310,
+      "selected_epochs_train_4fold_cv": 4,
+      "train_4fold_cv_min_loss": 1.16638,
+      "train_4fold_cv_hold_vs_close_auc": 0.5365,
+      "param_count": 9230
+    },
+    "entry_film_socket": {
+      "n_train_episodes": 1253,
+      "selected_weight_decay_train_cv": 0.35,
+      "selected_epochs_train_cv": 13,
+      "train_4fold_oof_rank_ic": 0.0014,
+      "train_4fold_oof_win_auc": 0.5219,
+      "param_count": 7487
+    }
+  },
+  "val_12_23_24_headline_stream": {
+    "Arm_Base": {
+      "rounds": 38,
+      "win_rate_pct": 36.84,
+      "payoff_ratio_rr": 2.263,
+      "profit_factor": 1.32,
+      "ev_bp": 4.4,
+      "total_net_pnl_usdt": 16.71,
+      "max_drawdown_pct": 15.59,
+      "bootstrap_p05_usdt": -0.4738,
+      "liq_pct": 0.0
+    },
+    "Arm_S3_Entry": {
+      "rounds": 37,
+      "win_rate_pct": 35.14,
+      "payoff_ratio_rr": 1.926,
+      "profit_factor": 1.043,
+      "ev_bp": 0.62,
+      "total_net_pnl_usdt": 2.3,
+      "max_drawdown_pct": 17.07,
+      "bootstrap_p05_usdt": -0.8975,
+      "liq_pct": 0.0
+    },
+    "Arm_S3_Exit": {
+      "rounds": 34,
+      "win_rate_pct": 50.0,
+      "payoff_ratio_rr": 1.219,
+      "profit_factor": 1.219,
+      "ev_bp": 3.91,
+      "total_net_pnl_usdt": 13.3,
+      "max_drawdown_pct": 25.99,
+      "bootstrap_p05_usdt": -0.8199,
+      "liq_pct": 0.0
+    },
+    "Arm_S3_Full": {
+      "rounds": 35,
+      "win_rate_pct": 48.57,
+      "payoff_ratio_rr": 1.469,
+      "profit_factor": 1.387,
+      "ev_bp": 5.7,
+      "total_net_pnl_usdt": 19.94,
+      "max_drawdown_pct": 10.78,
+      "bootstrap_p05_usdt": -0.5172,
+      "liq_pct": 0.0
+    }
+  },
+  "sep2026_val_p_whipsaw_calibration": {
+    "calibrated_utc": "2026-12-31T17:58:11Z",
+    "criterion": "zero_parameter_empirical_prevalence_matched_quantile_Q_{1-pi_val}",
+    "criterion_formula": "p_whipsaw_entry_max = round(quantile(p_whipsaw_sep2026_val, 1.0 - mean(whipsaw_15m)), 6)",
+    "dataset": "Sep-2026 Val (68 active pre-OOS OMD-72 symbols, <= 2026-10-01T00:00:00Z)",
+    "december_data_touched": false,
+    "n_rows": 584305,
+    "n_positive_whipsaw_15m": 9706,
+    "max_label_end_ms": 1790812800000,
+    "ts_val_end_ms_cap": 1790812800000,
+    "empirical_prevalence_pi_val": 0.01661119,
+    "quantile_level_1_minus_pi": 0.98338881,
+    "locked_p_whipsaw_entry_max": 0.124354,
+    "reference_sep2026_val_thresholds": {
+      "q98_0_threshold": 0.10766,
+      "max_f1_threshold": 0.140356,
+      "max_f1_value": 0.27201
+    },
+    "calibration_artifact": "/work/dev/orion-mesofm/coupling_v2_5/sep2026_p_whipsaw_calibration.json",
+    "cohorts_at_locked_threshold": {
+      "ALL_72": {
+        "threshold": 0.124354,
+        "cdf_le_threshold_pct": 98.3389,
+        "blocked_count": 9706,
+        "blocked_pct": 1.6611,
+        "empirical_whipsaw_rate_given_blocked_pct": 27.0039,
+        "lift_vs_base_rate": 16.256,
+        "precision": 0.270039,
+        "recall": 0.270039,
+        "f1": 0.270039
+      },
+      "Seen_60": {
+        "threshold": 0.124354,
+        "cdf_le_threshold_pct": 98.2778,
+        "blocked_count": 8285,
+        "blocked_pct": 1.7222,
+        "empirical_whipsaw_rate_given_blocked_pct": 27.0368,
+        "lift_vs_base_rate": 15.685,
+        "precision": 0.270368,
+        "recall": 0.27014,
+        "f1": 0.270254
+      },
+      "Unseen_12": {
+        "threshold": 0.124354,
+        "cdf_le_threshold_pct": 98.6237,
+        "blocked_count": 1421,
+        "blocked_pct": 1.3763,
+        "empirical_whipsaw_rate_given_blocked_pct": 26.8121,
+        "lift_vs_base_rate": 19.578,
+        "precision": 0.268121,
+        "recall": 0.269448,
+        "f1": 0.268783
+      },
+      "Crypto_AB": {
+        "threshold": 0.124354,
+        "cdf_le_threshold_pct": 99.4208,
+        "blocked_count": 1196,
+        "blocked_pct": 0.5792,
+        "empirical_whipsaw_rate_given_blocked_pct": 17.3077,
+        "lift_vs_base_rate": 17.754,
+        "precision": 0.173077,
+        "recall": 0.102832,
+        "f1": 0.129012
+      },
+      "RWA_GroupC": {
+        "threshold": 0.124354,
+        "cdf_le_threshold_pct": 97.7475,
+        "blocked_count": 8510,
+        "blocked_pct": 2.2525,
+        "empirical_whipsaw_rate_given_blocked_pct": 28.3666,
+        "lift_vs_base_rate": 13.931,
+        "precision": 0.283666,
+        "recall": 0.313792,
+        "f1": 0.29797
+      }
+    }
+  }
+}

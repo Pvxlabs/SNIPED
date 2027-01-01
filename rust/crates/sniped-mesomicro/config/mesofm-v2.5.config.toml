@@ -1,0 +1,65 @@
+# Orion Strategy Plugin ABI v1 — MesoFM v2.5 + MicroFM v0.4-R2 + Arm_S3_Exit (policy_version = 5)
+# Canonical 4-section configuration template (`[strategy]`, `[model]`, `[feed]`, `[risk]`).
+
+[strategy]
+name = "orion-mesomicro-v2.5"
+version = "2.5.0"
+policy_version = 5
+track = "arm_s3_exit_v25"
+directional_bias = "BOTH"
+eval_interval_ms = 1000
+heartbeat_interval_ms = 5000
+cooldown_after_exit_sec = 10.0
+max_vol_15s_bps = 55.0
+close_retry_cooldown_ms = 5000
+pending_fill_timeout_ms = 15000
+
+[model]
+# Omit `bundle_dir` to use the 5 compile-time embedded frozen model assets.
+# When set, all 5 files (`mesofm_v2_5_frozen.npz`, `coupling_v2_5_frozen.npz`,
+# `coupling_v2_5_manifest.json`, `sep2026_p_whipsaw_calibration.json`,
+# `shadow_v2_models_frozen.npz`) are loaded from `bundle_dir` with strict SHA-256 verification.
+# bundle_dir = "/opt/terminal/models/mesofm-v2.5"
+verify_sha256 = true
+expected_p_whipsaw_entry_max = 0.124354
+
+[feed]
+provider = "plugin_internal"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+timeframes = ["1m", "5m"]
+trade_symbols = [
+    "BTCUSDT.P",
+    "ETHUSDT.P",
+    "SOLUSDT.P",
+    "NVDAUSDT.P",
+    "TSLAUSDT.P",
+    "XAUUSDT.P",
+]
+ws_url = "wss://ws.bitget.com/v2/ws/public"
+rest_base_url = "https://api.bitget.com"
+ws_enabled = true
+meso_fetch_network = true
+warmup_1m_bars = 10800
+min_meso_active_symbols = 48
+min_micro_warmup_bars = 65
+# Optional persistent 10,800-bar 1m seed/tail cache paths:
+# seed_1m_npz = "/opt/terminal/cache/meso_1m_seed_omd72_10800.npz"
+# tail_dir = "/opt/terminal/cache/meso_1m_tail_omd72"
+
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 2
+max_daily_drawdown_usdt = 25.0
+stale_feed_ms = 5000
+max_spread_bps = 4.0
+bitget_fee_tier = "VIP0_TAKER"
+max_taker_fee_bps_group_a = 1.50
+max_taker_fee_bps_group_b = 2.00
+max_taker_fee_bps_group_c = 0.65
+max_roundtrip_cost_bps = 7.50
+min_edge_over_cost_bps = 1.00
+kill_switch = false

@@ -9,6 +9,10 @@ description = "Pure-Rust native OMD-72 dual-track MESOMICRO-V2 AI player (MesoFM
 name = "sniped-mesomicro"
 path = "src/main.rs"
 
+[[bin]]
+name = "orion-mesomicro-plugin"
+path = "src/bin/orion-mesomicro-plugin.rs"
+
 [dependencies]
 chrono = { workspace = true }
 crc32fast = "1.4"
@@ -22,9 +26,11 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 sniped-arena = { path = "../sniped-arena" }
 sniped-core = { path = "../sniped-core" }
+sniped-market = { path = "../sniped-market" }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process"] }
 tokio-tungstenite = { workspace = true }
+toml = "0.8"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
