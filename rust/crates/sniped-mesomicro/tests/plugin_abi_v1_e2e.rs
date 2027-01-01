@@ -755,6 +755,41 @@ kill_switch = false
         }
     }
 
+    // Allow the plugin to finish evaluating the final queued breakout bar in debug builds.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while triggered_intent.is_none() && tokio::time::Instant::now() < settle_deadline {
+        let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), stdout_lines.next_line()).await
+        else {
+            continue;
+        };
+        let val: Value = serde_json::from_str(raw.trim()).expect("pure JSON stdout");
+        let msg: PluginToHostMessage = serde_json::from_value(val).expect("ABI v1 msg");
+        match msg {
+            PluginToHostMessage::Ready { .. } => saw_ready = true,
+            PluginToHostMessage::Heartbeat { warmup_ready, .. } if warmup_ready => {
+                saw_warm_heartbeat = true;
+            }
+            PluginToHostMessage::Intent {
+                intent_id,
+                symbol,
+                action,
+                reference_price,
+                ..
+            } => {
+                assert!(saw_ready);
+                assert_eq!(symbol, "BTCUSDT.P");
+                assert!(matches!(action.as_str(), "LONG" | "SHORT"));
+                triggered_intent = Some((
+                    intent_id.expect("intent_id present"),
+                    action,
+                    reference_price.expect("reference_price present"),
+                ));
+            }
+            _ => {}
+        }
+    }
+
     assert!(saw_ready, "plugin must emit Ready once 10,800-bar Meso + 65-bar Micro warmup finishes");
     assert!(saw_warm_heartbeat, "plugin must emit Heartbeat(warmup_ready=true)");
     let (intent_id, open_action, ref_px) = match triggered_intent {
@@ -1070,6 +1105,147 @@ tail_dir = "{}"
         }
     }
     assert!(saw_drained, "must emit Drained once open position closes");
+    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn sparse_bitget_ws_trade_cadence_reaches_warmup_ready() {
+    let tmp = TempDirGuard::new("sparse-micro-warmup");
+    let tail_dir = tmp.path().join("tail_omd72");
+    fs::create_dir_all(&tail_dir).unwrap();
+
+    let now_ms = now_epoch_ms();
+    let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+    seed_offline_1m_tail_symbol(&tail_dir, "BTC", t_barrier_ms, 1_500, 92_000.0, 0.10);
+    seed_offline_1m_tail_symbol(&tail_dir, "ETH", t_barrier_ms, 1_500, 3_100.0, -0.05);
+    seed_offline_1m_tail_symbol(&tail_dir, "SOL", t_barrier_ms, 1_500, 185.0, 0.02);
+
+    let cfg_toml = format!(
+        r#"
+[strategy]
+name = "orion-mesomicro-v2.5"
+version = "2.5.0"
+policy_version = 5
+track = "arm_s3_exit_v25"
+directional_bias = "BOTH"
+eval_interval_ms = 100
+heartbeat_interval_ms = 150
+
+[model]
+verify_sha256 = true
+expected_p_whipsaw_entry_max = 0.124354
+
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+timeframes = ["1m", "5m"]
+trade_symbols = ["BTCUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+warmup_1m_bars = 10800
+min_meso_active_symbols = 3
+min_micro_warmup_bars = 65
+tail_dir = "{}"
+
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 2
+max_daily_drawdown_usdt = 25.0
+stale_feed_ms = 5000
+max_spread_bps = 4.0
+bitget_fee_tier = "PRO6_MM_TIER1"
+max_taker_fee_bps_group_a = 1.50
+max_taker_fee_bps_group_b = 2.00
+max_taker_fee_bps_group_c = 0.65
+max_roundtrip_cost_bps = 7.50
+min_edge_over_cost_bps = 1.00
+kill_switch = true
+"#,
+        tail_dir.display()
+    );
+
+    let mut child = Command::new(plugin_bin_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn orion-mesomicro-plugin");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut stdout_lines = BufReader::new(stdout).lines();
+
+    let init_line = encode_ndjson_line(&HostToPluginMessage::Init {
+        strategy_id: "strat_sparse_warmup".to_string(),
+        workspace_id: "ws_e2e".to_string(),
+        config_toml: cfg_toml,
+        open_positions: vec![],
+    })
+    .unwrap();
+    stdin.write_all(init_line.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    let _ = read_next_plugin_msg(&mut stdout_lines, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Simulate realistic Bitget WS ~2.5s trade batches over 70s (~24 active 1s buckets out of 65).
+    let cur_sec = now_epoch_ms().div_euclid(1000);
+    for step in 0..24_i64 {
+        let sec = cur_sec - 69 + step * 3;
+        let px = 92_000.0 + (step as f64) * 0.5;
+        let line = encode_ndjson_line(&HostToPluginMessage::MarketTick {
+            venue: "BITGET".to_string(),
+            symbol: "BTCUSDT.P".to_string(),
+            ts_ms: sec * 1000,
+            last: px,
+            bid: px - 0.5,
+            ask: px + 0.5,
+        })
+        .unwrap();
+        stdin.write_all(line.as_bytes()).await.unwrap();
+    }
+    stdin.flush().await.unwrap();
+
+    let mut saw_ready = false;
+    let mut saw_warm_hb = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_ready && saw_warm_hb) {
+        if let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(500), stdout_lines.next_line()).await
+        {
+            if let Ok(msg) = serde_json::from_str::<PluginToHostMessage>(&raw) {
+                match msg {
+                    PluginToHostMessage::Ready { .. } => saw_ready = true,
+                    PluginToHostMessage::Heartbeat {
+                        warmup_ready,
+                        metrics,
+                        ..
+                    } if warmup_ready => {
+                        assert_eq!(metrics["risk_kill_switch"], serde_json::json!(true));
+                        assert!(metrics["micro_ready_trade_symbols"].as_u64().unwrap_or(0) >= 1);
+                        saw_warm_hb = true;
+                    }
+                    PluginToHostMessage::Intent { .. } => {
+                        panic!("kill_switch=true must never emit Intent");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_ready, "sparse ~3s trade cadence over 65s must emit Ready");
+    assert!(saw_warm_hb, "sparse ~3s trade cadence must emit Heartbeat(warmup_ready=true)");
+
+    let shutdown = encode_ndjson_line(&HostToPluginMessage::Shutdown).unwrap();
+    let _ = stdin.write_all(shutdown.as_bytes()).await;
+    let _ = stdin.flush().await;
     let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
         .await
         .unwrap()

@@ -391,7 +391,11 @@ impl RuntimeSession {
 
     fn count_micro_warm_trade_symbols(&self) -> usize {
         let req_bars = self.cfg.feed.min_micro_warmup_bars;
-        let min_active_bars = req_bars.saturating_sub(15).max(1);
+        // Require a full continuous `req_bars` 1s history window plus at least 3 active
+        // trade seconds (matching `strategy::GROUP_C_MIN_ACTIVE_BARS`), so real Bitget
+        // public WS ~2s trade batches warm up reliably while stale forward-filled-only
+        // windows stay unready.
+        let min_active_bars = req_bars.clamp(1, 3);
         self.cfg
             .trade_whitelist
             .iter()
