@@ -40,6 +40,12 @@ pub const MIN_MESO_WARMUP_BARS: usize = 480;
 /// Opus 5.5 Red Line #3: strict 15-second barrier fetch timeout per symbol.
 /// Any symbol timing out (`>15s`) is marked `inactive` at `t_barrier_ms` (never substitutes stale bars).
 pub const BARRIER_FETCH_TIMEOUT_SEC: u64 = 15;
+/// Binance Futures public klines rate limit budget (`24.0 weight/s` = `1440 weight/min`, 60% of `2400 weight/min`).
+pub const MESO_PUBLIC_RATE_LIMIT_PER_SEC: f64 = 24.0;
+/// Equivalent limiter weight charged per Bitget `/api/v2/mix/market/candles` fallback call (`<= 12 req/s` < `20 req/s`).
+pub const BITGET_CANDLES_FALLBACK_WEIGHT: f64 = 2.0;
+/// Concurrent 1m delta fetch permits across 72-symbol 5m barrier refreshes (`~3s` barrier wall time).
+pub const MESO_FETCH_CONCURRENCY: usize = 12;
 const MAX_BACKFILL_PAGES: usize = 16;
 const PER_SYMBOL_BACKFILL_TIMEOUT_SEC: u64 = 45;
 const PUBLIC_BINANCE_KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
@@ -79,15 +85,25 @@ impl PublicRateLimiter {
     }
 
     pub async fn wait(&self) {
+        self.wait_weight(1.0).await;
+    }
+
+    pub async fn wait_weight(&self, weight: f64) {
+        let eff_weight = if weight.is_finite() {
+            weight.clamp(1.0, 1_000.0)
+        } else {
+            1.0
+        };
+        let step = self.interval.mul_f64(eff_weight);
         let sleep_dur = {
             let mut next_t = self.next_t.lock();
             let now = Instant::now();
             if now < *next_t {
                 let d = *next_t - now;
-                *next_t += self.interval;
+                *next_t += step;
                 Some(d)
             } else {
-                *next_t = now + self.interval;
+                *next_t = now + step;
                 None
             }
         };
@@ -723,7 +739,7 @@ impl CausalMeso5mUpdater {
             tail_dir,
             http,
             http_direct,
-            limiter: PublicRateLimiter::new(3.5),
+            limiter: PublicRateLimiter::new(MESO_PUBLIC_RATE_LIMIT_PER_SEC),
             meta_by_sym: Mutex::new(HashMap::new()),
         })
     }
@@ -910,12 +926,17 @@ impl CausalMeso5mUpdater {
         })
     }
 
-    async fn get_public_json(&self, url: &str, query: &[(&str, String)]) -> Result<Value, String> {
+    async fn get_public_json(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+        weight: f64,
+    ) -> Result<Value, String> {
         for attempt in 0..2u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
             }
-            self.limiter.wait().await;
+            self.limiter.wait_weight(weight).await;
             match self.http.get(url).query(query).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     return resp.json::<Value>().await.map_err(|e| e.to_string());
@@ -933,7 +954,7 @@ impl CausalMeso5mUpdater {
                 Err(_) => {}
             }
 
-            self.limiter.wait().await;
+            self.limiter.wait_weight(weight).await;
             match self.http_direct.get(url).query(query).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     return resp.json::<Value>().await.map_err(|e| e.to_string());
@@ -973,6 +994,8 @@ impl CausalMeso5mUpdater {
         let mut pages = 0usize;
         while cur <= max_open_ms && pages < MAX_BACKFILL_PAGES {
             pages += 1;
+            let limit = compute_binance_klines_limit(cur, max_open_ms);
+            let req_weight = f64::from(binance_klines_request_weight(limit as usize));
             let payload = self
                 .get_public_json(
                     PUBLIC_BINANCE_KLINES_URL,
@@ -981,8 +1004,9 @@ impl CausalMeso5mUpdater {
                         ("interval", "1m".to_string()),
                         ("startTime", cur.to_string()),
                         ("endTime", (max_open_ms + ONE_MIN_MS - 1).to_string()),
-                        ("limit", "1500".to_string()),
+                        ("limit", limit.to_string()),
                     ],
+                    req_weight,
                 )
                 .await?;
             let Some(arr) = payload.as_array().filter(|a| !a.is_empty()) else {
@@ -1021,7 +1045,7 @@ impl CausalMeso5mUpdater {
                 out.taker_buy_base_vol.as_mut().unwrap().push(tbv);
                 out.trade_count.as_mut().unwrap().push(tc);
             }
-            if last_open < cur || arr.len() < 1500 {
+            if last_open < cur || arr.len() < (limit as usize) {
                 break;
             }
             cur = last_open + ONE_MIN_MS;
@@ -1032,6 +1056,7 @@ impl CausalMeso5mUpdater {
     async fn fetch_bitget_1m_fallback(
         &self,
         bg_symbol: &str,
+        contract_multiplier: f64,
         start_open_ms: i64,
         cutoff_close_ms: i64,
     ) -> Result<Raw1mCandles, String> {
@@ -1059,55 +1084,18 @@ impl CausalMeso5mUpdater {
                         ("endTime", cur_end.to_string()),
                         ("limit", "1000".to_string()),
                     ],
+                    BITGET_CANDLES_FALLBACK_WEIGHT,
                 )
                 .await?;
-            if let Some(code) = body.get("code").and_then(Value::as_str) {
-                if code != "00000" {
-                    let msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
-                    return Err(format!("Bitget API code={code} msg={msg}"));
-                }
-            }
-            let Some(data) = body
-                .get("data")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-            else {
-                break;
-            };
-            let mut oldest_ts = i64::MAX;
-            for item in data {
-                let Some(k) = item.as_array() else { continue };
-                if k.len() < 7 {
-                    continue;
-                }
-                let open_ms = parse_val_i64(&k[0]).unwrap_or(0);
-                oldest_ts = oldest_ts.min(open_ms);
-                if open_ms < start_open_ms || (open_ms + ONE_MIN_MS) > cutoff_close_ms {
-                    continue;
-                }
-                let (Some(o), Some(h), Some(l), Some(c), Some(v), Some(qv)) = (
-                    parse_val_f64(&k[1]),
-                    parse_val_f64(&k[2]),
-                    parse_val_f64(&k[3]),
-                    parse_val_f64(&k[4]),
-                    parse_val_f64(&k[5]),
-                    parse_val_f64(&k[6]),
-                ) else {
-                    continue;
-                };
-                let rng = (h - l).max(1e-12);
-                let buy_frac = (0.5 + 0.38 * ((c - o) / rng)).clamp(0.0, 1.0);
-                out.open_time_ms.push(open_ms);
-                out.open.push(o);
-                out.high.push(h);
-                out.low.push(l);
-                out.close.push(c);
-                out.volume.push(v);
-                out.quote_volume.as_mut().unwrap().push(qv);
-                out.taker_buy_base_vol.as_mut().unwrap().push(v * buy_frac);
-                out.trade_count.as_mut().unwrap().push(0);
-            }
-            if oldest_ts <= start_open_ms || oldest_ts >= cur_end || data.len() < 900 {
+            let (oldest_ts, page_len) = append_bitget_1m_fallback_page(
+                &body,
+                start_open_ms,
+                cutoff_close_ms,
+                contract_multiplier,
+                &mut out,
+            )?;
+            if page_len == 0 || oldest_ts <= start_open_ms || oldest_ts >= cur_end || page_len < 900
+            {
                 break;
             }
             cur_end = oldest_ts - 1;
@@ -1128,6 +1116,8 @@ impl CausalMeso5mUpdater {
         if clamped_start > cutoff_1m_close_ms - ONE_MIN_MS {
             return Raw1mCandles::default();
         }
+        let contract_mult =
+            bitget_fallback_contract_multiplier(&meta.binance_symbol, &meta.bitget_symbol);
         let fut = async {
             match self
                 .fetch_binance_1m(&meta.binance_symbol, clamped_start, cutoff_1m_close_ms)
@@ -1141,6 +1131,7 @@ impl CausalMeso5mUpdater {
                     match self
                         .fetch_bitget_1m_fallback(
                             &meta.bitget_symbol,
+                            contract_mult,
                             clamped_start,
                             cutoff_1m_close_ms,
                         )
@@ -1258,7 +1249,7 @@ impl CausalMeso5mUpdater {
         .unwrap_or_default();
 
         // Phase 2 (Rate-limited & timeout-protected delta backfill for any post-seed/tail gap)
-        let sem = Arc::new(Semaphore::new(6));
+        let sem = Arc::new(Semaphore::new(MESO_FETCH_CONCURRENCY));
         let mut handles = Vec::new();
         for (sym, last_open, _) in &scan_meta {
             let raw_start = last_open.map(|ts| ts + ONE_MIN_MS).unwrap_or(TS_VAL_END_MS);
@@ -1360,7 +1351,7 @@ impl CausalMeso5mUpdater {
                 .collect()
         };
 
-        let sem = Arc::new(Semaphore::new(6));
+        let sem = Arc::new(Semaphore::new(MESO_FETCH_CONCURRENCY));
         let mut handles = Vec::with_capacity(ready.len());
         for (sym, last_open) in &ready {
             let updater = self.clone();
@@ -1446,6 +1437,8 @@ impl CausalMeso5mUpdater {
         if clamped_start > cutoff_1m_close_ms - ONE_MIN_MS {
             return Ok(Raw1mCandles::default());
         }
+        let contract_mult =
+            bitget_fallback_contract_multiplier(&meta.binance_symbol, &meta.bitget_symbol);
         let fut = async {
             match self
                 .fetch_binance_1m(&meta.binance_symbol, clamped_start, cutoff_1m_close_ms)
@@ -1459,6 +1452,7 @@ impl CausalMeso5mUpdater {
                     match self
                         .fetch_bitget_1m_fallback(
                             &meta.bitget_symbol,
+                            contract_mult,
                             clamped_start,
                             cutoff_1m_close_ms,
                         )
@@ -1597,7 +1591,7 @@ impl CausalMeso5mUpdater {
             .unwrap_or_default();
 
             // Phase 2: concurrent backfill with per-symbol timeout (warmup uses PER_SYMBOL_BACKFILL_TIMEOUT_SEC)
-            let sem = Arc::new(Semaphore::new(6));
+            let sem = Arc::new(Semaphore::new(MESO_FETCH_CONCURRENCY));
             let mut handles = Vec::new();
             for (sym, last_open) in &scan_meta {
                 let raw_start = last_open.map(|ts| ts + ONE_MIN_MS).unwrap_or(TS_VAL_END_MS);
@@ -1760,7 +1754,7 @@ impl CausalMeso5mUpdater {
         };
 
         // Phase 1: Concurrent 72-symbol barrier fetch with strict 15s timeout (Opus 5.5 Red Line #3)
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(MESO_FETCH_CONCURRENCY));
         let mut handles = Vec::with_capacity(target_base_syms.len());
         for sym in target_base_syms {
             if !self.bundle.universe_meta_72.contains_key(sym) {
@@ -1899,6 +1893,133 @@ impl CausalMeso5mUpdater {
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         Ok((v2_pkts, v25_snap, total_ms, compute_ms))
     }
+}
+
+/// Dynamically computes Binance Futures `/fapi/v1/klines` `limit` parameter from the requested
+/// `[cur_open_ms, max_open_ms]` span (`clamp(10, 1500)`), keeping routine 5m refreshes at
+/// `limit = 10` (Binance request weight `1` instead of `10` at `limit = 1500`).
+#[inline]
+pub fn compute_binance_klines_limit(cur_open_ms: i64, max_open_ms: i64) -> i64 {
+    (((max_open_ms - cur_open_ms).div_euclid(ONE_MIN_MS)) + 2).clamp(10, 1500)
+}
+
+/// Official Binance USD-M Futures `/fapi/v1/klines` request weight schedule:
+/// `limit < 100 => 1`, `100..=499 => 2`, `500..=1000 => 5`, `> 1000 => 10`.
+#[inline]
+pub const fn binance_klines_request_weight(limit: usize) -> u32 {
+    if limit < 100 {
+        1
+    } else if limit < 500 {
+        2
+    } else if limit <= 1000 {
+        5
+    } else {
+        10
+    }
+}
+
+/// Resolves the price/volume contract multiplier needed to align Bitget USDT-FUTURES fallback
+/// candles with Binance Futures & `seed_npz` scale (e.g. `1000PEPEUSDT` -> `1000.0`,
+/// `1000000MOGUSDT` / `1MBABYDOGEUSDT` -> `1_000_000.0`).
+#[inline]
+pub fn bitget_fallback_contract_multiplier(binance_symbol: &str, bitget_symbol: &str) -> f64 {
+    let bn = binance_symbol.trim();
+    let bg = bitget_symbol.trim();
+    if bg.is_empty() {
+        return 1.0;
+    }
+    if bn == format!("1000{bg}") {
+        1000.0
+    } else if bn == format!("1000000{bg}") || bn == format!("1M{bg}") {
+        1_000_000.0
+    } else {
+        1.0
+    }
+}
+
+/// Parses and appends a single Bitget `/api/v2/mix/market/candles` 1m response page into `out`,
+/// applying `contract_multiplier` (`price * mult`, `volume / mult`, `taker_buy_base_vol / mult`,
+/// while `quote_volume` USDT notional stays invariant) when backing a `1000`-prefixed contract.
+pub fn append_bitget_1m_fallback_page(
+    body: &Value,
+    start_open_ms: i64,
+    cutoff_close_ms: i64,
+    contract_multiplier: f64,
+    out: &mut Raw1mCandles,
+) -> Result<(i64, usize), String> {
+    if let Some(code) = body.get("code").and_then(Value::as_str) {
+        if code != "00000" {
+            let msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
+            return Err(format!("Bitget API code={code} msg={msg}"));
+        }
+    }
+    let Some(data) = body
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return Ok((i64::MAX, 0));
+    };
+    let mult = if contract_multiplier.is_finite() && contract_multiplier > 0.0 {
+        contract_multiplier
+    } else {
+        1.0
+    };
+    if out.quote_volume.is_none() {
+        out.quote_volume = Some(Vec::new());
+    }
+    if out.taker_buy_base_vol.is_none() {
+        out.taker_buy_base_vol = Some(Vec::new());
+    }
+    if out.trade_count.is_none() {
+        out.trade_count = Some(Vec::new());
+    }
+
+    let mut oldest_ts = i64::MAX;
+    for item in data {
+        let Some(k) = item.as_array() else { continue };
+        if k.len() < 7 {
+            continue;
+        }
+        let open_ms = parse_val_i64(&k[0]).unwrap_or(0);
+        oldest_ts = oldest_ts.min(open_ms);
+        if open_ms < start_open_ms || (open_ms + ONE_MIN_MS) > cutoff_close_ms {
+            continue;
+        }
+        let (Some(raw_o), Some(raw_h), Some(raw_l), Some(raw_c), Some(raw_v), Some(qv)) = (
+            parse_val_f64(&k[1]),
+            parse_val_f64(&k[2]),
+            parse_val_f64(&k[3]),
+            parse_val_f64(&k[4]),
+            parse_val_f64(&k[5]),
+            parse_val_f64(&k[6]),
+        ) else {
+            continue;
+        };
+        let (o, h, l, c, v) = if (mult - 1.0).abs() > f64::EPSILON {
+            (
+                raw_o * mult,
+                raw_h * mult,
+                raw_l * mult,
+                raw_c * mult,
+                raw_v / mult,
+            )
+        } else {
+            (raw_o, raw_h, raw_l, raw_c, raw_v)
+        };
+        let rng = (h - l).max(1e-12);
+        let buy_frac = (0.5 + 0.38 * ((c - o) / rng)).clamp(0.0, 1.0);
+        out.open_time_ms.push(open_ms);
+        out.open.push(o);
+        out.high.push(h);
+        out.low.push(l);
+        out.close.push(c);
+        out.volume.push(v);
+        out.quote_volume.as_mut().unwrap().push(qv);
+        out.taker_buy_base_vol.as_mut().unwrap().push(v * buy_frac);
+        out.trade_count.as_mut().unwrap().push(0);
+    }
+    Ok((oldest_ts, data.len()))
 }
 
 fn parse_val_i64(v: &Value) -> Option<i64> {

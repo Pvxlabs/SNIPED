@@ -15,8 +15,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sniped_core::Symbol;
-use sniped_mesomicro::kernels::regime::{FIVE_MIN_MS, ONE_MIN_MS};
-use sniped_mesomicro::meso_updater::now_epoch_ms;
+use sniped_mesomicro::kernels::regime::{FIVE_MIN_MS, ONE_MIN_MS, Raw1mCandles};
+use sniped_mesomicro::meso_updater::{
+    MESO_FETCH_CONCURRENCY, MESO_PUBLIC_RATE_LIMIT_PER_SEC, append_bitget_1m_fallback_page,
+    binance_klines_request_weight, bitget_fallback_contract_multiplier,
+    compute_binance_klines_limit, now_epoch_ms,
+};
+use sniped_mesomicro::models::{load_shadow_bundle, parse_universe_omd72_json};
 use sniped_mesomicro::npz::{NpyWriteSlice, write_compressed_npz_1d_atomic};
 use sniped_mesomicro::plugin_abi::{
     ABI_VERSION_V1, DEFAULT_CONFIG_TOML, EXPECTED_COUPLING_V25_MANIFEST_SHA256,
@@ -26,6 +31,7 @@ use sniped_mesomicro::plugin_abi::{
     PluginManifestV1, PluginPositionSnapshot, PluginRuntimeKind, PluginToHostMessage,
     PortfolioRiskManager, encode_ndjson_line, load_verified_bundles, verify_embedded_assets,
 };
+use sniped_mesomicro::v25::stepper::MesoV25Packet;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -386,7 +392,7 @@ min_edge_over_cost_bps = 0.0
         EntryRiskVerdict::Blocked(r) if r.contains("STALE_FEED")
     ));
 
-    // Fresh feed allowed
+    // Fresh feed with missing MesoV25Packet under `policy_version = 5` is explicitly blocked (`P2-1`)
     assert_eq!(
         risk.check_entry_allowed(
             Symbol::BtcUsdt,
@@ -396,6 +402,42 @@ min_edge_over_cost_bps = 0.0
             Some(95_000.0),
             Some(95_010.0),
             None,
+        ),
+        EntryRiskVerdict::Blocked("BLOCK:MISSING_MESO_V25_PACKET".to_string())
+    );
+
+    let sample_v25_pkt = MesoV25Packet {
+        symbol: "BTC".to_string(),
+        bar_close_ts_ms: day1_ms - 30_000,
+        computed_at_ms: day1_ms - 29_500,
+        infer_ms: 1.0,
+        atr15_bps: 25.0,
+        z_meso: [0.1; 64],
+        z_regime: [0.05; 16],
+        mu_ret_bps: [10.0, 15.0, 25.0, 35.0],
+        sigma_ret_bps: [20.0, 28.0, 42.0, 70.0],
+        z_edge_h: [0.5; 4],
+        up_q50: [12.0, 20.0, 28.0, 38.0],
+        up_q80: [20.0, 32.0, 45.0, 60.0],
+        dn_q50: [12.0, 20.0, 28.0, 38.0],
+        dn_q80: [20.0, 32.0, 45.0, 60.0],
+        p_liq50_1h: [0.03, 0.03],
+        p_tox: [0.04, 0.04],
+        p_whipsaw: 0.05,
+        xsec10: [0.0; 10],
+        rwa_gap8: [0.0; 8],
+    };
+
+    // Fresh feed with valid MesoV25Packet allowed
+    assert_eq!(
+        risk.check_entry_allowed(
+            Symbol::BtcUsdt,
+            &cfg,
+            day1_ms,
+            Some(120),
+            Some(95_000.0),
+            Some(95_010.0),
+            Some(&sample_v25_pkt),
         ),
         EntryRiskVerdict::Allowed
     );
@@ -434,8 +476,10 @@ min_edge_over_cost_bps = 0.0
         EntryRiskVerdict::Blocked(r) if r.contains("MAX_DAILY_DRAWDOWN")
     ));
 
-    // Next UTC day automatically resets intraday circuit breaker
+    // Next UTC day automatically resets intraday circuit breaker (new 5m packet timestamp)
     let day2_ms = day1_ms + 86_400_000;
+    let mut day2_v25_pkt = sample_v25_pkt;
+    day2_v25_pkt.bar_close_ts_ms = day2_ms - 30_000;
     assert_eq!(
         risk.check_entry_allowed(
             Symbol::BtcUsdt,
@@ -444,7 +488,7 @@ min_edge_over_cost_bps = 0.0
             Some(50),
             Some(94_000.0),
             Some(94_010.0),
-            None,
+            Some(&day2_v25_pkt),
         ),
         EntryRiskVerdict::Allowed
     );
@@ -1246,6 +1290,549 @@ kill_switch = true
     let shutdown = encode_ndjson_line(&HostToPluginMessage::Shutdown).unwrap();
     let _ = stdin.write_all(shutdown.as_bytes()).await;
     let _ = stdin.flush().await;
+    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn external_array_universe_omd72_json_and_pepe_1000x_fallback_contract() {
+    // 1. Embedded ShadowBundle defaults PEPE -> 1000PEPEUSDT (no external JSON file)
+    let emb = load_verified_bundles(None).expect("embedded bundle");
+    let pepe_emb = emb
+        .shadow_bundle
+        .universe_meta_72
+        .get("PEPE")
+        .expect("PEPE in embedded universe_meta_72");
+    assert_eq!(pepe_emb.binance_symbol, "1000PEPEUSDT");
+    assert_eq!(pepe_emb.bitget_symbol, "PEPEUSDT");
+
+    // 2. External `universe_omd72.json` with `"symbols": [ ... ]` JSON Array
+    let tmp = TempDirGuard::new("array-u72-json");
+    let src = frozen_assets_src_dir();
+    let npz_dst = tmp.path().join("shadow_v2_models_frozen.npz");
+    fs::write(&npz_dst, fs::read(src.join("shadow_v2_models_frozen.npz")).unwrap()).unwrap();
+
+    let u72_arr_path = tmp.path().join("universe_omd72.json");
+    let arr_doc = serde_json::json!({
+        "generated_utc": "2026-12-28T08:40:25Z",
+        "symbols": [
+            {
+                "index": 1,
+                "symbol": "BTC",
+                "group": "A",
+                "bitget_taker_fee_bps_per_side": 1.5,
+                "bitget_taker_fee_bps_roundtrip": 3.0,
+                "bitget": { "symbol": "BTCUSDT" },
+                "binance": { "symbol": "BTCUSDT" }
+            },
+            {
+                "index": 6,
+                "symbol": "PEPE",
+                "group": "A",
+                "bitget_taker_fee_bps_per_side": 1.5,
+                "bitget_taker_fee_bps_roundtrip": 3.0,
+                "bitget": { "symbol": "PEPEUSDT" },
+                "binance": { "symbol": "1000PEPEUSDT" }
+            },
+            {
+                "index": 25,
+                "symbol": "NVDA",
+                "group": "C",
+                "bitget_taker_fee_bps_per_side": 0.65,
+                "bitget_taker_fee_bps_roundtrip": 1.30,
+                "bitget": { "symbol": "NVDAUSDT" },
+                "binance": { "symbol": "NVDAUSDT" }
+            }
+        ]
+    });
+    fs::write(&u72_arr_path, serde_json::to_string_pretty(&arr_doc).unwrap()).unwrap();
+
+    let loaded = load_shadow_bundle(&npz_dst, None, Some(&u72_arr_path))
+        .expect("load ShadowBundle with array universe_omd72.json");
+    assert_eq!(loaded.universe_meta_72.len(), 72);
+    assert_eq!(loaded.universe_meta_72["PEPE"].binance_symbol, "1000PEPEUSDT");
+    assert_eq!(loaded.universe_meta_72["PEPE"].bitget_symbol, "PEPEUSDT");
+    assert_eq!(loaded.universe_meta_72["NVDA"].group, "C");
+    assert!((loaded.universe_meta_72["NVDA"].bitget_taker_fee_bps_roundtrip - 1.30).abs() < 1e-12);
+
+    // 3. Bitget 1m fallback 1000x scaling parity & Binance dynamic limit
+    let mult = bitget_fallback_contract_multiplier(
+        &loaded.universe_meta_72["PEPE"].binance_symbol,
+        &loaded.universe_meta_72["PEPE"].bitget_symbol,
+    );
+    assert_eq!(mult, 1000.0);
+
+    let t0 = 1_798_800_000_000_i64;
+    let body = serde_json::json!({
+        "code": "00000",
+        "data": [[
+            t0.to_string(),
+            "0.00000385",
+            "0.00000395",
+            "0.00000380",
+            "0.00000392",
+            "1500000000",
+            "5850.00"
+        ]]
+    });
+    let mut raw = Raw1mCandles::default();
+    append_bitget_1m_fallback_page(&body, t0, t0 + ONE_MIN_MS, mult, &mut raw).unwrap();
+    assert_eq!(raw.len(), 1);
+    assert!((raw.open[0] - 0.00385).abs() < 1e-12);
+    assert!((raw.high[0] - 0.00395).abs() < 1e-12);
+    assert!((raw.low[0] - 0.00380).abs() < 1e-12);
+    assert!((raw.close[0] - 0.00392).abs() < 1e-12);
+    assert!((raw.volume[0] - 1_500_000.0).abs() < 1e-9);
+    assert!((raw.quote_volume.as_ref().unwrap()[0] - 5850.00).abs() < 1e-9);
+
+    assert_eq!(compute_binance_klines_limit(t0, t0 + 4 * ONE_MIN_MS), 10);
+    assert_eq!(binance_klines_request_weight(10), 1);
+    assert_eq!(binance_klines_request_weight(99), 1);
+    assert_eq!(binance_klines_request_weight(100), 2);
+    assert_eq!(binance_klines_request_weight(499), 2);
+    assert_eq!(binance_klines_request_weight(500), 5);
+    assert_eq!(binance_klines_request_weight(1000), 5);
+    assert_eq!(binance_klines_request_weight(1001), 10);
+    assert_eq!(binance_klines_request_weight(1500), 10);
+    assert_eq!(
+        bitget_fallback_contract_multiplier("1000000MOGUSDT", "MOGUSDT"),
+        1_000_000.0
+    );
+    assert_eq!(
+        bitget_fallback_contract_multiplier("1MBABYDOGEUSDT", "BABYDOGEUSDT"),
+        1_000_000.0
+    );
+    assert!((MESO_PUBLIC_RATE_LIMIT_PER_SEC - 24.0).abs() < 1e-12);
+    assert_eq!(MESO_FETCH_CONCURRENCY, 12);
+
+    // 4. Explicit non-existent `universe_omd72_path` MUST fail closed (`P2-7`)
+    let missing_u72 = tmp.path().join("does_not_exist_omd72.json");
+    let missing_err = load_shadow_bundle(&npz_dst, None, Some(&missing_u72))
+        .expect_err("explicit missing universe_omd72_path must return Err");
+    assert!(
+        missing_err.contains("Missing explicit universe_omd72 json:"),
+        "unexpected missing universe error: {missing_err}"
+    );
+
+    // 5. Top-level object without `"symbols"` ignores metadata keys (`version`, `generated_utc`)
+    let top_obj = serde_json::json!({
+        "version": "1.0",
+        "generated_utc": "2027-01-02T00:00:00Z",
+        "summary": { "count": 72 },
+        "BTC": { "group": "A", "binance": { "symbol": "BTCUSDT" } },
+        "PEPE": { "group": "A" }
+    });
+    let parsed_top = parse_universe_omd72_json(&top_obj);
+    assert_eq!(parsed_top.len(), 2);
+    assert!(!parsed_top.contains_key("VERSION"));
+    assert!(!parsed_top.contains_key("SUMMARY"));
+    assert_eq!(parsed_top["PEPE"].binance_symbol, "1000PEPEUSDT");
+}
+
+#[tokio::test]
+async fn e2e_stdio_same_meso_packet_reentry_guard_blocks_churn_after_cooldown() {
+    let tmp = TempDirGuard::new("stdio-same-meso-reentry");
+    let tail_dir = tmp.path().join("tail_omd72");
+    fs::create_dir_all(&tail_dir).unwrap();
+
+    let now_ms = now_epoch_ms();
+    let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+    seed_offline_1m_tail_symbol(&tail_dir, "BTC", t_barrier_ms, 1_500, 92_000.0, 0.20);
+    seed_offline_1m_tail_symbol(&tail_dir, "ETH", t_barrier_ms, 1_500, 3_100.0, -0.15);
+    seed_offline_1m_tail_symbol(&tail_dir, "SOL", t_barrier_ms, 1_500, 185.0, -0.25);
+
+    let cfg_toml = format!(
+        r#"
+[strategy]
+policy_version = 5
+directional_bias = "BOTH"
+eval_interval_ms = 5000
+heartbeat_interval_ms = 5000
+cooldown_after_exit_sec = 1.0
+max_vol_15s_bps = 60.0
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_meso_active_symbols = 3
+min_micro_warmup_bars = 65
+tail_dir = "{}"
+[risk]
+min_edge_over_cost_bps = 0.0
+"#,
+        tail_dir.display()
+    );
+
+    let mut child = Command::new(plugin_bin_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn plugin");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout_lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let init_line = encode_ndjson_line(&HostToPluginMessage::Init {
+        strategy_id: "strat_reentry_e2e".to_string(),
+        workspace_id: "ws_e2e".to_string(),
+        config_toml: cfg_toml,
+        open_positions: vec![],
+    })
+    .unwrap();
+    stdin.write_all(init_line.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    let _ = read_next_plugin_msg(&mut stdout_lines, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let cur_sec = now_epoch_ms().div_euclid(1000);
+    let total_n = 180_i64;
+    let base_sec = cur_sec - 170;
+    let mut px_btc = 95_000.0;
+    let mut first_intent: Option<(String, String, f64, i64)> = None;
+
+    for i in 0..total_n {
+        let sec = base_sec + i;
+        let (ret_bp, vol) = if i < total_n - 45 {
+            (0.8 * ((i as f64) * 0.2).sin(), 3.0)
+        } else if i < total_n - 25 {
+            (3.0, 5.0)
+        } else if i < total_n - 7 {
+            (-2.5, 2.0)
+        } else {
+            (2.5, 280.0)
+        };
+        let o = px_btc;
+        let mid = o * (1.0 + ret_bp * 1e-4);
+        let sp = mid * 0.4e-4;
+        let bid = mid - 0.5 * sp;
+        let ask = mid + 0.5 * sp;
+        let c = if i >= total_n - 7 { ask } else { mid };
+        let h = o.max(c).max(ask);
+        let l = o.min(c).min(bid);
+        px_btc = c;
+
+        let bar_line = encode_ndjson_line(&HostToPluginMessage::MarketBar {
+            venue: "BITGET".to_string(),
+            symbol: "BTCUSDT.P".to_string(),
+            timeframe: "1m".to_string(),
+            open_time_ms: sec * 1000,
+            close_time_ms: sec * 1000 + 250,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: vol,
+            is_closed: true,
+        })
+        .unwrap();
+        stdin.write_all(bar_line.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+
+        while let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(12), stdout_lines.next_line()).await
+        {
+            if let Ok(PluginToHostMessage::Intent {
+                intent_id,
+                action,
+                reference_price,
+                ..
+            }) = serde_json::from_str::<PluginToHostMessage>(raw.trim())
+            {
+                first_intent = Some((
+                    intent_id.unwrap(),
+                    action,
+                    reference_price.unwrap(),
+                    sec,
+                ));
+            }
+        }
+        if first_intent.is_some() {
+            break;
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while first_intent.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(150), stdout_lines.next_line()).await
+        {
+            if let Ok(PluginToHostMessage::Intent {
+                intent_id,
+                action,
+                reference_price,
+                ..
+            }) = serde_json::from_str::<PluginToHostMessage>(raw.trim())
+            {
+                first_intent = Some((
+                    intent_id.unwrap(),
+                    action,
+                    reference_price.unwrap(),
+                    base_sec + total_n,
+                ));
+            }
+        }
+    }
+    let (intent_id, open_action, ref_px, entry_sec) =
+        first_intent.expect("initial entry intent must fire");
+    let fill_side = if open_action == "LONG" { "BUY" } else { "SELL" };
+
+    // Confirm Fill, then immediately close via PositionClosed at `entry_sec + 1`
+    let fill_line = encode_ndjson_line(&HostToPluginMessage::Fill {
+        intent_id: Some(intent_id),
+        order_id: "ord_reentry_1".to_string(),
+        symbol: "BTCUSDT.P".to_string(),
+        side: fill_side.to_string(),
+        entry_price: ref_px,
+        filled_qty: 0.002,
+        ts_ms: entry_sec * 1000,
+    })
+    .unwrap();
+    let close_line = encode_ndjson_line(&HostToPluginMessage::PositionClosed {
+        symbol: "BTCUSDT.P".to_string(),
+        reason: "tp_exit".to_string(),
+        exit_price: Some(ref_px + 20.0),
+        ts_ms: (entry_sec + 1) * 1000,
+    })
+    .unwrap();
+    stdin.write_all(fill_line.as_bytes()).await.unwrap();
+    stdin.write_all(close_line.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    // Wait until POSITION_CLOSED log arrives AND > 1.0s wall-clock cooldown elapses
+    let mut saw_closed = false;
+    while !saw_closed {
+        if let PluginToHostMessage::Log { message, .. } =
+            read_next_plugin_msg(&mut stdout_lines, Duration::from_secs(4)).await
+        {
+            if message.contains("POSITION_CLOSED") {
+                saw_closed = true;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+
+    // Push 12 more aggressive breakout bars well past `cooldown_after_exit_sec = 1.0s` while still
+    // on the SAME 5m `t_barrier_ms` MesoV25Packet -> ZERO re-entry intents may be emitted!
+    for step in 2..14_i64 {
+        let sec = entry_sec.max(now_epoch_ms().div_euclid(1000)) + step;
+        let o = px_btc;
+        let mid = o * (1.0 + 2.5 * 1e-4);
+        let sp = mid * 0.4e-4;
+        let bid = mid - 0.5 * sp;
+        let ask = mid + 0.5 * sp;
+        px_btc = ask;
+        let bar_line = encode_ndjson_line(&HostToPluginMessage::MarketBar {
+            venue: "BITGET".to_string(),
+            symbol: "BTCUSDT.P".to_string(),
+            timeframe: "1m".to_string(),
+            open_time_ms: sec * 1000,
+            close_time_ms: sec * 1000 + 250,
+            open: o,
+            high: ask,
+            low: o.min(bid),
+            close: ask,
+            volume: 320.0,
+            is_closed: true,
+        })
+        .unwrap();
+        stdin.write_all(bar_line.as_bytes()).await.unwrap();
+    }
+    stdin.flush().await.unwrap();
+
+    while let Ok(Ok(Some(raw))) =
+        tokio::time::timeout(Duration::from_millis(250), stdout_lines.next_line()).await
+    {
+        let msg: PluginToHostMessage = serde_json::from_str(raw.trim()).unwrap();
+        assert!(
+            !matches!(msg, PluginToHostMessage::Intent { .. }),
+            "SAME_MESO_PACKET_REENTRY guard must block re-entry on identical 5m packet, got {msg:?}"
+        );
+    }
+
+    let shutdown = encode_ndjson_line(&HostToPluginMessage::Shutdown).unwrap();
+    let _ = stdin.write_all(shutdown.as_bytes()).await;
+    let _ = stdin.flush().await;
+    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn e2e_multi_symbol_market_bar_does_not_bypass_v_score_ranking_on_eval_interval() {
+    let tmp = TempDirGuard::new("multi-sym-vscore-e2e");
+    let tail_dir = tmp.path().join("tail_omd72");
+    fs::create_dir_all(&tail_dir).unwrap();
+
+    // Seed ETH (whitelist index 0, drift 0.10) and SOL (whitelist index 2, drift 0.20, proven higher
+    // Meso z_edge & Ridge `v_score`), with BTC (-0.25) providing negative LOO anchor so BOTH ETH and
+    // SOL pass `Arm_S3_Exit` LONG while SOL (`idx=2`, pushed last!) strictly outranks ETH (`idx=0`, pushed first!).
+    let now_ms = now_epoch_ms();
+    let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+    seed_offline_1m_tail_symbol(&tail_dir, "ETH", t_barrier_ms, 1_500, 3_100.0, 0.10);
+    seed_offline_1m_tail_symbol(&tail_dir, "BTC", t_barrier_ms, 1_500, 92_000.0, -0.25);
+    seed_offline_1m_tail_symbol(&tail_dir, "SOL", t_barrier_ms, 1_500, 185.0, 0.20);
+
+    // Keep `eval_interval_ms = 5_000` during bar ingestion to prove `MarketBar` alone emits
+    // ZERO flat open intents when `trade_symbols.len() > 1`, then `ReloadConfig(eval_interval_ms=100)`
+    // triggers `evaluate_all_symbols()` to pick the single `v_score` winner!
+    let init_toml = format!(
+        r#"
+[strategy]
+policy_version = 5
+directional_bias = "BOTH"
+eval_interval_ms = 5000
+heartbeat_interval_ms = 5000
+max_vol_15s_bps = 60.0
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["ETHUSDT.P", "BTCUSDT.P", "SOLUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_meso_active_symbols = 3
+min_micro_warmup_bars = 65
+tail_dir = "{}"
+[risk]
+max_open_positions = 1
+min_edge_over_cost_bps = 0.0
+"#,
+        tail_dir.display()
+    );
+
+    let mut child = Command::new(plugin_bin_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn plugin");
+    let mut host_wr = child.stdin.take().unwrap();
+    let mut stdout_lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let init_line = encode_ndjson_line(&HostToPluginMessage::Init {
+        strategy_id: "strat_multisym_e2e".to_string(),
+        workspace_id: "ws_e2e".to_string(),
+        config_toml: init_toml.clone(),
+        open_positions: vec![],
+    })
+    .unwrap();
+    host_wr.write_all(init_line.as_bytes()).await.unwrap();
+    host_wr.flush().await.unwrap();
+    let _ = read_next_plugin_msg(&mut stdout_lines, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let cur_sec = now_epoch_ms().div_euclid(1000) + 5;
+    let total_n = 180_i64;
+    let start_sec = cur_sec - total_n + 1;
+    let mut pxs = [3_100.0_f64, 92_000.0_f64, 185.0_f64];
+    let syms = ["ETHUSDT.P", "BTCUSDT.P", "SOLUSDT.P"];
+
+    for i in 0..total_n {
+        let sec = start_sec + i;
+        let (ret_bp, vol) = if i < total_n - 45 {
+            (0.8 * ((i as f64) * 0.2).sin(), 3.0)
+        } else if i < total_n - 25 {
+            (3.0, 5.0)
+        } else if i < total_n - 7 {
+            (-2.5, 2.0)
+        } else {
+            (2.5, 280.0)
+        };
+        for idx in 0..3 {
+            let o = pxs[idx];
+            let mid = o * (1.0 + ret_bp * 1e-4);
+            let sp = mid * 0.4e-4;
+            let bid = mid - 0.5 * sp;
+            let ask = mid + 0.5 * sp;
+            let c = if i >= total_n - 7 { ask } else { mid };
+            pxs[idx] = c;
+            let line = encode_ndjson_line(&HostToPluginMessage::MarketBar {
+                venue: "BITGET".to_string(),
+                symbol: syms[idx].to_string(),
+                timeframe: "1m".to_string(),
+                open_time_ms: sec * 1000,
+                close_time_ms: sec * 1000 + 200,
+                open: o,
+                high: o.max(c).max(ask),
+                low: o.min(c).min(bid),
+                close: c,
+                volume: vol,
+                is_closed: true,
+            })
+            .unwrap();
+            host_wr.write_all(line.as_bytes()).await.unwrap();
+        }
+    }
+    host_wr.flush().await.unwrap();
+
+    // Drain outbound messages for 150ms while `eval_interval_ms = 60_000`:
+    // `Ready` MUST arrive, and ZERO `Intent` messages may be emitted by `MarketBar` directly!
+    let mut saw_ready = false;
+    while let Ok(Ok(Some(raw))) =
+        tokio::time::timeout(Duration::from_millis(150), stdout_lines.next_line()).await
+    {
+        let msg: PluginToHostMessage = serde_json::from_str(raw.trim()).unwrap();
+        match msg {
+            PluginToHostMessage::Ready { .. } => saw_ready = true,
+            PluginToHostMessage::Intent { .. } => {
+                panic!("MarketBar must NOT emit flat entry directly when trade_whitelist.len() > 1: {msg:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_ready, "plugin must transition to Ready");
+
+    // Hot-reload `eval_interval_ms = 100` so `eval_interval.tick()` runs `evaluate_all_symbols()`!
+    let fast_eval_toml = init_toml.replace("eval_interval_ms = 5000", "eval_interval_ms = 100");
+    let reload_line = encode_ndjson_line(&HostToPluginMessage::ReloadConfig {
+        config_toml: fast_eval_toml,
+    })
+    .unwrap();
+    host_wr.write_all(reload_line.as_bytes()).await.unwrap();
+    host_wr.flush().await.unwrap();
+
+    let mut winner: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), stdout_lines.next_line()).await
+        else {
+            continue;
+        };
+        let msg: PluginToHostMessage = serde_json::from_str(raw.trim()).unwrap();
+        if let PluginToHostMessage::Intent { symbol, action, .. } = msg {
+            assert_eq!(action, "LONG");
+            assert!(
+                winner.is_none(),
+                "max_open_positions=1 must emit strictly 1 winner, got second intent on {symbol}"
+            );
+            winner = Some(symbol);
+            break;
+        }
+    }
+    let winning_sym = winner.expect("evaluate_all_symbols must emit 1 winning Intent");
+    assert_eq!(
+        winning_sym, "SOLUSDT.P",
+        "SOLUSDT.P (idx=2, higher v_score) must beat first-pushed ETHUSDT.P (idx=0)"
+    );
+
+    let shutdown = encode_ndjson_line(&HostToPluginMessage::Shutdown).unwrap();
+    host_wr.write_all(shutdown.as_bytes()).await.unwrap();
+    host_wr.flush().await.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
         .await
         .unwrap()

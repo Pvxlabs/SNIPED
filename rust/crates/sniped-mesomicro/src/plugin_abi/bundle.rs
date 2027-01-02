@@ -211,7 +211,7 @@ pub fn load_verified_bundles(bundle_dir: Option<&Path>) -> Result<LoadedPluginBu
         let shadow = load_shadow_bundle(
             &dir.join(FILE_MICROFM_V04_R2_SHADOW_NPZ),
             None,
-            Some(&dir.join("meso_universe_omd72.json")),
+            None,
         )?;
         let v25 = load_v25_bundle(
             &dir.join(FILE_MESOFM_V25_NPZ),

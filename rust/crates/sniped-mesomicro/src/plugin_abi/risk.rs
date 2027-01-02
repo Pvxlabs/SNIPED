@@ -29,6 +29,7 @@ pub struct TrackedPosition {
     pub close_pending_since_ms: Option<i64>,
     pub last_mark_price: f64,
     pub round_tag: String,
+    pub entry_meso_bar_ts_ms: Option<i64>,
 }
 
 impl TrackedPosition {
@@ -59,6 +60,7 @@ pub struct PendingEntryIntent {
     pub reserved_notional_usdt: f64,
     pub created_at_ms: i64,
     pub round_tag: String,
+    pub entry_meso_bar_ts_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +97,7 @@ pub enum FillOutcome {
 pub struct PortfolioRiskManager {
     positions: HashMap<Symbol, TrackedPosition>,
     pending_entries: HashMap<Symbol, PendingEntryIntent>,
+    last_exit_meso_bar_ts_ms: HashMap<Symbol, i64>,
     utc_day_index: Option<i64>,
     daily_realized_pnl_usdt: f64,
     daily_hwm_pnl_usdt: f64,
@@ -114,6 +117,7 @@ impl PortfolioRiskManager {
         Self {
             positions: HashMap::new(),
             pending_entries: HashMap::new(),
+            last_exit_meso_bar_ts_ms: HashMap::new(),
             utc_day_index: None,
             daily_realized_pnl_usdt: 0.0,
             daily_hwm_pnl_usdt: 0.0,
@@ -155,6 +159,72 @@ impl PortfolioRiskManager {
 
     pub fn open_symbols(&self) -> Vec<Symbol> {
         self.positions.keys().copied().collect()
+    }
+
+    pub fn last_exit_meso_bar_ts_ms(&self, sym: Symbol) -> Option<i64> {
+        self.last_exit_meso_bar_ts_ms.get(&sym).copied()
+    }
+
+    /// Binds or advances the known `MesoV25Packet.bar_close_ts_ms` on an open tracked position.
+    pub fn bind_open_position_meso_bar_ts(&mut self, sym: Symbol, bar_close_ts_ms: Option<i64>) {
+        if let (Some(pos), Some(ts)) = (
+            self.positions.get_mut(&sym),
+            bar_close_ts_ms.filter(|&t| t > 0),
+        ) {
+            pos.entry_meso_bar_ts_ms = Some(pos.entry_meso_bar_ts_ms.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+
+    /// Records the latest `MesoV25Packet.bar_close_ts_ms` upon position exit (taking the maximum
+    /// of any packet bound at entry/hold time and the packet active at exit time) so the symbol
+    /// cannot re-enter on the same 5-minute Meso packet after `cooldown_after_exit_sec` elapses.
+    pub fn record_exit_meso_bar_ts(&mut self, sym: Symbol, bar_close_ts_ms: Option<i64>) {
+        let bound_ts = self
+            .positions
+            .get(&sym)
+            .and_then(|p| p.entry_meso_bar_ts_ms)
+            .or_else(|| {
+                self.pending_entries
+                    .get(&sym)
+                    .and_then(|p| p.entry_meso_bar_ts_ms)
+            })
+            .filter(|&t| t > 0);
+        let eff_ts = match (bound_ts, bar_close_ts_ms.filter(|&t| t > 0)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(ts) = eff_ts {
+            let entry = self.last_exit_meso_bar_ts_ms.entry(sym).or_insert(ts);
+            if ts > *entry {
+                *entry = ts;
+            }
+        }
+    }
+
+    /// Computes remaining available entry slots for a 1Hz multi-symbol scan, simultaneously
+    /// bounded by `max_open_positions` (net of open positions + pending entry intents) and
+    /// remaining `max_total_notional_usdt` capacity.
+    pub fn available_entry_slots(&self, cfg: &PluginConfig) -> usize {
+        if cfg.risk.kill_switch || self.circuit_breaker_tripped {
+            return 0;
+        }
+        let active_slots = self.positions.len() + self.pending_entries.len();
+        let pos_slots = cfg.risk.max_open_positions.saturating_sub(active_slots);
+        if pos_slots == 0 {
+            return 0;
+        }
+        let order_notional = cfg.risk.default_order_notional_usdt;
+        if !(order_notional.is_finite() && order_notional > 0.0)
+            || order_notional > cfg.risk.max_position_notional_usdt + 1e-9
+        {
+            return 0;
+        }
+        let rem_notional =
+            (cfg.risk.max_total_notional_usdt + 1e-9 - self.total_open_notional_usdt()).max(0.0);
+        let notional_slots = (rem_notional / order_notional).floor() as usize;
+        pos_slots.min(notional_slots)
     }
 
     pub fn total_open_notional_usdt(&self) -> f64 {
@@ -288,6 +358,7 @@ impl PortfolioRiskManager {
                 close_pending_since_ms: None,
                 last_mark_price: snap.entry_price,
                 round_tag,
+                entry_meso_bar_ts_ms: None,
             };
             self.positions.insert(sym, rec.clone());
             hydrated.push(rec);
@@ -359,6 +430,17 @@ impl PortfolioRiskManager {
             return EntryRiskVerdict::Blocked("BLOCK:POSITION_OR_INTENT_ACTIVE".to_string());
         }
 
+        if let Some(p25) = meso_v25 {
+            if let Some(&last_exit_ts) = self.last_exit_meso_bar_ts_ms.get(&sym) {
+                if p25.bar_close_ts_ms <= last_exit_ts {
+                    return EntryRiskVerdict::Blocked(format!(
+                        "BLOCK:SAME_MESO_PACKET_REENTRY(pkt_ts={}<={last_exit_ts})",
+                        p25.bar_close_ts_ms
+                    ));
+                }
+            }
+        }
+
         let active_slots = self.positions.len() + self.pending_entries.len();
         if active_slots >= cfg.risk.max_open_positions {
             return EntryRiskVerdict::Blocked(format!(
@@ -426,20 +508,77 @@ impl PortfolioRiskManager {
             ));
         }
 
-        if let Some(p25) = meso_v25 {
-            // Check 15m median favorable excursion envelope (`up_q50[1]` / `dn_q50[1]`) covers
-            // Bitget round-trip taker fee + half-spread + configured `min_edge_over_cost_bps`.
-            let mfe_q50_15m_bp = f64::from(p25.up_q50[1]).max(f64::from(p25.dn_q50[1]));
-            let required_mfe_bp =
-                rt_fee_bp + 0.5 * spread_bps + cfg.risk.min_edge_over_cost_bps;
-            if !mfe_q50_15m_bp.is_finite() || mfe_q50_15m_bp < required_mfe_bp {
-                return EntryRiskVerdict::Blocked(format!(
-                    "BLOCK:MIN_EDGE_OVER_COST(mfe_q50_15m={mfe_q50_15m_bp:.2}<req={required_mfe_bp:.2}bp)"
-                ));
+        match meso_v25 {
+            Some(p25) => {
+                // Check 15m median favorable excursion envelope (`up_q50[1]` / `dn_q50[1]`) covers
+                // Bitget round-trip taker fee + half-spread + configured `min_edge_over_cost_bps`.
+                let mfe_q50_15m_bp = f64::from(p25.up_q50[1]).max(f64::from(p25.dn_q50[1]));
+                let required_mfe_bp =
+                    rt_fee_bp + 0.5 * spread_bps + cfg.risk.min_edge_over_cost_bps;
+                if !mfe_q50_15m_bp.is_finite() || mfe_q50_15m_bp < required_mfe_bp {
+                    return EntryRiskVerdict::Blocked(format!(
+                        "BLOCK:MIN_EDGE_OVER_COST(mfe_q50_15m={mfe_q50_15m_bp:.2}<req={required_mfe_bp:.2}bp)"
+                    ));
+                }
             }
+            None if cfg.strategy.policy_version >= 5 => {
+                return EntryRiskVerdict::Blocked("BLOCK:MISSING_MESO_V25_PACKET".to_string());
+            }
+            None => {}
         }
 
         EntryRiskVerdict::Allowed
+    }
+
+    /// Validates directional `min_edge_over_cost_bps` once `entry_side` (`LONG` -> `up_q50[1]`,
+    /// `SHORT` -> `dn_q50[1]`) is determined, preventing a large opposite-direction excursion
+    /// envelope from masking insufficient edge on the actual entry side.
+    /// Returns `dir_edge_over_cost_bps = mfe_q50_dir_15m - (rt_fee_bp + 0.5 * spread_bps)` on pass.
+    pub fn check_directional_edge_over_cost(
+        sym: Symbol,
+        entry_side: Side,
+        cfg: &PluginConfig,
+        bid: Option<f64>,
+        ask: Option<f64>,
+        meso_v25: Option<&MesoV25Packet>,
+    ) -> Result<f64, String> {
+        let (Some(b), Some(a)) = (bid, ask) else {
+            return Err("BLOCK:MISSING_BBO".to_string());
+        };
+        if !(b.is_finite() && a.is_finite() && b > 0.0 && a >= b) {
+            return Err("BLOCK:INVALID_BBO".to_string());
+        }
+        let mid = 0.5 * (b + a);
+        let spread_bps = ((a - b) / mid.max(1e-12)) * 1e4;
+        if !spread_bps.is_finite() {
+            return Err("BLOCK:INVALID_BBO".to_string());
+        }
+        let rt_fee_bp = sym.fee_group().round_trip_fee_bps();
+        let cost_bps = rt_fee_bp + 0.5 * spread_bps;
+
+        let Some(p25) = meso_v25 else {
+            if cfg.strategy.policy_version >= 5 {
+                return Err("BLOCK:MISSING_MESO_V25_PACKET".to_string());
+            }
+            return Ok(-1e9);
+        };
+        let mfe_q50_dir_15m = match entry_side {
+            Side::Long => f64::from(p25.up_q50[1]),
+            Side::Short => f64::from(p25.dn_q50[1]),
+        };
+        let required_mfe_bp = cost_bps + cfg.risk.min_edge_over_cost_bps;
+        if !mfe_q50_dir_15m.is_finite() || mfe_q50_dir_15m < required_mfe_bp {
+            return Err(format!(
+                "BLOCK:MIN_EDGE_OVER_COST(side={},mfe_q50_dir_15m={mfe_q50_dir_15m:.2}<req={required_mfe_bp:.2}bp)",
+                entry_side.as_str()
+            ));
+        }
+        let dir_edge_bps = mfe_q50_dir_15m - cost_bps;
+        Ok(if dir_edge_bps.is_finite() {
+            dir_edge_bps
+        } else {
+            -1e9
+        })
     }
 
     /// Processes an execution `Fill` event from the Terminal V2 host:
@@ -520,6 +659,7 @@ impl PortfolioRiskManager {
 
             let rem_qty = existing.qty - closed_qty;
             if rem_qty <= 1e-12 {
+                self.record_exit_meso_bar_ts(sym, existing.entry_meso_bar_ts_ms);
                 self.pending_entries.remove(&sym);
                 self.evaluate_drawdown_breaker(cfg.risk.max_daily_drawdown_usdt);
                 return Ok(FillOutcome::ClosedByFill {
@@ -543,11 +683,12 @@ impl PortfolioRiskManager {
 
         // Flat -> confirm pending entry intent (or adopt external entry fill)
         let pending = self.pending_entries.remove(&sym);
-        let (wire_symbol, round_tag, opened_at_ms) = match pending {
+        let (wire_symbol, round_tag, opened_at_ms, entry_meso_bar_ts_ms) = match pending {
             Some(p) if p.side == fill_side => (
                 p.wire_symbol,
                 p.round_tag,
                 if ts_ms > 0 { ts_ms } else { p.created_at_ms },
+                p.entry_meso_bar_ts_ms,
             ),
             _ => {
                 let wire = if raw_symbol.trim().is_empty() {
@@ -559,7 +700,7 @@ impl PortfolioRiskManager {
                         .unwrap_or_else(|| cfg.wire_symbol_for(sym))
                 };
                 let tag = self.next_round_tag(sym);
-                (wire, tag, ts_ms)
+                (wire, tag, ts_ms, None)
             }
         };
 
@@ -578,6 +719,7 @@ impl PortfolioRiskManager {
             close_pending_since_ms: None,
             last_mark_price: fill_price,
             round_tag: round_tag.clone(),
+            entry_meso_bar_ts_ms,
         };
         self.positions.insert(sym, rec);
         self.evaluate_drawdown_breaker(cfg.risk.max_daily_drawdown_usdt);
@@ -602,9 +744,16 @@ impl PortfolioRiskManager {
     ) -> Result<(Symbol, bool), String> {
         let sym = resolve_omd72_symbol(raw_symbol)?;
         self.sync_utc_day(ts_ms);
-        let had_pending = self.pending_entries.remove(&sym).is_some();
+        let removed_pending = self.pending_entries.remove(&sym);
+        let had_pending = removed_pending.is_some();
         let removed_pos = self.positions.remove(&sym);
         let had_pos = removed_pos.is_some();
+
+        let bound_meso_ts = removed_pos
+            .as_ref()
+            .and_then(|p| p.entry_meso_bar_ts_ms)
+            .or_else(|| removed_pending.as_ref().and_then(|p| p.entry_meso_bar_ts_ms));
+        self.record_exit_meso_bar_ts(sym, bound_meso_ts);
 
         if let Some(pos) = removed_pos {
             let settle_px = exit_price

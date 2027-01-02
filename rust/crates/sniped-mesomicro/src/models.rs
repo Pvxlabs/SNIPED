@@ -1790,6 +1790,92 @@ pub struct ShadowBundle {
     pub universe_meta_72: HashMap<String, UniverseSymbolMeta>,
 }
 
+pub fn parse_universe_symbol_entry(sym: &str, v: &Value) -> UniverseSymbolMeta {
+    let grp = v
+        .get("group")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| crate::universe::resolve_fee_group_and_bp(sym).0)
+        .to_string();
+    let (_, default_side_bp) = crate::universe::resolve_fee_group_and_bp(sym);
+    let side_bp = v
+        .get("bitget_taker_fee_bps_per_side")
+        .and_then(Value::as_f64)
+        .unwrap_or(default_side_bp);
+    let rt_bp = v
+        .get("bitget_taker_fee_bps_roundtrip")
+        .and_then(Value::as_f64)
+        .unwrap_or(2.0 * side_bp);
+    let default_pair = format!("{sym}USDT");
+    // Binance USD-M Futures lists PEPE strictly as 1000-multiplier `1000PEPEUSDT`
+    // (matching `meso_1m_seed_omd72_10800.npz` ~0.0039 price scale), whereas all
+    // other 71 OMD-72 symbols default to `{sym}USDT`.
+    let default_bn_pair = if sym == "PEPE" {
+        "1000PEPEUSDT".to_string()
+    } else {
+        default_pair.clone()
+    };
+    let bn_sym = v
+        .pointer("/binance/symbol")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&default_bn_pair)
+        .to_string();
+    let bg_sym = v
+        .pointer("/bitget/symbol")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&default_pair)
+        .to_string();
+    UniverseSymbolMeta {
+        symbol: sym.to_string(),
+        group: grp,
+        bitget_taker_fee_bps_per_side: side_bp,
+        bitget_taker_fee_bps_roundtrip: rt_bp,
+        binance_symbol: bn_sym,
+        bitget_symbol: bg_sym,
+    }
+}
+
+pub fn parse_universe_omd72_json(raw72: &Value) -> HashMap<String, UniverseSymbolMeta> {
+    let mut out = HashMap::new();
+    let has_symbols_key = raw72.get("symbols").is_some();
+    let entries = raw72.get("symbols").unwrap_or(raw72);
+    if let Some(obj) = entries.as_object() {
+        for (sym, meta) in obj {
+            let norm = sym.trim();
+            if norm.is_empty() {
+                continue;
+            }
+            if !has_symbols_key
+                && (!meta.is_object() || !crate::universe::is_supported_base(norm))
+            {
+                continue;
+            }
+            if !meta.is_object() && !meta.is_null() {
+                continue;
+            }
+            let canonical = norm.to_ascii_uppercase();
+            out.insert(
+                canonical.clone(),
+                parse_universe_symbol_entry(&canonical, meta),
+            );
+        }
+    } else if let Some(arr) = entries.as_array() {
+        for meta in arr {
+            if let Some(sym) = meta.get("symbol").and_then(Value::as_str).map(str::trim) {
+                if !sym.is_empty() {
+                    let canonical = sym.to_ascii_uppercase();
+                    out.insert(
+                        canonical.clone(),
+                        parse_universe_symbol_entry(&canonical, meta),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn load_shadow_bundle(
     models_npz_path: &Path,
     manifest_path: Option<&Path>,
@@ -1865,69 +1951,39 @@ pub fn load_shadow_bundle(
     )
     .map_err(|e| format!("Invalid meta__universe_10_json: {e}"))?;
 
-    let inferred_u72 = universe_omd72_path
-        .map(PathBuf::from)
-        .or_else(|| models_npz_path.parent().map(|p| p.join("meso_universe_omd72.json")));
-
-    let mut universe_meta_72 = HashMap::new();
-    let parse_entry = |sym: &str, v: &Value| -> UniverseSymbolMeta {
-        let grp = v
-            .get("group")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| crate::universe::resolve_fee_group_and_bp(sym).0)
-            .to_string();
-        let (_, default_side_bp) = crate::universe::resolve_fee_group_and_bp(sym);
-        let side_bp = v
-            .get("bitget_taker_fee_bps_per_side")
-            .and_then(Value::as_f64)
-            .unwrap_or(default_side_bp);
-        let rt_bp = v
-            .get("bitget_taker_fee_bps_roundtrip")
-            .and_then(Value::as_f64)
-            .unwrap_or(2.0 * side_bp);
-        let default_pair = format!("{sym}USDT");
-        let bn_sym = v
-            .pointer("/binance/symbol")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_pair)
-            .to_string();
-        let bg_sym = v
-            .pointer("/bitget/symbol")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_pair)
-            .to_string();
-        UniverseSymbolMeta {
-            symbol: sym.to_string(),
-            group: grp,
-            bitget_taker_fee_bps_per_side: side_bp,
-            bitget_taker_fee_bps_roundtrip: rt_bp,
-            binance_symbol: bn_sym,
-            bitget_symbol: bg_sym,
+    let inferred_u72 = match universe_omd72_path {
+        Some(u_path) => {
+            if !u_path.exists() {
+                return Err(format!(
+                    "Missing explicit universe_omd72 json: {}",
+                    u_path.display()
+                ));
+            }
+            Some(u_path.to_path_buf())
         }
+        None => models_npz_path.parent().and_then(|p| {
+            ["meso_universe_omd72.json", "universe_omd72.json"]
+                .into_iter()
+                .map(|name| p.join(name))
+                .find(|cand| cand.is_file())
+        }),
     };
 
-    if let Some(u72_path) = inferred_u72.filter(|p| p.is_file()) {
+    let mut universe_meta_72 = if let Some(u72_path) = inferred_u72 {
         let text = fs::read_to_string(&u72_path)
             .map_err(|e| format!("Failed to read {}: {e}", u72_path.display()))?;
         let raw72: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Invalid JSON in {}: {e}", u72_path.display()))?;
-        let entries = raw72.get("symbols").unwrap_or(&raw72);
-        if let Some(obj) = entries.as_object() {
-            for (sym, meta) in obj {
-                universe_meta_72.insert(sym.clone(), parse_entry(sym, meta));
-            }
-        }
-    } else if let Some(obj) = univ_10.as_object() {
-        for (sym, meta) in obj {
-            universe_meta_72.insert(sym.clone(), parse_entry(sym, meta));
-        }
-    }
+        parse_universe_omd72_json(&raw72)
+    } else {
+        parse_universe_omd72_json(&univ_10)
+    };
 
     // Ensure all 72 OMD-72 symbols have valid metadata entries even if only 10 were embedded.
     for &sym in &crate::universe::SNIPED_72 {
         universe_meta_72
             .entry(sym.to_string())
-            .or_insert_with(|| parse_entry(sym, &Value::Null));
+            .or_insert_with(|| parse_universe_symbol_entry(sym, &Value::Null));
     }
 
     Ok(ShadowBundle {

@@ -140,6 +140,31 @@ fn all_72_base_syms() -> Vec<String> {
     SNIPED_72.iter().map(|s| (*s).to_string()).collect()
 }
 
+#[derive(Debug, Clone)]
+struct EntryCandidate {
+    sym: Symbol,
+    whitelist_idx: usize,
+    action_upper: String,
+    entry_side: Side,
+    ref_px: f64,
+    sl_bps: Option<f64>,
+    reason: String,
+    round_tag: String,
+    created_at_ms: i64,
+    entry_meso_bar_ts_ms: Option<i64>,
+    v_score: f64,
+    dir_edge_over_cost_bps: f64,
+    aligned_z: f64,
+}
+
+fn cmp_entry_candidates(a: &EntryCandidate, b: &EntryCandidate) -> std::cmp::Ordering {
+    b.v_score
+        .total_cmp(&a.v_score)
+        .then_with(|| b.dir_edge_over_cost_bps.total_cmp(&a.dir_edge_over_cost_bps))
+        .then_with(|| b.aligned_z.total_cmp(&a.aligned_z))
+        .then_with(|| a.whitelist_idx.cmp(&b.whitelist_idx))
+}
+
 struct RuntimeSession {
     strategy_id: String,
     workspace_id: String,
@@ -229,7 +254,9 @@ impl RuntimeSession {
         );
 
         let meso_store = MesoStateStore::new();
-        let group_a_coord = GroupAConcurrencyCoordinator::default();
+        // Size Group A internal pending pool to full universe so simultaneous OMD-72 candidates
+        // are never dropped in fixed whitelist order prior to `v_score` ranking in `evaluate_all_symbols()`.
+        let group_a_coord = GroupAConcurrencyCoordinator::new(Symbol::ALL.len());
         let mut strategies = HashMap::with_capacity(Symbol::ALL.len());
         for sym in Symbol::ALL {
             let mut strat = MesoMicroV2Strategy::new_v5(
@@ -751,41 +778,108 @@ impl RuntimeSession {
             }
         }
 
-        // Always evaluate open positions FIRST (even during drain / kill_switch / drawdown trip),
-        // then whitelisted symbols.
-        let mut ordered: Vec<Symbol> = self.risk.open_symbols();
-        for &sym in &self.cfg.trade_whitelist {
-            if !ordered.contains(&sym) {
-                ordered.push(sym);
-            }
-        }
-
+        let scan_mono_sec = self.next_mono_sec();
         let mut out = Vec::new();
-        for sym in ordered {
-            if let Some(msg) = self.evaluate_symbol_1hz(sym, false) {
+
+        // 1. Always evaluate all open positions FIRST (even during drain / kill_switch / drawdown trip);
+        //    protective `CLOSE` intents are emitted immediately without delay.
+        let mut open_syms = self.risk.open_symbols();
+        open_syms.sort_by_key(|s| {
+            self.cfg
+                .trade_whitelist
+                .iter()
+                .position(|w| w == s)
+                .unwrap_or(usize::MAX)
+        });
+        for sym in open_syms {
+            if let Some(msg) = self.evaluate_open_symbol_1hz(sym, false, Some(scan_mono_sec)) {
                 out.push(msg);
             }
         }
+
+        // 2. Evaluate all flat whitelisted candidates. Collect all valid entry intents across the
+        //    1Hz scan before reserving slots, rank descending by `(v_score, dir_edge_over_cost_bps,
+        //    aligned_z)` with original `trade_whitelist` index tie-break, commit top `avail_slots`
+        //    winners, and atomically roll back all remaining candidates.
+        if !self.warmup_ready || self.draining {
+            return out;
+        }
+
+        let avail_slots = self.risk.available_entry_slots(&self.cfg);
+        let whitelist = self.cfg.trade_whitelist.clone();
+        let mut candidates: Vec<EntryCandidate> = Vec::new();
+
+        for (whitelist_idx, sym) in whitelist.into_iter().enumerate() {
+            if self.risk.get_position(sym).is_some() {
+                continue;
+            }
+            if avail_slots == 0 {
+                let _ = self.evaluate_flat_candidate_1hz(
+                    sym,
+                    whitelist_idx,
+                    false,
+                    Some(scan_mono_sec),
+                    false,
+                );
+                continue;
+            }
+            if let Some(cand) = self.evaluate_flat_candidate_1hz(
+                sym,
+                whitelist_idx,
+                false,
+                Some(scan_mono_sec),
+                true,
+            ) {
+                candidates.push(cand);
+            }
+        }
+
+        if candidates.is_empty() {
+            return out;
+        }
+
+        candidates.sort_by(cmp_entry_candidates);
+        let eff_slots = self.risk.available_entry_slots(&self.cfg).min(avail_slots);
+
+        for (rank, cand) in candidates.into_iter().enumerate() {
+            if rank < eff_slots && self.risk.available_entry_slots(&self.cfg) > 0 {
+                out.push(self.commit_entry_candidate(cand));
+            } else {
+                let reject_reason = format!(
+                    "BLOCK:V_SCORE_RANK_OUTCOMPETED(rank={},avail_slots={eff_slots},v={:+.4})",
+                    rank + 1,
+                    cand.v_score
+                );
+                tracing::debug!(
+                    symbol = %cand.sym,
+                    action = %cand.action_upper,
+                    v_score = cand.v_score,
+                    dir_edge_over_cost_bps = cand.dir_edge_over_cost_bps,
+                    aligned_z = cand.aligned_z,
+                    rank = rank + 1,
+                    avail_slots = eff_slots,
+                    "1Hz flat candidate outcompeted on v_score; rolling back optimistic state"
+                );
+                self.rollback_strategy_entry(cand.sym, &cand.action_upper, reject_reason);
+            }
+        }
+
         out
     }
 
-    fn evaluate_symbol_1hz(
-        &mut self,
-        sym: Symbol,
-        require_new_bar_sec: bool,
-    ) -> Option<PluginToHostMessage> {
-        let candles = self.market_engine.get_recent_candles(sym, BAR_BUFFER_CAP);
-        if candles.is_empty() {
-            return None;
-        }
-        let bars: Vec<LiveBar1s> = candles.iter().map(candle_to_live_bar_1s).collect();
-        let last_bar = bars.last()?;
+    fn current_meso_v25_bar_ts_ms(&self, sym: Symbol) -> Option<i64> {
+        let base_sym = sym.as_str().split('-').next().unwrap_or("");
+        self.meso_store
+            .get_v25(base_sym)
+            .map(|p| p.bar_close_ts_ms)
+    }
 
+    fn refresh_subsec_extremes(&mut self, sym: Symbol, bar_timestamp: &str) {
         if let Some(bbo) = self.market_engine.get_bbo(sym) {
             if let Some(strat) = self.strategies.get_mut(&sym) {
                 let entry = strat
                     .subsec_extremes
-                    .entry(last_bar.timestamp.clone())
+                    .entry(bar_timestamp.to_string())
                     .or_insert((bbo.bid, bbo.ask));
                 entry.0 = entry.0.min(bbo.bid);
                 entry.1 = entry.1.max(bbo.ask);
@@ -794,9 +888,157 @@ impl RuntimeSession {
                 }
             }
         }
+    }
 
-        let has_open_pos = self.risk.get_position(sym).is_some();
-        if !has_open_pos && (!self.warmup_ready || self.draining) {
+    fn rollback_strategy_entry(&mut self, sym: Symbol, action_upper: &str, reason: String) {
+        if let Some(strat) = self.strategies.get_mut(&sym) {
+            strat.on_act_result(false, action_upper);
+            strat.last_gate_reason = reason;
+        }
+    }
+
+    fn commit_entry_candidate(&mut self, cand: EntryCandidate) -> PluginToHostMessage {
+        let wire_symbol = self.cfg.wire_symbol_for(cand.sym);
+        let intent_id = self.next_intent_id(cand.sym, &cand.action_upper);
+
+        self.risk.register_pending_entry(PendingEntryIntent {
+            intent_id: intent_id.clone(),
+            symbol: cand.sym,
+            wire_symbol: wire_symbol.clone(),
+            side: cand.entry_side,
+            reference_price: cand.ref_px,
+            reserved_notional_usdt: self.cfg.risk.default_order_notional_usdt,
+            created_at_ms: cand.created_at_ms,
+            round_tag: cand.round_tag,
+            entry_meso_bar_ts_ms: cand.entry_meso_bar_ts_ms,
+        });
+
+        PluginToHostMessage::Intent {
+            intent_id: Some(intent_id),
+            symbol: wire_symbol,
+            action: cand.action_upper,
+            reference_price: (cand.ref_px.is_finite() && cand.ref_px > 0.0).then_some(cand.ref_px),
+            sl_bps: cand.sl_bps,
+            tp_bps: None,
+            reason: Some(cand.reason),
+        }
+    }
+
+    fn evaluate_open_symbol_1hz(
+        &mut self,
+        sym: Symbol,
+        require_new_bar_sec: bool,
+        mono_override: Option<f64>,
+    ) -> Option<PluginToHostMessage> {
+        let candles = self.market_engine.get_recent_candles(sym, BAR_BUFFER_CAP);
+        if candles.is_empty() {
+            return None;
+        }
+        let bars: Vec<LiveBar1s> = candles.iter().map(candle_to_live_bar_1s).collect();
+        let last_bar = bars.last()?;
+        self.refresh_subsec_extremes(sym, &last_bar.timestamp);
+
+        self.risk.get_position(sym)?;
+        if require_new_bar_sec
+            && self
+                .last_eval_sec_by_sym
+                .get(&sym)
+                .is_some_and(|&prev| last_bar.epoch_sec <= prev)
+        {
+            return None;
+        }
+        self.last_eval_sec_by_sym.insert(sym, last_bar.epoch_sec);
+
+        let now_ms = now_epoch_ms();
+        let now_wall = now_wall_secs().max(last_bar.epoch_sec as f64);
+        let mark_price = self
+            .market_engine
+            .get_bbo(sym)
+            .map(|b| 0.5 * (b.bid + b.ask))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(last_bar.close);
+
+        self.risk.refresh_mark_price_and_drawdown(
+            sym,
+            mark_price,
+            now_ms,
+            self.cfg.risk.max_daily_drawdown_usdt,
+        );
+        let cur_meso_ts = self.current_meso_v25_bar_ts_ms(sym);
+        self.risk.bind_open_position_meso_bar_ts(sym, cur_meso_ts);
+
+        let pos = self.risk.get_position(sym).cloned()?;
+        if let Some(since_ms) = pos.close_pending_since_ms {
+            if (now_ms - since_ms) < (self.cfg.strategy.close_retry_cooldown_ms as i64) {
+                return None;
+            }
+        }
+        let now_mono = mono_override.unwrap_or_else(|| self.next_mono_sec());
+        let strat = self.strategies.get_mut(&sym)?;
+        let tick_in = TickInput {
+            round_id: &pos.round_tag,
+            round_number: 1,
+            symbol: sym.as_str(),
+            status: "RUNNING",
+            side: pos.side.as_str(),
+            stacks: 1,
+            mark_price,
+            effective_leverage: 50,
+            taker_fee_rate: sym.fee_group().taker_fee_rate(),
+            remaining_seconds: 1800.0,
+            trailing_lock_armed: false,
+            lock_skill_ready: false,
+            net_pnl: None,
+            roe_pct: 0.0,
+            vol_15s_bps: 0.0,
+            is_compression_override: None,
+            seconds_since_last_close: 999.0,
+            entry_event_epoch: Some((pos.opened_at_ms as f64) / 1000.0),
+            entry_price: Some(pos.entry_price),
+            bars: &bars,
+        };
+        let dec = strat.on_tick(&tick_in, now_mono, now_wall)?;
+        if !dec.action.eq_ignore_ascii_case("CLOSE") {
+            return None;
+        }
+        self.risk.record_exit_meso_bar_ts(sym, cur_meso_ts);
+        if let Some(p_mut) = self.risk.get_position_mut(sym) {
+            p_mut.close_pending_since_ms = Some(now_ms);
+        }
+        let exit_ref_px = match pos.side {
+            Side::Long => last_bar.bid.unwrap_or(mark_price),
+            Side::Short => last_bar.ask.unwrap_or(mark_price),
+        };
+        let intent_id = self.next_intent_id(sym, "CLOSE");
+        Some(PluginToHostMessage::Intent {
+            intent_id: Some(intent_id),
+            symbol: pos.wire_symbol,
+            action: "CLOSE".to_string(),
+            reference_price: (exit_ref_px.is_finite() && exit_ref_px > 0.0).then_some(exit_ref_px),
+            sl_bps: None,
+            tp_bps: None,
+            reason: Some(dec.reason),
+        })
+    }
+
+    fn evaluate_flat_candidate_1hz(
+        &mut self,
+        sym: Symbol,
+        whitelist_idx: usize,
+        require_new_bar_sec: bool,
+        mono_override: Option<f64>,
+        allow_on_tick: bool,
+    ) -> Option<EntryCandidate> {
+        let candles = self.market_engine.get_recent_candles(sym, BAR_BUFFER_CAP);
+        if candles.is_empty() {
+            return None;
+        }
+        let bars: Vec<LiveBar1s> = candles.iter().map(candle_to_live_bar_1s).collect();
+        let last_bar = bars.last()?;
+        self.refresh_subsec_extremes(sym, &last_bar.timestamp);
+
+        // Strict ABI red lines: NEVER open before `warmup_ready` or during `draining`.
+        if !self.warmup_ready || self.draining || self.risk.get_position(sym).is_some() {
             return None;
         }
 
@@ -826,67 +1068,6 @@ impl RuntimeSession {
             self.cfg.risk.max_daily_drawdown_usdt,
         );
 
-        // Branch A: Open Position Management (`CLOSE` intents only)
-        if let Some(pos) = self.risk.get_position(sym).cloned() {
-            if let Some(since_ms) = pos.close_pending_since_ms {
-                if (now_ms - since_ms) < (self.cfg.strategy.close_retry_cooldown_ms as i64) {
-                    return None;
-                }
-            }
-            let now_mono = self.next_mono_sec();
-            let strat = self.strategies.get_mut(&sym)?;
-            let tick_in = TickInput {
-                round_id: &pos.round_tag,
-                round_number: 1,
-                symbol: sym.as_str(),
-                status: "RUNNING",
-                side: pos.side.as_str(),
-                stacks: 1,
-                mark_price,
-                effective_leverage: 50,
-                taker_fee_rate: sym.fee_group().taker_fee_rate(),
-                remaining_seconds: 1800.0,
-                trailing_lock_armed: false,
-                lock_skill_ready: false,
-                net_pnl: None,
-                roe_pct: 0.0,
-                vol_15s_bps: 0.0,
-                is_compression_override: None,
-                seconds_since_last_close: 999.0,
-                entry_event_epoch: Some((pos.opened_at_ms as f64) / 1000.0),
-                entry_price: Some(pos.entry_price),
-                bars: &bars,
-            };
-            let dec = strat.on_tick(&tick_in, now_mono, now_wall)?;
-            if !dec.action.eq_ignore_ascii_case("CLOSE") {
-                return None;
-            }
-            if let Some(p_mut) = self.risk.get_position_mut(sym) {
-                p_mut.close_pending_since_ms = Some(now_ms);
-            }
-            let exit_ref_px = match pos.side {
-                Side::Long => last_bar.bid.unwrap_or(mark_price),
-                Side::Short => last_bar.ask.unwrap_or(mark_price),
-            };
-            let intent_id = self.next_intent_id(sym, "CLOSE");
-            return Some(PluginToHostMessage::Intent {
-                intent_id: Some(intent_id),
-                symbol: pos.wire_symbol,
-                action: "CLOSE".to_string(),
-                reference_price: (exit_ref_px.is_finite() && exit_ref_px > 0.0)
-                    .then_some(exit_ref_px),
-                sl_bps: None,
-                tp_bps: None,
-                reason: Some(dec.reason),
-            });
-        }
-
-        // Branch B: Flat State Entry Evaluation (`LONG` / `SHORT` intents)
-        // Strict ABI red lines: NEVER open before `warmup_ready` or during `draining`.
-        if !self.warmup_ready || self.draining {
-            return None;
-        }
-
         let bbo_age_ms = self.symbol_quote_age_ms(sym);
         let live_bbo = self.market_engine.get_bbo(sym);
         let bid = live_bbo.map(|b| b.bid).or(last_bar.bid);
@@ -911,9 +1092,13 @@ impl RuntimeSession {
             return None;
         }
 
+        if !allow_on_tick {
+            return None;
+        }
+
         let round_tag = self.risk.next_round_tag(sym);
-        let now_mono = self.next_mono_sec();
-        let (dec_opt, sl_bps_opt) = {
+        let now_mono = mono_override.unwrap_or_else(|| self.next_mono_sec());
+        let (dec_opt, sl_bps_opt, v_score, raw_z_meso) = {
             let strat = self.strategies.get_mut(&sym)?;
             let tick_in = TickInput {
                 round_id: &round_tag,
@@ -958,7 +1143,12 @@ impl RuntimeSession {
                 .as_ref()
                 .map(|st| st.sl_bps)
                 .filter(|v| v.is_finite() && *v > 0.0);
-            (d, sl)
+            let v_sc = strat
+                .last_ridge_v
+                .filter(|v| v.is_finite())
+                .unwrap_or(-1e9);
+            let z_m = strat.last_z_meso.filter(|v| v.is_finite()).unwrap_or(0.0);
+            (d, sl, v_sc, z_m)
         };
 
         let dec = dec_opt?;
@@ -966,36 +1156,115 @@ impl RuntimeSession {
         let entry_side = match action_upper.as_str() {
             "LONG" => Side::Long,
             "SHORT" => Side::Short,
-            _ => return None,
+            _ => {
+                if let Some(strat) = self.strategies.get_mut(&sym) {
+                    strat.on_act_result(false, "LONG");
+                    strat.on_act_result(false, "SHORT");
+                }
+                return None;
+            }
         };
 
+        let dir_edge_over_cost_bps = match PortfolioRiskManager::check_directional_edge_over_cost(
+            sym,
+            entry_side,
+            &self.cfg,
+            bid,
+            ask,
+            mp25.as_deref(),
+        ) {
+            Ok(edge_bps) => edge_bps,
+            Err(block_reason) => {
+                tracing::debug!(
+                    symbol = %sym,
+                    side = %entry_side.as_str(),
+                    reason = %block_reason,
+                    "1Hz flat candidate blocked by directional min_edge_over_cost_bps; rolling back"
+                );
+                self.rollback_strategy_entry(sym, &action_upper, block_reason);
+                return None;
+            }
+        };
+
+        let raw_aligned_z = entry_side.sign_f64() * raw_z_meso;
+        let aligned_z = if raw_aligned_z.is_finite() {
+            raw_aligned_z
+        } else {
+            0.0
+        };
         let ref_px = match entry_side {
             Side::Long => ask.unwrap_or(mark_price),
             Side::Short => bid.unwrap_or(mark_price),
         };
-        let wire_symbol = self.cfg.wire_symbol_for(sym);
-        let intent_id = self.next_intent_id(sym, &action_upper);
+        let entry_meso_bar_ts_ms = mp25.as_ref().map(|p| p.bar_close_ts_ms);
 
-        self.risk.register_pending_entry(PendingEntryIntent {
-            intent_id: intent_id.clone(),
-            symbol: sym,
-            wire_symbol: wire_symbol.clone(),
-            side: entry_side,
-            reference_price: ref_px,
-            reserved_notional_usdt: self.cfg.risk.default_order_notional_usdt,
-            created_at_ms: now_ms,
-            round_tag,
-        });
-
-        Some(PluginToHostMessage::Intent {
-            intent_id: Some(intent_id),
-            symbol: wire_symbol,
-            action: action_upper,
-            reference_price: (ref_px.is_finite() && ref_px > 0.0).then_some(ref_px),
+        Some(EntryCandidate {
+            sym,
+            whitelist_idx,
+            action_upper,
+            entry_side,
+            ref_px,
             sl_bps: sl_bps_opt,
-            tp_bps: None,
-            reason: Some(dec.reason),
+            reason: dec.reason,
+            round_tag,
+            created_at_ms: now_ms,
+            entry_meso_bar_ts_ms,
+            v_score,
+            dir_edge_over_cost_bps,
+            aligned_z,
         })
+    }
+
+    fn evaluate_symbol_1hz(
+        &mut self,
+        sym: Symbol,
+        require_new_bar_sec: bool,
+    ) -> Option<PluginToHostMessage> {
+        if self.risk.get_position(sym).is_some() {
+            return self.evaluate_open_symbol_1hz(sym, require_new_bar_sec, None);
+        }
+        let whitelist_idx = self
+            .cfg
+            .trade_whitelist
+            .iter()
+            .position(|&w| w == sym)
+            .unwrap_or(usize::MAX);
+        let cand = self.evaluate_flat_candidate_1hz(
+            sym,
+            whitelist_idx,
+            require_new_bar_sec,
+            None,
+            true,
+        )?;
+        if self.risk.available_entry_slots(&self.cfg) > 0 {
+            Some(self.commit_entry_candidate(cand))
+        } else {
+            self.rollback_strategy_entry(
+                cand.sym,
+                &cand.action_upper,
+                "BLOCK:MAX_OPEN_POSITIONS".to_string(),
+            );
+            None
+        }
+    }
+
+    /// Evaluates an inbound host `MarketTick` / `MarketBar` event:
+    ///   - Always evaluates open positions immediately (`evaluate_open_symbol_1hz`) for low-latency
+    ///     protective `CLOSE` intents.
+    ///   - Evaluates flat symbols synchronously ONLY in single-symbol mode (`trade_whitelist.len() <= 1`);
+    ///     in multi-symbol competition (`trade_whitelist.len() > 1`), flat entry intents are deferred
+    ///     strictly to `eval_interval` -> `evaluate_all_symbols()` so all candidates are ranked by `v_score`.
+    fn evaluate_on_host_feed_event(&mut self, sym: Symbol) -> Option<PluginToHostMessage> {
+        if self.risk.get_position(sym).is_some() {
+            return self.evaluate_open_symbol_1hz(sym, true, None);
+        }
+        if self.cfg.trade_whitelist.len() <= 1 {
+            return self.evaluate_symbol_1hz(sym, true);
+        }
+        if let Some(last_bar) = self.market_engine.get_recent_candles(sym, 1).last() {
+            self.refresh_subsec_extremes(sym, &last_bar.timestamp);
+        }
+        None
     }
 
     fn apply_fill_calibration_to_strategy(
@@ -1223,7 +1492,7 @@ where
                                         emit_msg(&mut writer, m).await?;
                                     }
                                 }
-                                if let Some(intent_msg) = sess.evaluate_symbol_1hz(sym, true) {
+                                if let Some(intent_msg) = sess.evaluate_on_host_feed_event(sym) {
                                     emit_msg(&mut writer, &intent_msg).await?;
                                 }
                             }
@@ -1256,7 +1525,7 @@ where
                                         emit_msg(&mut writer, m).await?;
                                     }
                                 }
-                                if let Some(intent_msg) = sess.evaluate_symbol_1hz(sym, true) {
+                                if let Some(intent_msg) = sess.evaluate_on_host_feed_event(sym) {
                                     emit_msg(&mut writer, &intent_msg).await?;
                                 }
                             }
@@ -1288,6 +1557,8 @@ where
                                     opened_at_ms,
                                     round_tag,
                                 }) => {
+                                    let cur_meso_ts = sess.current_meso_v25_bar_ts_ms(sym);
+                                    sess.risk.bind_open_position_meso_bar_ts(sym, cur_meso_ts);
                                     sess.apply_fill_calibration_to_strategy(
                                         sym,
                                         pos_side,
@@ -1327,6 +1598,8 @@ where
                                     side: pos_side,
                                     qty,
                                 }) => {
+                                    let cur_meso_ts = sess.current_meso_v25_bar_ts_ms(sym);
+                                    sess.risk.bind_open_position_meso_bar_ts(sym, cur_meso_ts);
                                     emit_msg(
                                         &mut writer,
                                         &PluginToHostMessage::Log {
@@ -1345,6 +1618,8 @@ where
                                     exit_price,
                                     ts_ms: close_ts,
                                 }) => {
+                                    let cur_meso_ts = sess.current_meso_v25_bar_ts_ms(sym);
+                                    sess.risk.record_exit_meso_bar_ts(sym, cur_meso_ts);
                                     sess.clear_strategy_position(sym, close_ts);
                                     emit_msg(
                                         &mut writer,
@@ -1391,6 +1666,8 @@ where
                                 &cfg_snapshot,
                             ) {
                                 Ok((sym, cleared)) => {
+                                    let cur_meso_ts = sess.current_meso_v25_bar_ts_ms(sym);
+                                    sess.risk.record_exit_meso_bar_ts(sym, cur_meso_ts);
                                     sess.clear_strategy_position(sym, ts_ms);
                                     tracing::info!(
                                         symbol = %sym,
@@ -1656,4 +1933,1067 @@ pub async fn run_plugin_stdio_loop(config_path: Option<PathBuf>) -> Result<(), S
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     run_plugin_with_io(initial_toml, Some(preloaded), stdin, stdout).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meso_updater::{
+        BITGET_CANDLES_FALLBACK_WEIGHT, MESO_FETCH_CONCURRENCY, MESO_PUBLIC_RATE_LIMIT_PER_SEC,
+        PublicRateLimiter, append_bitget_1m_fallback_page, binance_klines_request_weight,
+        bitget_fallback_contract_multiplier, compute_binance_klines_limit,
+    };
+    use crate::models::parse_universe_omd72_json;
+    use crate::kernels::regime::Raw1mCandles;
+    use crate::v25::stepper::MesoV25Packet;
+
+    fn make_test_meso_v2_pkt(
+        sym: &str,
+        bar_close_ts_ms: i64,
+        z_val: f32,
+        p_tox_dir: f32,
+    ) -> MesoLivePacket {
+        MesoLivePacket {
+            symbol: sym.to_string(),
+            bar_close_ts_ms,
+            computed_at_ms: bar_close_ts_ms + 500,
+            infer_ms: 1.0,
+            z_meso: [0.1; 64],
+            z_regime: [0.05; 16],
+            z_edge_h: [z_val, z_val, z_val, z_val],
+            mu_h: [12.0, 18.0, 28.0, 42.0],
+            sigma_h: [20.0, 28.0, 42.0, 70.0],
+            p_liq50_1h: [0.03, 0.03],
+            p_liq50_3h: [0.06, 0.06],
+            p_tox: [p_tox_dir, p_tox_dir],
+            atr15_bps: 24.0,
+        }
+    }
+
+    fn make_test_meso_v25_pkt(
+        sym: &str,
+        bar_close_ts_ms: i64,
+        z_val: f32,
+        up_q50_15m: f32,
+        dn_q50_15m: f32,
+    ) -> MesoV25Packet {
+        MesoV25Packet {
+            symbol: sym.to_string(),
+            bar_close_ts_ms,
+            computed_at_ms: bar_close_ts_ms + 500,
+            infer_ms: 1.2,
+            atr15_bps: 24.0,
+            z_meso: [0.1; 64],
+            z_regime: [0.05; 16],
+            mu_ret_bps: [10.0, 16.0, 25.0, 38.0],
+            sigma_ret_bps: [20.0, 28.0, 42.0, 70.0],
+            z_edge_h: [z_val, z_val, z_val, z_val],
+            up_q50: [10.0, up_q50_15m, 26.0, 36.0],
+            up_q80: [18.0, up_q50_15m.max(20.0) + 10.0, 42.0, 58.0],
+            dn_q50: [10.0, dn_q50_15m, 26.0, 36.0],
+            dn_q80: [18.0, dn_q50_15m.max(20.0) + 10.0, 42.0, 58.0],
+            p_liq50_1h: [0.03, 0.03],
+            p_tox: [0.04, 0.04],
+            p_whipsaw: 0.06,
+            xsec10: [0.0; 10],
+            rwa_gap8: [0.0; 8],
+        }
+    }
+
+    async fn build_ready_test_session(cfg_toml: &str) -> RuntimeSession {
+        let cfg = PluginConfig::parse_toml(cfg_toml).expect("parse test plugin config");
+        let preloaded = load_verified_bundles(None).expect("load embedded verified bundles");
+        let (meso_tx, _meso_rx) = mpsc::channel::<MesoBarrierEvent>(8);
+        let mut sess = RuntimeSession::initialize(
+            format!("unit_{}", Uuid::new_v4().simple()),
+            "ws_unit".to_string(),
+            cfg,
+            vec![],
+            Some(preloaded),
+            meso_tx,
+        )
+        .await
+        .expect("initialize RuntimeSession");
+        sess.meso_v25_ready = true;
+        sess.warmup_ready = true;
+        sess
+    }
+
+    /// Feeds an `n_bars` 1Hz breakout trajectory (`dir_sign = +1.0` for `LONG`, `-1.0` for `SHORT`)
+    /// ending at `end_sec` into `sess` for `wire_sym`.
+    fn feed_breakout_1s_bars(
+        sess: &mut RuntimeSession,
+        wire_sym: &str,
+        end_sec: i64,
+        n_bars: i64,
+        base_px: f64,
+        dir_sign: f64,
+    ) -> f64 {
+        let start_sec = end_sec - n_bars + 1;
+        let mut px = base_px;
+        for i in 0..n_bars {
+            let sec = start_sec + i;
+            let (base_ret_bp, vol) = if i < n_bars - 45 {
+                (0.8 * ((i as f64) * 0.2).sin(), 3.0)
+            } else if i < n_bars - 25 {
+                (3.0, 5.0)
+            } else if i < n_bars - 7 {
+                (-2.5, 2.0)
+            } else {
+                (2.5, 280.0)
+            };
+            let ret_bp = dir_sign * base_ret_bp;
+            let o = px;
+            let mid = o * (1.0 + ret_bp * 1e-4);
+            let sp = mid * 0.4e-4;
+            let bid = mid - 0.5 * sp;
+            let ask = mid + 0.5 * sp;
+            let c = if i >= n_bars - 7 {
+                if dir_sign >= 0.0 { ask } else { bid }
+            } else {
+                mid
+            };
+            let h = o.max(c).max(ask);
+            let l = o.min(c).min(bid);
+            px = c;
+            sess.ingest_host_bar(
+                wire_sym,
+                sec * 1000,
+                sec * 1000 + 250,
+                o,
+                h,
+                l,
+                c,
+                vol,
+            );
+        }
+        px
+    }
+
+    fn feed_single_continuation_bar(
+        sess: &mut RuntimeSession,
+        wire_sym: &str,
+        sec: i64,
+        prev_px: f64,
+        dir_sign: f64,
+    ) -> f64 {
+        let o = prev_px;
+        let mid = o * (1.0 + dir_sign * 1.5 * 1e-4);
+        let sp = mid * 0.4e-4;
+        let bid = mid - 0.5 * sp;
+        let ask = mid + 0.5 * sp;
+        let c = if dir_sign >= 0.0 { ask } else { bid };
+        let h = o.max(c).max(ask);
+        let l = o.min(c).min(bid);
+        sess.ingest_host_bar(wire_sym, sec * 1000, sec * 1000 + 250, o, h, l, c, 280.0);
+        c
+    }
+
+    #[test]
+    fn entry_candidate_comparator_enforces_4_tier_tie_break_hierarchy() {
+        let mk = |sym: Symbol, idx: usize, v: f64, edge: f64, z: f64| EntryCandidate {
+            sym,
+            whitelist_idx: idx,
+            action_upper: "LONG".to_string(),
+            entry_side: Side::Long,
+            ref_px: 100.0,
+            sl_bps: Some(25.0),
+            reason: "test".to_string(),
+            round_tag: "r1".to_string(),
+            created_at_ms: 1_000,
+            entry_meso_bar_ts_ms: Some(1_000),
+            v_score: v,
+            dir_edge_over_cost_bps: edge,
+            aligned_z: z,
+        };
+
+        let mut cands = [
+            mk(Symbol::BtcUsdt, 0, 0.20, 8.0, 0.40),
+            mk(Symbol::EthUsdt, 1, 0.35, 6.0, 0.30),  // tie v_score=0.35, lower dir_edge
+            mk(Symbol::SolUsdt, 2, 0.35, 11.0, 0.25), // tie v_score=0.35 & dir_edge=11.0, lower aligned_z
+            mk(Symbol::XrpUsdt, 3, 0.35, 11.0, 0.60), // tie v_score=0.35 & dir_edge=11.0, higher aligned_z (idx 3)
+            mk(Symbol::DogeUsdt, 4, 0.35, 11.0, 0.60), // exact 3-key tie with XRP, higher whitelist_idx (idx 4)
+        ];
+        cands.sort_by(cmp_entry_candidates);
+        let ordered_syms: Vec<Symbol> = cands.iter().map(|c| c.sym).collect();
+        assert_eq!(
+            ordered_syms,
+            vec![
+                Symbol::XrpUsdt,
+                Symbol::DogeUsdt,
+                Symbol::SolUsdt,
+                Symbol::EthUsdt,
+                Symbol::BtcUsdt,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn same_second_multi_symbol_v_score_ranking_and_loser_atomic_rollback() {
+        let toml = r#"
+[strategy]
+policy_version = 5
+cooldown_after_exit_sec = 10.0
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P", "ETHUSDT.P", "SOLUSDT.P", "XRPUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_micro_warmup_bars = 65
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 2
+min_edge_over_cost_bps = 1.0
+"#;
+        let mut sess = build_ready_test_session(toml).await;
+        let now_ms = now_epoch_ms();
+        let cur_sec = now_ms.div_euclid(1000) + 5;
+        let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+
+        // Seed all 4 Group A candidates in REVERSE `v_score` order relative to `trade_whitelist`:
+        // whitelist index: BTC(0) < ETH(1) < SOL(2) < XRP(3),
+        // but Meso z_edge & low toxicity give: v_score(XRP) > v_score(SOL) > v_score(ETH) > v_score(BTC).
+        let specs = [
+            ("BTC", "BTCUSDT.P", Symbol::BtcUsdt, 0.25_f32, 0.16_f32, 18.0_f32),
+            ("ETH", "ETHUSDT.P", Symbol::EthUsdt, 0.70_f32, 0.10_f32, 22.0_f32),
+            ("SOL", "SOLUSDT.P", Symbol::SolUsdt, 1.25_f32, 0.05_f32, 26.0_f32),
+            ("XRP", "XRPUSDT.P", Symbol::XrpUsdt, 1.85_f32, 0.02_f32, 30.0_f32),
+        ];
+        let mut last_px = HashMap::new();
+        for (base, wire, sym, z_val, p_tox, up_q50) in specs {
+            sess.meso_store.set_packet(
+                base,
+                make_test_meso_v2_pkt(base, t_barrier_ms, z_val, p_tox),
+            );
+            sess.meso_store.set_v25_packet(
+                base,
+                make_test_meso_v25_pkt(base, t_barrier_ms, z_val, up_q50, 18.0),
+            );
+            let end_px = feed_breakout_1s_bars(&mut sess, wire, cur_sec, 180, 100.0, 1.0);
+            last_px.insert(sym, end_px);
+        }
+
+        // Scan all 4 symbols in the SAME 1Hz evaluation pass with `max_open_positions = 2`.
+        let intents = sess.evaluate_all_symbols();
+        assert_eq!(
+            intents.len(),
+            2,
+            "must emit exactly max_open_positions=2 intents, got {intents:?}"
+        );
+
+        let v_btc = sess.strategies[&Symbol::BtcUsdt].last_ridge_v.unwrap();
+        let v_eth = sess.strategies[&Symbol::EthUsdt].last_ridge_v.unwrap();
+        let v_sol = sess.strategies[&Symbol::SolUsdt].last_ridge_v.unwrap();
+        let v_xrp = sess.strategies[&Symbol::XrpUsdt].last_ridge_v.unwrap();
+        assert!(
+            v_xrp > v_sol && v_sol > v_eth && v_eth > v_btc,
+            "expected strict reverse v_score order XRP({v_xrp}) > SOL({v_sol}) > ETH({v_eth}) > BTC({v_btc})"
+        );
+
+        let emitted_symbols: Vec<String> = intents
+            .iter()
+            .map(|m| match m {
+                PluginToHostMessage::Intent { symbol, action, .. } => {
+                    assert_eq!(action, "LONG");
+                    symbol.clone()
+                }
+                other => panic!("expected Intent, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            emitted_symbols,
+            vec!["XRPUSDT.P".to_string(), "SOLUSDT.P".to_string()],
+            "top-2 v_score symbols must win instead of fixed whitelist order BTC/ETH"
+        );
+
+        // Verify winners are registered in `PortfolioRiskManager::pending_entries`
+        assert_eq!(sess.risk.pending_entries_count(), 2);
+        assert!(sess.risk.get_pending_entry(Symbol::XrpUsdt).is_some());
+        assert!(sess.risk.get_pending_entry(Symbol::SolUsdt).is_some());
+        assert!(sess.risk.get_pending_entry(Symbol::EthUsdt).is_none());
+        assert!(sess.risk.get_pending_entry(Symbol::BtcUsdt).is_none());
+
+        // Verify outcompeted losers (ETH and BTC) had ALL optimistic state rolled back atomically
+        for loser in [Symbol::EthUsdt, Symbol::BtcUsdt] {
+            let st = &sess.strategies[&loser];
+            assert!(
+                st.pending_open_side().is_none(),
+                "{loser} pending_open_side must be rolled back to None"
+            );
+            assert!(
+                st.position_state.is_none(),
+                "{loser} position_state must be rolled back to None"
+            );
+            assert!(
+                st.v5_entry_px().is_none(),
+                "{loser} v5_stepper must be rolled back to None"
+            );
+            assert!(!st.has_v5_close_pending());
+            assert_eq!(
+                st.cooldown_until_wall, 0.0,
+                "{loser} rollback must NOT arm exit cooldown"
+            );
+            assert_eq!(
+                st.same_dir_cooldown_until_wall.get("LONG").copied().unwrap_or(0.0),
+                0.0,
+                "{loser} rollback must NOT arm loss same-dir cooldown"
+            );
+            assert!(
+                st.last_gate_reason.starts_with("BLOCK:V_SCORE_RANK_OUTCOMPETED"),
+                "unexpected gate reason for {loser}: {}",
+                st.last_gate_reason
+            );
+        }
+        let grp_a_holders = sess.group_a_coord.active_symbols(Some(sess.virtual_mono_sec));
+        assert_eq!(
+            grp_a_holders,
+            vec!["SOL".to_string(), "XRP".to_string()],
+            "GroupAConcurrencyCoordinator must only hold winners SOL & XRP"
+        );
+
+        // Confirm fills on XRP & SOL, then close SOL -> releases 1 slot (`open_positions_count == 1`).
+        let cfg_cl = sess.cfg.clone();
+        for (wire, sym) in [("XRPUSDT.P", Symbol::XrpUsdt), ("SOLUSDT.P", Symbol::SolUsdt)] {
+            let px = last_px[&sym];
+            if let Ok(FillOutcome::EntryCalibrated {
+                symbol: s,
+                side,
+                calibrated_entry_price,
+                opened_at_ms,
+                round_tag,
+            }) = sess.risk.on_fill(wire, "BUY", px, 1.0, cur_sec * 1000, &cfg_cl)
+            {
+                let meso_ts = sess.current_meso_v25_bar_ts_ms(s);
+                sess.risk.bind_open_position_meso_bar_ts(s, meso_ts);
+                sess.apply_fill_calibration_to_strategy(
+                    s,
+                    side,
+                    calibrated_entry_price,
+                    opened_at_ms,
+                    &round_tag,
+                    cur_sec * 1000,
+                );
+            }
+        }
+        let (closed_sym, cleared) = sess
+            .risk
+            .on_position_closed("SOLUSDT.P", Some(last_px[&Symbol::SolUsdt]), cur_sec * 1000, &cfg_cl)
+            .unwrap();
+        assert!(cleared);
+        let sol_meso_ts = sess.current_meso_v25_bar_ts_ms(closed_sym);
+        sess.risk.record_exit_meso_bar_ts(closed_sym, sol_meso_ts);
+        sess.clear_strategy_position(closed_sym, cur_sec * 1000);
+        assert_eq!(sess.risk.open_positions_count(), 1);
+        assert_eq!(sess.risk.available_entry_slots(&sess.cfg), 1);
+
+        // Next second (`cur_sec + 1`): push 1 continuation bar for ETH, BTC, and recently-closed SOL.
+        // SOL is blocked by `SAME_MESO_PACKET_REENTRY`; ETH (previously rolled back!) immediately
+        // wins the single open slot cleanly without ghost state or cooldown, and BTC rolls back again!
+        for (wire, sym) in [
+            ("BTCUSDT.P", Symbol::BtcUsdt),
+            ("ETHUSDT.P", Symbol::EthUsdt),
+            ("SOLUSDT.P", Symbol::SolUsdt),
+        ] {
+            let p = feed_single_continuation_bar(&mut sess, wire, cur_sec + 1, last_px[&sym], 1.0);
+            last_px.insert(sym, p);
+        }
+        let next_intents = sess.evaluate_all_symbols();
+        assert_eq!(next_intents.len(), 1, "expected 1 intent on freed slot, got {next_intents:?}");
+        match &next_intents[0] {
+            PluginToHostMessage::Intent { symbol, action, .. } => {
+                assert_eq!(symbol, "ETHUSDT.P");
+                assert_eq!(action, "LONG");
+            }
+            other => panic!("expected ETH LONG intent on next second, got {other:?}"),
+        }
+        assert!(sess.strategies[&Symbol::BtcUsdt].pending_open_side().is_none());
+        assert!(sess.strategies[&Symbol::BtcUsdt].position_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn directional_min_edge_over_cost_blocks_and_rolls_back_asymmetric_short() {
+        let toml = r#"
+[strategy]
+policy_version = 5
+directional_bias = "BOTH"
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_micro_warmup_bars = 65
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 2
+min_edge_over_cost_bps = 2.50
+"#;
+        let mut sess = build_ready_test_session(toml).await;
+        let now_ms = now_epoch_ms();
+        let start_sec = now_ms.div_euclid(1000) + 5;
+        let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+
+        // 1. Direct unit proof on `PortfolioRiskManager::check_directional_edge_over_cost`:
+        //    SHORT with small `dn_q50[1] = 3.5` and huge `up_q50[1] = 36.0` MUST be rejected,
+        //    even though pre-check `check_entry_allowed` saw `max(36.0, 3.5) = 36.0 >= 5.7`!
+        let asym_short_pkt = make_test_meso_v25_pkt("BTC", t_barrier_ms, -0.08, 36.0, 3.5);
+        assert_eq!(
+            sess.risk.check_entry_allowed(
+                Symbol::BtcUsdt,
+                &sess.cfg,
+                now_ms,
+                Some(50),
+                Some(95_000.0),
+                Some(95_003.8),
+                Some(&asym_short_pkt),
+            ),
+            EntryRiskVerdict::Allowed
+        );
+        let short_err = PortfolioRiskManager::check_directional_edge_over_cost(
+            Symbol::BtcUsdt,
+            Side::Short,
+            &sess.cfg,
+            Some(95_000.0),
+            Some(95_003.8),
+            Some(&asym_short_pkt),
+        )
+        .expect_err("SHORT must fail when dn_q50[1]=3.5 < req=5.70 even if up_q50[1]=36.0");
+        assert!(
+            short_err.contains("BLOCK:MIN_EDGE_OVER_COST(side=SHORT"),
+            "unexpected error: {short_err}"
+        );
+
+        // 2. Full `RuntimeSession` neural proof for BOTH asymmetric `SHORT` and asymmetric `LONG`
+        //    (verifying real `strat.on_tick` -> directional min_edge interception -> atomic rollback!):
+        let mut short_v2_pkt = make_test_meso_v2_pkt("BTC", t_barrier_ms, -0.08, 0.005);
+        short_v2_pkt.sigma_h = [10.0, 12.0, 15.0, 450.0];
+        short_v2_pkt.p_liq50_1h = [0.005, 0.005];
+        sess.meso_store.set_packet("BTC", short_v2_pkt);
+        sess.meso_store.set_v25_packet("BTC", asym_short_pkt);
+
+        let mut px = 95_000.0;
+        let n_bars = 180_i64;
+        for i in 0..n_bars {
+            let sec = start_sec + i;
+            let (ret_bp, vol) = if i < 135 {
+                (0.8 * ((i as f64) * 0.2).sin(), 3.0)
+            } else if i < 155 {
+                (-3.5, 5.0)
+            } else if i < 173 {
+                (-2.0, 2.0)
+            } else {
+                (-4.5, 800.0)
+            };
+            let o = px;
+            let mid = o * (1.0 + ret_bp * 1e-4);
+            let sp = mid * 0.4e-4;
+            let bid = mid - 0.5 * sp;
+            let ask = mid + 0.5 * sp;
+            let c = if i >= 135 { bid } else { mid };
+            let h = o.max(c).max(ask);
+            let l = if i == 135 {
+                c * (1.0 - 235.0 * 1e-4)
+            } else {
+                o.min(c).min(bid)
+            };
+            px = c;
+            sess.ingest_host_bar(
+                "BTCUSDT.P",
+                sec * 1000,
+                sec * 1000 + 250,
+                o,
+                h,
+                l,
+                c,
+                vol,
+            );
+        }
+        let trigger_sec = start_sec + n_bars - 1;
+        let blocked_intents = sess.evaluate_all_symbols();
+        assert!(
+            blocked_intents.is_empty(),
+            "asymmetric SHORT must NEVER emit Intent while dn_q50[1]=3.5 < req: {blocked_intents:?}"
+        );
+        let saw_short_dir_block = sess.strategies[&Symbol::BtcUsdt]
+            .last_gate_reason
+            .contains("BLOCK:MIN_EDGE_OVER_COST(side=SHORT");
+        assert!(
+            saw_short_dir_block,
+            "real MicroFM SHORT signal must hit directional min_edge guard; last p_s={:.4} p_l={:.4} gate={}",
+            sess.strategies[&Symbol::BtcUsdt].last_p_short,
+            sess.strategies[&Symbol::BtcUsdt].last_p_long,
+            sess.strategies[&Symbol::BtcUsdt].last_gate_reason
+        );
+        assert_eq!(sess.risk.pending_entries_count(), 0);
+        assert_eq!(sess.risk.open_positions_count(), 0);
+
+        let st = &sess.strategies[&Symbol::BtcUsdt];
+        assert!(st.pending_open_side().is_none(), "pending_open_side must be rolled back");
+        assert!(st.position_state.is_none(), "position_state must be rolled back");
+        assert!(st.v5_entry_px().is_none(), "v5_stepper must be rolled back");
+        assert_eq!(st.cooldown_until_wall, 0.0);
+        assert_eq!(
+            st.same_dir_cooldown_until_wall.get("SHORT").copied().unwrap_or(0.0),
+            0.0
+        );
+        assert_eq!(
+            sess.group_a_coord.current_open_count(Some(sess.virtual_mono_sec)),
+            0,
+            "Group A slot must be rolled back on directional min_edge rejection"
+        );
+
+        // Once `dn_q50[1]` expands to `22.0 bps` (>= 5.7 bps), re-evaluating immediately fires `SHORT`
+        // (proving zero lingering pending_open_side, position_state, v5_stepper, or false cooldown)!
+        let _ = trigger_sec;
+        sess.meso_store.set_v25_packet(
+            "BTC",
+            make_test_meso_v25_pkt("BTC", t_barrier_ms, -0.08, 36.0, 22.0),
+        );
+        let allowed_intents = sess.evaluate_all_symbols();
+        assert_eq!(allowed_intents.len(), 1);
+        match &allowed_intents[0] {
+            PluginToHostMessage::Intent { symbol, action, .. } => {
+                assert_eq!(symbol, "BTCUSDT.P");
+                assert_eq!(action, "SHORT");
+            }
+            other => panic!("expected SHORT intent once dn_q50[1] suffices, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_exit_same_5m_meso_packet_reentry_blocked_until_new_packet_arrives() {
+        let toml = r#"
+[strategy]
+policy_version = 5
+cooldown_after_exit_sec = 5.0
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_micro_warmup_bars = 65
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 2
+min_edge_over_cost_bps = 1.0
+"#;
+        let mut sess = build_ready_test_session(toml).await;
+        let now_ms = now_epoch_ms();
+        let base_end_sec = now_ms.div_euclid(1000) + 5;
+        let pkt1_ts_ms = (now_ms.div_euclid(FIVE_MIN_MS) - 1) * FIVE_MIN_MS;
+
+        sess.meso_store.set_packet(
+            "BTC",
+            make_test_meso_v2_pkt("BTC", pkt1_ts_ms, 1.40, 0.03),
+        );
+        sess.meso_store.set_v25_packet(
+            "BTC",
+            make_test_meso_v25_pkt("BTC", pkt1_ts_ms, 1.40, 26.0, 18.0),
+        );
+        let mut px =
+            feed_breakout_1s_bars(&mut sess, "BTCUSDT.P", base_end_sec, 180, 95_000.0, 1.0);
+
+        // 1. Initial entry on `pkt1_ts_ms` succeeds
+        let first_intents = sess.evaluate_all_symbols();
+        assert_eq!(first_intents.len(), 1);
+        let cfg_cl = sess.cfg.clone();
+        sess.risk
+            .on_fill("BTCUSDT.P", "BUY", px, 0.002, base_end_sec * 1000, &cfg_cl)
+            .unwrap();
+        sess.risk
+            .bind_open_position_meso_bar_ts(Symbol::BtcUsdt, Some(pkt1_ts_ms));
+
+        // 2. Close position via `ClosedByFill` (opposing SELL fill) at `base_end_sec + 2`
+        let close_ts_ms = (base_end_sec + 2) * 1000;
+        let fill_out = sess
+            .risk
+            .on_fill("BTCUSDT.P", "SELL", px * 1.001, 0.002, close_ts_ms, &cfg_cl)
+            .unwrap();
+        assert!(matches!(fill_out, FillOutcome::ClosedByFill { .. }));
+        sess.risk
+            .record_exit_meso_bar_ts(Symbol::BtcUsdt, Some(pkt1_ts_ms));
+        sess.clear_strategy_position(Symbol::BtcUsdt, close_ts_ms);
+        assert_eq!(
+            sess.risk.last_exit_meso_bar_ts_ms(Symbol::BtcUsdt),
+            Some(pkt1_ts_ms)
+        );
+
+        // 3. Advance +190 seconds (well past `cooldown_after_exit_sec = 5.0s`) with a fresh breakout
+        //    setup while STILL on `pkt1_ts_ms` -> MUST be blocked with `BLOCK:SAME_MESO_PACKET_REENTRY`!
+        let retry_end_sec = base_end_sec + 190;
+        px = feed_breakout_1s_bars(&mut sess, "BTCUSDT.P", retry_end_sec, 180, px, 1.0);
+        let reentry_intents = sess.evaluate_all_symbols();
+        assert!(
+            reentry_intents.is_empty(),
+            "re-entry on the same 5m MesoV25Packet must be blocked past exit cooldown: {reentry_intents:?}"
+        );
+        let expected_block =
+            format!("BLOCK:SAME_MESO_PACKET_REENTRY(pkt_ts={pkt1_ts_ms}<={pkt1_ts_ms})");
+        assert_eq!(
+            sess.strategies[&Symbol::BtcUsdt].last_gate_reason,
+            expected_block
+        );
+
+        // 4. New 5m barrier packet arrives (`pkt2_ts_ms = pkt1_ts_ms + FIVE_MIN_MS`) -> immediately allowed!
+        let pkt2_ts_ms = pkt1_ts_ms + FIVE_MIN_MS;
+        sess.meso_store.set_packet(
+            "BTC",
+            make_test_meso_v2_pkt("BTC", pkt2_ts_ms, 1.40, 0.03),
+        );
+        sess.meso_store.set_v25_packet(
+            "BTC",
+            make_test_meso_v25_pkt("BTC", pkt2_ts_ms, 1.40, 26.0, 18.0),
+        );
+        let _ = feed_single_continuation_bar(&mut sess, "BTCUSDT.P", retry_end_sec + 1, px, 1.0);
+        let resumed_intents = sess.evaluate_all_symbols();
+        assert_eq!(
+            resumed_intents.len(),
+            1,
+            "new 5m MesoV25Packet (`bar_close_ts_ms > last_exit_ts`) must immediately allow entry"
+        );
+    }
+
+    #[test]
+    fn embedded_pepe_1000x_symbol_array_universe_and_bitget_fallback_scale_parity() {
+        // 1. Embedded single-file ShadowBundle (no external universe_omd72.json) maps PEPE -> 1000PEPEUSDT
+        let bundles = load_verified_bundles(None).expect("load embedded bundles");
+        assert_eq!(bundles.source_label, "embedded");
+        let meta72 = &bundles.shadow_bundle.universe_meta_72;
+        assert_eq!(meta72.len(), 72);
+        let pepe_meta = meta72.get("PEPE").expect("PEPE present in universe_meta_72");
+        assert_eq!(pepe_meta.binance_symbol, "1000PEPEUSDT");
+        assert_eq!(pepe_meta.bitget_symbol, "PEPEUSDT");
+        assert_eq!(pepe_meta.group, "A");
+        for &sym in &SNIPED_72 {
+            let m = meta72.get(sym).unwrap_or_else(|| panic!("missing {sym}"));
+            assert_eq!(m.bitget_symbol, format!("{sym}USDT"));
+            if sym == "PEPE" {
+                assert_eq!(m.binance_symbol, "1000PEPEUSDT");
+            } else {
+                assert_eq!(m.binance_symbol, format!("{sym}USDT"));
+            }
+        }
+
+        // 2. JSON Array `universe_omd72.json` structure (`"symbols": [ ... ]`) parses cleanly
+        let array_json = json!({
+            "total_symbols": 2,
+            "symbols": [
+                {
+                    "index": 1,
+                    "symbol": "BTC",
+                    "group": "A",
+                    "bitget_taker_fee_bps_per_side": 1.5,
+                    "bitget_taker_fee_bps_roundtrip": 3.0,
+                    "bitget": { "symbol": "BTCUSDT" },
+                    "binance": { "symbol": "BTCUSDT" }
+                },
+                {
+                    "index": 6,
+                    "symbol": "PEPE",
+                    "group": "A",
+                    "bitget_taker_fee_bps_per_side": 1.5,
+                    "bitget_taker_fee_bps_roundtrip": 3.0,
+                    "bitget": { "symbol": "PEPEUSDT" },
+                    "binance": { "symbol": "1000PEPEUSDT" }
+                }
+            ]
+        });
+        let parsed_arr = parse_universe_omd72_json(&array_json);
+        assert_eq!(parsed_arr.len(), 2);
+        assert_eq!(parsed_arr["PEPE"].binance_symbol, "1000PEPEUSDT");
+        assert_eq!(parsed_arr["PEPE"].bitget_symbol, "PEPEUSDT");
+        assert_eq!(parsed_arr["BTC"].binance_symbol, "BTCUSDT");
+
+        // 3. `1000`-prefixed Bitget fallback scaling (`price * 1000`, `vol / 1000`, `quote_vol` invariant)
+        assert_eq!(
+            bitget_fallback_contract_multiplier("1000PEPEUSDT", "PEPEUSDT"),
+            1000.0
+        );
+        assert_eq!(
+            bitget_fallback_contract_multiplier("BTCUSDT", "BTCUSDT"),
+            1.0
+        );
+
+        let ts_open = 1_798_800_000_000_i64;
+        let bitget_pepe_body = json!({
+            "code": "00000",
+            "msg": "success",
+            "data": [[
+                ts_open.to_string(),
+                "0.00000390",
+                "0.00000398",
+                "0.00000388",
+                "0.00000395",
+                "2400000000",
+                "9456.12"
+            ]]
+        });
+        let mut scaled = Raw1mCandles::default();
+        let (_oldest, page_n) = append_bitget_1m_fallback_page(
+            &bitget_pepe_body,
+            ts_open,
+            ts_open + 60_000,
+            1000.0,
+            &mut scaled,
+        )
+        .expect("parse Bitget PEPE fallback page");
+        assert_eq!(page_n, 1);
+        assert_eq!(scaled.len(), 1);
+        assert!((scaled.open[0] - 0.00390).abs() < 1e-12);
+        assert!((scaled.high[0] - 0.00398).abs() < 1e-12);
+        assert!((scaled.low[0] - 0.00388).abs() < 1e-12);
+        assert!((scaled.close[0] - 0.00395).abs() < 1e-12);
+        assert!((scaled.volume[0] - 2_400_000.0).abs() < 1e-9);
+        let qv = scaled.quote_volume.as_ref().unwrap()[0];
+        assert!(
+            (qv - 9456.12).abs() < 1e-9,
+            "quote_volume (USDT) must remain completely unscaled, got {qv}"
+        );
+        let exp_buy_frac: f64 =
+            (0.5_f64 + 0.38_f64 * ((0.00395 - 0.00390) / (0.00398 - 0.00388))).clamp(0.0, 1.0);
+        let tbv = scaled.taker_buy_base_vol.as_ref().unwrap()[0];
+        assert!((tbv - 2_400_000.0 * exp_buy_frac).abs() < 1e-6);
+
+        // 4. Dynamic Binance klines `limit` & rate-limit / concurrency constants
+        let one_min = 60_000_i64;
+        assert_eq!(
+            compute_binance_klines_limit(ts_open, ts_open + 4 * one_min),
+            10,
+            "5m incremental delta (5 bars) must clamp to limit=10 (Binance weight=1)"
+        );
+        assert_eq!(
+            compute_binance_klines_limit(ts_open, ts_open + 120 * one_min),
+            122
+        );
+        assert_eq!(
+            compute_binance_klines_limit(ts_open, ts_open + 5_000 * one_min),
+            1500
+        );
+        assert!((MESO_PUBLIC_RATE_LIMIT_PER_SEC - 24.0).abs() < 1e-12);
+        assert_eq!(MESO_FETCH_CONCURRENCY, 12);
+    }
+
+    #[tokio::test]
+    async fn notional_cap_constrains_avail_slots_and_max_entry_exit_meso_ts_is_recorded() {
+        // 1. `max_open_positions = 3`, `default_order_notional_usdt = 150`, `max_total_notional_usdt = 250`
+        //    -> `avail_slots == 1`; top-1 `v_score` wins while #2 and #3 roll back cleanly.
+        let toml = r#"
+[strategy]
+policy_version = 5
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P", "ETHUSDT.P", "SOLUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_micro_warmup_bars = 65
+[risk]
+default_order_notional_usdt = 150.0
+max_position_notional_usdt = 200.0
+max_total_notional_usdt = 250.0
+max_open_positions = 3
+min_edge_over_cost_bps = 1.0
+"#;
+        let mut sess = build_ready_test_session(toml).await;
+        assert_eq!(sess.risk.available_entry_slots(&sess.cfg), 1);
+
+        let now_ms = now_epoch_ms();
+        let cur_sec = now_ms.div_euclid(1000) + 5;
+        let pkt1_ts = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+        for (base, wire, z_val, p_tox) in [
+            ("BTC", "BTCUSDT.P", 0.30_f32, 0.14_f32),
+            ("ETH", "ETHUSDT.P", 0.85_f32, 0.08_f32),
+            ("SOL", "SOLUSDT.P", 1.50_f32, 0.03_f32),
+        ] {
+            sess.meso_store
+                .set_packet(base, make_test_meso_v2_pkt(base, pkt1_ts, z_val, p_tox));
+            sess.meso_store.set_v25_packet(
+                base,
+                make_test_meso_v25_pkt(base, pkt1_ts, z_val, 26.0, 18.0),
+            );
+            let _ = feed_breakout_1s_bars(&mut sess, wire, cur_sec, 180, 100.0, 1.0);
+        }
+
+        let intents = sess.evaluate_all_symbols();
+        assert_eq!(intents.len(), 1);
+        match &intents[0] {
+            PluginToHostMessage::Intent { symbol, .. } => assert_eq!(symbol, "SOLUSDT.P"),
+            other => panic!("expected SOLUSDT.P intent, got {other:?}"),
+        }
+        assert_eq!(sess.risk.pending_entries_count(), 1);
+        for loser in [Symbol::BtcUsdt, Symbol::EthUsdt] {
+            assert!(sess.strategies[&loser].pending_open_side().is_none());
+            assert!(sess.strategies[&loser].position_state.is_none());
+            assert!(sess.strategies[&loser].v5_entry_px().is_none());
+        }
+
+        // 2. Entry at `pkt1_ts`, hold across `pkt2_ts = pkt1_ts + 5m`, close at `pkt2_ts` ->
+        //    `last_exit_meso_bar_ts_ms` MUST record `max(pkt1_ts, pkt2_ts) == pkt2_ts`.
+        let cfg_cl = sess.cfg.clone();
+        sess.risk
+            .on_fill("SOLUSDT.P", "BUY", 100.5, 1.49, cur_sec * 1000, &cfg_cl)
+            .unwrap();
+        let pkt2_ts = pkt1_ts + FIVE_MIN_MS;
+        sess.meso_store.set_v25_packet(
+            "SOL",
+            make_test_meso_v25_pkt("SOL", pkt2_ts, 1.50, 26.0, 18.0),
+        );
+        sess.risk
+            .on_position_closed("SOLUSDT.P", Some(101.0), (cur_sec + 60) * 1000, &cfg_cl)
+            .unwrap();
+        let cur_sol_ts = sess.current_meso_v25_bar_ts_ms(Symbol::SolUsdt);
+        sess.risk
+            .record_exit_meso_bar_ts(Symbol::SolUsdt, cur_sol_ts);
+        assert_eq!(
+            sess.risk.last_exit_meso_bar_ts_ms(Symbol::SolUsdt),
+            Some(pkt2_ts)
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_symbol_host_feed_defers_flat_entry_to_v_score_scan_and_keeps_open_close_immediate()
+    {
+        let toml = r#"
+[strategy]
+policy_version = 5
+[model]
+[feed]
+provider = "terminal_host"
+venue = "BITGET"
+market = "PERP"
+observe_universe = "OMD-72"
+trade_symbols = ["BTCUSDT.P", "ETHUSDT.P", "SOLUSDT.P"]
+ws_enabled = false
+meso_fetch_network = false
+min_micro_warmup_bars = 65
+[risk]
+default_order_notional_usdt = 100.0
+max_position_notional_usdt = 250.0
+max_total_notional_usdt = 500.0
+max_open_positions = 1
+min_edge_over_cost_bps = 1.0
+"#;
+        let mut sess = build_ready_test_session(toml).await;
+        assert_eq!(sess.cfg.trade_whitelist.len(), 3);
+
+        let now_ms = now_epoch_ms();
+        let cur_sec = now_ms.div_euclid(1000) + 5;
+        let t_barrier_ms = now_ms.div_euclid(FIVE_MIN_MS) * FIVE_MIN_MS;
+
+        let mut last_px = HashMap::new();
+        // Push lower-scoring BTC FIRST, then ETH, then highest-scoring SOL via host feed events:
+        // NONE of the 3 may jump the gun during `evaluate_on_host_feed_event`!
+        for (base, wire, sym, z_val, p_tox) in [
+            ("BTC", "BTCUSDT.P", Symbol::BtcUsdt, 0.30_f32, 0.14_f32),
+            ("ETH", "ETHUSDT.P", Symbol::EthUsdt, 0.85_f32, 0.08_f32),
+            ("SOL", "SOLUSDT.P", Symbol::SolUsdt, 1.55_f32, 0.02_f32),
+        ] {
+            sess.meso_store.set_packet(
+                base,
+                make_test_meso_v2_pkt(base, t_barrier_ms, z_val, p_tox),
+            );
+            sess.meso_store.set_v25_packet(
+                base,
+                make_test_meso_v25_pkt(base, t_barrier_ms, z_val, 26.0, 18.0),
+            );
+            let px = feed_breakout_1s_bars(&mut sess, wire, cur_sec, 180, 100.0, 1.0);
+            last_px.insert(sym, px);
+            assert!(
+                sess.evaluate_on_host_feed_event(sym).is_none(),
+                "multi-symbol host feed event MUST NOT emit flat entry directly for {sym}"
+            );
+        }
+        assert_eq!(sess.risk.pending_entries_count(), 0);
+
+        // Now `eval_interval` triggers `evaluate_all_symbols()` -> highest `v_score` SOL wins!
+        let intents = sess.evaluate_all_symbols();
+        assert_eq!(intents.len(), 1);
+        match &intents[0] {
+            PluginToHostMessage::Intent { symbol, action, .. } => {
+                assert_eq!(symbol, "SOLUSDT.P");
+                assert_eq!(action, "LONG");
+            }
+            other => panic!("expected SOLUSDT.P LONG winner, got {other:?}"),
+        }
+
+        // Fill SOLUSDT.P so it becomes an open position, then inject a -95 bps adverse tick ->
+        // `evaluate_on_host_feed_event` MUST still emit protective `CLOSE` immediately!
+        let sol_px = last_px[&Symbol::SolUsdt];
+        let cfg_cl = sess.cfg.clone();
+        if let Ok(FillOutcome::EntryCalibrated {
+            symbol: s,
+            side,
+            calibrated_entry_price,
+            opened_at_ms,
+            round_tag,
+        }) = sess
+            .risk
+            .on_fill("SOLUSDT.P", "BUY", sol_px, 1.0, cur_sec * 1000, &cfg_cl)
+        {
+            sess.apply_fill_calibration_to_strategy(
+                s,
+                side,
+                calibrated_entry_price,
+                opened_at_ms,
+                &round_tag,
+                cur_sec * 1000,
+            );
+        }
+        let crash_px = sol_px * 0.9905;
+        let _ = sess.ingest_host_tick(
+            "SOLUSDT.P",
+            (cur_sec + 2) * 1000,
+            crash_px,
+            crash_px - 0.01,
+            crash_px + 0.01,
+        );
+        let close_msg = sess
+            .evaluate_on_host_feed_event(Symbol::SolUsdt)
+            .expect("open position protective CLOSE must fire immediately on host MarketTick");
+        match close_msg {
+            PluginToHostMessage::Intent {
+                symbol,
+                action,
+                reason,
+                ..
+            } => {
+                assert_eq!(symbol, "SOLUSDT.P");
+                assert_eq!(action, "CLOSE");
+                assert!(
+                    reason.as_deref().unwrap_or("").contains("V25_SAFETY_SL"),
+                    "expected V25_SAFETY_SL close reason, got {reason:?}"
+                );
+            }
+            other => panic!("expected immediate CLOSE intent, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p1_p2_weight_limiter_missing_v25_packet_and_universe_guards() {
+        // 1. P1-1 + P2-4: Binance klines 4-tier weight schedule & weighted PublicRateLimiter
+        assert_eq!(binance_klines_request_weight(1), 1);
+        assert_eq!(binance_klines_request_weight(10), 1);
+        assert_eq!(binance_klines_request_weight(99), 1);
+        assert_eq!(binance_klines_request_weight(100), 2);
+        assert_eq!(binance_klines_request_weight(499), 2);
+        assert_eq!(binance_klines_request_weight(500), 5);
+        assert_eq!(binance_klines_request_weight(1000), 5);
+        assert_eq!(binance_klines_request_weight(1001), 10);
+        assert_eq!(binance_klines_request_weight(1500), 10);
+        assert!((BITGET_CANDLES_FALLBACK_WEIGHT - 2.0).abs() < 1e-12);
+
+        // `200 weight/sec` => `5ms / weight`: first `wait_weight(10.0)` returns immediately and
+        // reserves `50ms`, so an immediate second `wait()` must sleep `>= 35ms`.
+        let limiter = PublicRateLimiter::new(200.0);
+        let t0 = Instant::now();
+        limiter.wait_weight(10.0).await;
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        limiter.wait().await;
+        assert!(
+            t0.elapsed() >= Duration::from_millis(35),
+            "expected >=35ms elapsed after weight-10 reservation at 200 weight/s, got {:?}",
+            t0.elapsed()
+        );
+
+        // 2. P2-1: `policy_version >= 5` missing `MesoV25Packet` fails closed (`BLOCK:MISSING_MESO_V25_PACKET`),
+        //    while `policy_version < 5` preserves backward compatibility.
+        let mut cfg_v5 = PluginConfig::parse_toml(
+            "[strategy]\npolicy_version = 5\n[model]\n[feed]\ntrade_symbols = [\"BTCUSDT.P\"]\n[risk]\n",
+        )
+        .unwrap();
+        let mut risk = PortfolioRiskManager::new();
+        let now_ms = 1_798_800_000_000_i64;
+        assert_eq!(
+            risk.check_entry_allowed(
+                Symbol::BtcUsdt,
+                &cfg_v5,
+                now_ms,
+                Some(50),
+                Some(95_000.0),
+                Some(95_005.0),
+                None,
+            ),
+            EntryRiskVerdict::Blocked("BLOCK:MISSING_MESO_V25_PACKET".to_string())
+        );
+        assert_eq!(
+            PortfolioRiskManager::check_directional_edge_over_cost(
+                Symbol::BtcUsdt,
+                Side::Long,
+                &cfg_v5,
+                Some(95_000.0),
+                Some(95_005.0),
+                None,
+            ),
+            Err("BLOCK:MISSING_MESO_V25_PACKET".to_string())
+        );
+
+        cfg_v5.strategy.policy_version = 4;
+        assert_eq!(
+            risk.check_entry_allowed(
+                Symbol::BtcUsdt,
+                &cfg_v5,
+                now_ms,
+                Some(50),
+                Some(95_000.0),
+                Some(95_005.0),
+                None,
+            ),
+            EntryRiskVerdict::Allowed
+        );
+        assert_eq!(
+            PortfolioRiskManager::check_directional_edge_over_cost(
+                Symbol::BtcUsdt,
+                Side::Long,
+                &cfg_v5,
+                Some(95_000.0),
+                Some(95_005.0),
+                None,
+            ),
+            Ok(-1e9)
+        );
+
+        // 3. P2-7 & P2-8: Top-level universe object ignores metadata keys & supports 1e6 (`1000000` / `1M`)
+        let flat_obj = json!({
+            "version": "2.5.0",
+            "generated_utc": "2027-01-02T00:00:00Z",
+            "summary": { "total_symbols": 72 },
+            "NOT_A_SYMBOL": { "group": "A" },
+            "PEPE": { "group": "A" },
+            "BTC": { "group": "A", "binance": { "symbol": "BTCUSDT" } }
+        });
+        let parsed = parse_universe_omd72_json(&flat_obj);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains_key("BTC"));
+        assert!(parsed.contains_key("PEPE"));
+        assert_eq!(parsed["PEPE"].binance_symbol, "1000PEPEUSDT");
+
+        assert_eq!(
+            bitget_fallback_contract_multiplier("1000000MOGUSDT", "MOGUSDT"),
+            1_000_000.0
+        );
+        assert_eq!(
+            bitget_fallback_contract_multiplier("1MBABYDOGEUSDT", "BABYDOGEUSDT"),
+            1_000_000.0
+        );
+    }
 }
